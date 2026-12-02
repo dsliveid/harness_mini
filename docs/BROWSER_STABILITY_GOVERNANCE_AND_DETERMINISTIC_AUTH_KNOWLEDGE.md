@@ -1,6 +1,14 @@
 # 浏览器端到端稳定性治理与工业级免登网关知识文档
 (BROWSER_STABILITY_GOVERNANCE_AND_DETERMINISTIC_AUTH_KNOWLEDGE)
 
+> ⚠️ **部分内容已被取代（2026-12-02）**：本文中「确定性 StorageState 全状态网关」章节
+> （含 `save_storage_state` / `restore_storage_state` / `clear_storage_state`、
+> 导航前凭据预注入、过期凭据自愈 `purge_auth_state`）**已整体废弃并删除代码**。
+> 另外「持久化 profile 缓存免登」（`.harness/browser_profile` 跨会话复用）也已被后续指令取消。
+> 现行方案见 [`BROWSER_CACHE_ONLY_AUTH_SPEC.md`](BROWSER_CACHE_ONLY_AUTH_SPEC.md)：
+> 浏览器**不保留任何登录态**，每次启动均为全新临时 profile，不存在任何注入/自愈/缓存。
+> 阅读本文时请以新文档为准。
+
 | 属性 | 说明 |
 | :--- | :--- |
 | **文档代号** | `BROWSER_STABILITY_GOVERNANCE_AND_DETERMINISTIC_AUTH_KNOWLEDGE` |

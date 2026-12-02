@@ -240,8 +240,8 @@ interface Store {
   /** 网页调试检查器弹窗 */
   showBrowserInspector: boolean;
   setShowBrowserInspector: (open: boolean) => void;
-  browserInspectorTab?: "view" | "elements" | "data" | "console" | "network" | "storage" | "auth";
-  setBrowserInspectorTab: (tab: "view" | "elements" | "data" | "console" | "network" | "storage" | "auth") => void;
+  browserInspectorTab?: "view" | "elements" | "data" | "console" | "network";
+  setBrowserInspectorTab: (tab: "view" | "elements" | "data" | "console" | "network") => void;
 
   bootstrap: () => Promise<void>;
   /** 拉取全局运行中的会话，恢复各会话的“运行中”状态显示（启动/界面刷新后调用） */

@@ -1,6 +1,17 @@
 # 浏览器原生持久化上下文与声明式鉴权网关知识文档
 (BROWSER_PERSISTENT_CONTEXT_AND_AUTH_GATEWAY_KNOWLEDGE)
 
+> 🚫 **核心机制已被取代（2026-12-02）**
+>
+> 本文所述的**原生持久化上下文**（`.harness/browser_profile` 跨会话复用）与
+> **storage_state 快照网关**（注入 / 固化 / 清除）**已全部删除代码**。
+>
+> **现行方案**见 [`BROWSER_CACHE_ONLY_AUTH_SPEC.md`](BROWSER_CACHE_ONLY_AUTH_SPEC.md)：
+> 浏览器**不保留任何登录态** —— 每次启动均为全新临时 profile（`gui_{uuid}`），关闭即清理；
+> `navigate()` 为纯导航不注入凭据。
+>
+> 本文仅作历史记录保留，**不得据此进行开发或验收**。
+
 | 属性 | 说明 |
 | :--- | :--- |
 | **文档代号** | `BROWSER_PERSISTENT_CONTEXT_AND_AUTH_GATEWAY_KNOWLEDGE` |

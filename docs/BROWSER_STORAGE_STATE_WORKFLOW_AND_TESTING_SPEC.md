@@ -1,7 +1,19 @@
 # 浏览器确定性登录态快照 (StorageState) 执行与测试流程规范
 
+> 🚫 **整份文档已废止（2026-12-02）**
+>
+> 本文描述的 StorageState 快照机制（固化 / 注入 / 清除 / 摘要查询、`browser/storage.rs` 模块、
+> 四个 Tauri 命令、`.harness/storage_states/` 落盘文件、`.harness/browser_profile` 持久 profile）
+> **已全部删除代码**。
+>
+> **现行方案**见 [`BROWSER_CACHE_ONLY_AUTH_SPEC.md`](BROWSER_CACHE_ONLY_AUTH_SPEC.md)：
+> 浏览器**不保留任何登录态** —— 每次启动均为全新临时 profile（`gui_{uuid}`），关闭即清理；
+> `navigate()` 为纯导航不注入凭据；过期凭据自愈也已删除。
+>
+> 本文仅作历史记录保留，**不得据此进行开发或验收**。
+
 > **规范版本**: `v2.0`  
-> **更新时间**: `2026-10-30`  
+> **更新时间**: `2026-10-30`（已于 2026-12-02 整体废止）  
 > **适用范围**: `harness-mini` 浏览器自动化体系、Agent 网页操作、开发者前端视窗调试与自动化回归测试  
 
 ---

@@ -20,6 +20,9 @@ import {
   Target,
   Zap,
   Sparkles,
+  Save,
+  BookOpen,
+  List,
 } from "./Icons";
 
 function formatTokens(n?: number | null): string {
@@ -173,6 +176,82 @@ const SLASH_COMMANDS: SlashCommand[] = [
     buildMessage: (body) => `/jev:评分 ${body}`,
     ...JEV_BADGE,
     badgeTitle: "删除标签以取消评分决策 (Backspace)",
+  },
+  {
+    cmd: "/flow:存",
+    label: "/flow:存 [流程名]",
+    desc: "固化浏览器调试流程：把本次已跑通的 browser_batch 步骤序列落盘，下次同类调试一步回放",
+    placeholder: "可选输入流程名（如 login / 新增机构），Enter 固化，Backspace 删除标签取消…",
+    requireBody: false,
+    emptyHint: "",
+    buildMessage: (body) =>
+      [
+        "【浏览器调试流程固化 /flow:存】",
+        "",
+        body
+          ? `请把以下模块的调试流程固化下来：${body}`
+          : "请把本会话中刚刚**已验证跑通**的浏览器操作流程固化下来。",
+        "",
+        "要求：",
+        "1. 步骤序列必须来自本次真实跑通的 `browser_batch` steps（结尾有 assert/wait_for_url 断言成功），**不要把还在失败的流程存进来**；",
+        "2. 调用 `save_browser_flow`：`flow` 用能表达业务的短名（如 login / 新增机构 / 导出报表，支持中文），`steps` 原样传入跑通的数组，`host` 可省略（自动从当前会话 URL 派生）；",
+        "3. **务必填写 `pitfalls`**：把本次踩过的坑逐条写成一句话（例如「日期框 fill 无效必须用 set_datetime」「页面有两个确定，禁用 :has-text('确定')」）——这是下次免于试错的最关键资产；",
+        "4. 有稳定选择器的，一并写进 `selectors`。",
+      ].join("\n"),
+    badgeClass: "bg-cyan-500/15 border-cyan-500/35 text-cyan-300",
+    iconClass: "text-cyan-400",
+    closeClass: "hover:bg-cyan-500/25 text-cyan-400 hover:text-cyan-100",
+    badgeTitle: "删除标签以取消流程固化 (Backspace)",
+    Icon: Save,
+  },
+  {
+    cmd: "/flow:读",
+    label: "/flow:读 [流程名]",
+    desc: "回放已固化流程：调试该模块前先取回步骤序列与避坑清单，无需重新探查控件",
+    placeholder: "可选输入流程名（留空则列出该站点全部流程），Enter 读取，Backspace 删除标签取消…",
+    requireBody: false,
+    emptyHint: "",
+    buildMessage: (body) =>
+      [
+        "【浏览器调试流程回放 /flow:读】",
+        "",
+        body
+          ? `请读取并回放调试流程：${body}`
+          : "请读取当前站点的调试流程并准备回放。",
+        "",
+        "要求：",
+        "1. 先调用 `load_browser_flow`（未指定流程名时它会返回该站点索引，从中挑选）；",
+        "2. 命中后**直接按返回的 steps 用 `browser_batch` 回放，不要重新 probe_page 探查控件类型**——这正是本工具存在的意义；",
+        "3. 若返回「该站点暂无流程」，说明是首次调试：正常探查跑通后，主动 `save_browser_flow` 固化；",
+        "4. 若站点已改版导致某步失效，**只针对失败步做局部修正**，不要整体推倒重探；修好后 `save_browser_flow` 覆盖更新。",
+      ].join("\n"),
+    badgeClass: "bg-indigo-500/15 border-indigo-500/35 text-indigo-300",
+    iconClass: "text-indigo-400",
+    closeClass: "hover:bg-indigo-500/25 text-indigo-400 hover:text-indigo-100",
+    badgeTitle: "删除标签以取消流程回放 (Backspace)",
+    Icon: BookOpen,
+  },
+  {
+    cmd: "/flow:列表",
+    label: "/flow:列表 [站点]",
+    desc: "查看已固化的全部浏览器调试流程（按站点分组，含步骤数与累计成功次数）",
+    placeholder: "可选输入站点（如 127.0.0.1:8080），留空列出全部站点，Enter 查询…",
+    requireBody: false,
+    emptyHint: "",
+    buildMessage: (body) =>
+      [
+        "【浏览器调试流程索引 /flow:列表】",
+        "",
+        body ? `请列出站点 ${body} 的调试流程。` : "请列出当前工作区已固化的全部浏览器调试流程。",
+        "",
+        "调用 `list_browser_flows` 获取索引，按「站点 / 流程名 / 步骤数 / 累计成功次数 / 目标」向我汇总成表格；",
+        "并指出哪些模块尚未固化、建议优先补录。",
+      ].join("\n"),
+    badgeClass: "bg-slate-500/15 border-slate-500/35 text-slate-300",
+    iconClass: "text-slate-400",
+    closeClass: "hover:bg-slate-500/25 text-slate-400 hover:text-slate-100",
+    badgeTitle: "删除标签以取消流程索引 (Backspace)",
+    Icon: List,
   },
 ];
 

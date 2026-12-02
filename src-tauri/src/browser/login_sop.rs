@@ -91,6 +91,12 @@ pub fn ensure_sop(workspace: &Path, login_url: &str) -> Result<(PathBuf, bool), 
 /// 写盘失败时把模板内联到消息中，保证信息不丢失（实测中这正是 Agent 卡住的点）。
 pub fn auth_required_message(workspace: &Path, current_url: &str, reason: &str) -> String {
     let sop_result = ensure_sop(workspace, current_url);
+    let host = super::flows::host_from_url(current_url);
+    let flow_hint = if host.is_empty() {
+        "`load_browser_flow(flow=\"login\")`（无活动会话时请显式传 host）".to_string()
+    } else {
+        format!("`load_browser_flow(flow=\"login\", host=\"{host}\")`")
+    };
 
     let mut msg = format!(
         "{{\"code\":\"AUTH_REQUIRED\",\"reason\":\"{reason}\",\"current_url\":\"{current_url}\""
@@ -106,9 +112,11 @@ pub fn auth_required_message(workspace: &Path, current_url: &str, reason: &str) 
             msg.push_str(&format!(
                 "\n\n> ⚠️ **需要登录**：当前页面处于未登录态（{reason}）。\n\
                  > 处理步骤：\n\
-                 > 1. 读取 `{rel}` 获取本系统的登录流程；\n\
-                 > 2. 用 `browser_batch` 一次性完成登录（填账号 → 填密码 → 点登录 → 选机构 → 断言进入主页）；\n\
-                 > 3. 密码用 `${{secret:KEY}}` 占位符，**不要询问用户明文密码**。"
+                 > 1. **先调 {flow_hint}**：若该站点已固化过登录流程，直接按返回的 steps 用 `browser_batch` 回放，**不要重新探查控件**；\n\
+                 > 2. 若返回「该站点暂无流程」，再读 `{rel}` 获取本系统的登录流程说明；\n\
+                 > 3. 用 `browser_batch` 一次性完成登录（填账号 → 填密码 → 点登录 → 选机构 → 断言进入主页）；\n\
+                 > 4. 密码用 `${{secret:KEY}}` 占位符，**不要询问用户明文密码**；\n\
+                 > 5. **登录跑通后，主动调用 `save_browser_flow(flow=\"login\")` 固化**，下次即可一步回放。"
             ));
             if *created {
                 msg.push_str(&format!(

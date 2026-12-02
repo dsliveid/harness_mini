@@ -1,5 +1,12 @@
 # 浏览器批量执行与快照增量规范 (BROWSER_BATCH_AND_SNAPSHOT_DIFF_SPEC)
 
+> ⚠️ **登录态相关章节已被取代（2026-12-02）**：本文流程图中的
+> `restore_storage_state（导航前注入 Cookie+LS）` 与 `自动 save_storage_state 固化`
+> 两个环节**已整体删除**。现行方案见
+> [`BROWSER_CACHE_ONLY_AUTH_SPEC.md`](BROWSER_CACHE_ONLY_AUTH_SPEC.md)：
+> 导航为纯导航，免登仅依赖持久化 profile 原生缓存，无任何自动注入/自动保存/自愈。
+> 批量执行与快照增量部分仍然有效。
+
 | 项目 | 内容 |
 | --- | --- |
 | 文档名称 | 浏览器批量执行与快照增量规范 |
@@ -7,8 +14,9 @@
 | 文档版本 | v2.0（阶段 D 定案：删除 `browser_interact` / `browser_scroll` 独立入口） |
 | 状态 | 施工蓝图（先文档后动码，作为本轮改造的最高权威依据） |
 | 关联计划 | `.harness/plans/20261124-浏览器调试模块精简重构与批量执行改造计划.md` |
-| 关联模块 | `src-tauri/src/browser/`（`mod.rs` / `session.rs` / `dom_script.rs` / `snapshot.rs` / `batch.rs` / `credential.rs` / `evaluator.rs` / `storage.rs`）、`src-tauri/src/tools/`（`specs.rs` / `mod.rs`）、`src-tauri/src/context/static_system.rs`、`src/components/BrowserInspector.tsx` |
+| 关联模块 | `src-tauri/src/browser/`（`mod.rs` / `session.rs` / `dom_script.rs` / `snapshot.rs` / `batch.rs` / `credential.rs` / `evaluator.rs` / `focus.rs`）、`src-tauri/src/tools/`（`specs.rs` / `mod.rs`）、`src-tauri/src/context/static_system.rs`、`src/components/BrowserInspector.tsx` |
 | 运行位置 | `F:\WorkSpace\Other\harness_mini` |
+| 模块变更备注 | 原 `storage.rs` 已于 2026-12-02 整体删除；新增 `focus.rs` 作为焦点语义单一决策者 |
 
 ---
 
@@ -481,29 +489,43 @@ el.dispatchEvent(new Event('blur',   { bubbles: true, composed: true })); // 触
 
 ### 9.3 登录闭环
 
+> ⚠️ **流程图已按 2026-12-02 决策更新**：原图中的「导航前 restore_storage_state 注入」与
+> 「登录成功后自动 save_storage_state 固化」两个环节**已删除代码**，现为纯导航 + 人工登录。
+
 ```mermaid
 flowchart TD
-    A[任意 browser 调用] --> B[restore_storage_state<br/>导航前注入 Cookie+LS]
-    B --> C{evaluate_page_state}
+    A[任意 browser 调用] --> C{evaluate_page_state}
     C -->|Ready| D[batch 执行业务脚本]
     C -->|Unauthenticated| E{存在 login_sop.md?}
     E -->|是| F[按 SOP 编排 batch<br/>secret 内存替换]
     E -->|否| G[落模板 + 返回 AUTH_REQUIRED]
     F --> H{断言 URL/元素 成功?}
-    H -->|是| I[自动 save_storage_state 固化]
+    H -->|是| D
     H -->|否| J{连续失败 < 3?}
     J -->|是| K[返回结构化失败原因<br/>Agent 修正重试]
     J -->|否| L[CIRCUIT_BREAKER<br/>转人工接管]
-    I --> D
 ```
 
-### 9.4 登录态保持的三层保障
+> 注：登录成功后**不再自动固化快照**，登录态不做跨会话保持。
+> 详见 [`BROWSER_CACHE_ONLY_AUTH_SPEC.md`](BROWSER_CACHE_ONLY_AUTH_SPEC.md)。
 
-| 层 | 机制 | 现状 |
+### 9.4 登录态保持（已废止，2026-12-02）
+
+> ⚠️ **本节原描述的三层登录态保障机制已全部删除代码**，仅保留此处作为历史记录。
+> 现行方案见 [`BROWSER_CACHE_ONLY_AUTH_SPEC.md`](BROWSER_CACHE_ONLY_AUTH_SPEC.md)：
+> 浏览器**不保留任何登录态**，每次启动均为全新临时 profile，关闭即清理。
+
+| 层 | 原机制 | 现状 |
 | --- | --- | --- |
-| 1 | `storage_state.json` 导航前注入（`session.rs:500-504`） | 已实现，保留 |
-| 2 | 持久 profile `.harness/browser_profile` 作为 user-data-dir | **需接线**：`session.rs:256` 现用 `harness_browser_gui_{uuid}` 临时目录，每次全新空 profile，登录态必丢 |
-| 3 | 登录成功后自动 `save_storage_state` | **需新增**（现在需人工点按钮） |
+| 1 | `storage_state.json` 导航前注入 | **已删除**（`browser/storage.rs` 模块整体移除） |
+| 2 | 持久 profile `.harness/browser_profile` 作为 user-data-dir | **已删除**（改为一律使用一次性临时目录 `gui_{uuid}`） |
+| 3 | 登录成功后自动 `save_storage_state` | **已删除**（连同快照机制一并移除） |
+
+**现行行为**：
+
+- `navigate()` 为纯导航，不注入任何凭据
+- 登录态不做跨会话保持（用户明确要求取消 token 缓存）
+- 过期凭据自愈（`purge_auth_state`）也已删除
 
 ---
 
@@ -568,7 +590,8 @@ flowchart TD
 | **B 修错误源** | 稳定 ref / 真轮询 / 安全填值 / 真实事件 | `dom_script.rs`、`session.rs` | 连续两次提取 ref 不变；React 表单能填入；`isTrusted=true` |
 | **C 省 token** | snapshot diff + batch 执行器 | `snapshot.rs`[NEW]、`batch.rs`[NEW] | 同流程返回值字符数下降 ≥70% |
 | **D 一致性** | 工具面 6→5 / key 统一 / 去回退 / 操作锁 | `mod.rs`、`specs.rs`、`tools/mod.rs` | 工具清单恰为 5 个；多会话不串台 |
-| **E 登录闭环** | profile 接线 / 自动固化 / AUTH 门禁 / SOP | `session.rs`、`storage.rs`、`evaluator.rs`、`credential.rs`[NEW] | 未登录时 batch 被拦截；登录成功后重启免登 |
+| **E 登录闭环** | AUTH 门禁 / SOP | `session.rs`、`evaluator.rs`、`credential.rs` | 未登录时 batch 被拦截 |
+| **E' 登录态（已废止）** | ~~profile 接线 / 自动固化~~ | ~~`storage.rs`~~ | ~~登录成功后重启免登~~ → 2026-12-02 决策：浏览器不保留登录态 |
 | **F 收尾** | 前端精简 / 回归 | `BrowserInspector.tsx`、`static_system.rs`、`tools/tests.rs` | `cargo test` 全绿（基线 221 passed） |
 
 ### 关键量化验收
@@ -599,6 +622,6 @@ flowchart TD
 **仍然有效、不被本规范取代**：
 
 - `CONCURRENCY_AND_LOCK_ORDER_SPEC.md`（锁类型与锁序，本规范新增锁必须遵守）
-- `BROWSER_STORAGE_STATE_WORKFLOW_AND_TESTING_SPEC.md`（storage_state 机制，本规范沿用并接线）
+- `BROWSER_STORAGE_STATE_WORKFLOW_AND_TESTING_SPEC.md`（⚠️ **已废止**：`storage_state` 机制于 2026-12-02 整体删除，该文档内容不再适用）
 - `BROWSER_DEBUGGING_ENGINE_AND_CDP_RESILIENCE_SPEC.md` 中除工具清单外的全部内容
 - `BROWSER_CONTEXT_SANDBOX_AND_FRONTEND_DIAGNOSTICS_KNOWLEDGE.md`（前端诊断总线）

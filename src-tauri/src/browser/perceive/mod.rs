@@ -14,6 +14,19 @@
 //! - `lod`       LOD 分级渲染 + 视觉预算
 //! - `ax`        Accessibility 第二通道（阶段 6）
 
+pub mod dom_tree;
+pub mod dual_run;
 pub mod model;
 
+pub use dom_tree::{DomNodeSnapshot, DomTreeSnapshot, InteractiveKind};
+pub use dual_run::{compare, summary_line, DualRunReport};
 pub use model::{ElementDescriptor, ElementState, Lod, Obstruction, Rect};
+
+/// P0 双跑开关（2026-12-01）
+///
+/// 控制是否在 `probe_page` 时额外跑一次 CDP DOM 域采集，并写双跑对比日志。
+///
+/// - **默认开启**：P0 阶段需要收集足够样本才能判断新方案价值
+/// - **零风险**：只读采集 + 结果只进日志 + 异常静默，不影响任何现有行为
+/// - **一键关闭**：若发现异常（如拖慢 probe_page），把此常量改为 `false` 即可立即停用
+pub const DUAL_RUN_ENABLED: bool = true;

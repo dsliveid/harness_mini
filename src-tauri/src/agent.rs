@@ -2429,7 +2429,21 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
             } else {
                 None
             };
-            let mut normalized_result = crate::context::normalize_tool_output_for_ingress(&ctc.name, &result_text);
+            // 阶段 4b：不可重取工具（browser_*/load_browser_flow）在折叠之外额外落盘全量副本，
+            // 并附加引用行，使被折叠切掉的内容可从归档补取（入库折叠是全链路唯一折叠）。
+            // 归档 IO 失败或无会话目录时，内部静默降级为纯折叠，不改变工具调用的可见结果。
+            let session_dir_for_archive = {
+                let data_dir = state.data_dir.lock().clone();
+                data_dir.map(|d| d.join("sessions").join(session_id))
+            };
+            let archive_ctx = session_dir_for_archive.as_ref().map(|dir| {
+                crate::context::ArchiveCtx { session_dir: dir, call_id: &ctc.call_id }
+            });
+            let mut normalized_result = crate::context::normalize_tool_output_for_ingress_with_archive(
+                &ctc.name,
+                &result_text,
+                archive_ctx.as_ref(),
+            );
             let todo_first_enabled = !settings.disabled_sops.iter().any(|s| s == "todo_first_gate");
             let is_last_tool_in_step = tc_idx + 1 == total_tcs;
             let tool_msg = state.with_session_db(session_id, |conn| {
@@ -3188,14 +3202,9 @@ pub fn settle_turn_todos(
 
 
 fn truncate_preview(s: &str, max_chars: usize) -> String {
-    let s = s.trim().replace(['\r', '\n'], " ");
-    let mut chars = s.chars();
-    let truncated: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{truncated}...")
-    } else {
-        truncated
-    }
+    // 统一委托 `crate::text::clip_preview`：本处语义 = 折叠换行 + 按字符截断。
+    // 保留本瘦包装仅为兼容既有调用点，实现不再本地持有切片逻辑。
+    crate::text::clip_preview(s, max_chars, true)
 }
 
 /// 统一生成挂载到本步最后一条工具结果尾部的步数感知、临界预警与第 8 步意图门禁提示
@@ -4292,5 +4301,67 @@ mod tests {
         store::insert_tool_event(&conn, &ev_todo).unwrap();
         let _ = store::set_kv(&conn, &s.id, "todos", &ev_todo.params.to_string());
         assert!(build_step_feedback_suffix(&conn, &s.id, ws, false, true, 8, 50).is_none());
+    }
+
+    // ═══════════════ 阶段 4a：缓存硬约束 C3（尾巴可逆） ═══════════════
+    //
+    // 步数门禁尾巴由 build_step_feedback_suffix 生成，在 agent.rs:2447 以 push_str
+    // 追加到本步**最后一条** tool 消息末尾后落库。因此 tool 消息的 content 并非纯粹
+    // 的工具输出，而是「工具输出 + 框架尾巴」。
+    //
+    // 4b 若要对该消息做「剥离-裁剪-拼回」，必须先有确定的锚点依据：
+    // 尾巴长什么样、是否唯一、是否在末尾。以下测试把这三件事固定下来。
+
+    /// C3-a：尾巴特征稳定，且可被确定性地定位（剥离需依赖此特征）。
+    ///
+    /// 实测特征（勿凭想象改写）：尾巴以 `【` 起首的方括号标记开头，
+    /// 如 `【🛑 第 8 步门禁拦截】：…`、`【⏱️ 步数预算感知】：…`、`【⚠️ 临界步数紧急预警】：…`。
+    /// 4b 的剥离逻辑应以「末尾查找最近一次 `\n\n【`」为界，而非 markdown 标题。
+    #[test]
+    fn c3_feedback_suffix_has_stable_anchors() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        store::init_schema(&conn).unwrap();
+        let s = store::create_session(&conn, ".", None, "c3-anchor", "confirm").unwrap();
+        let ws = std::path::Path::new(".");
+
+        let fb = build_step_feedback_suffix(&conn, &s.id, ws, false, true, 8, 50).unwrap();
+        assert!(fb.starts_with('【'), "尾巴应以方括号标记开头；实际: {fb:.80}");
+        assert!(fb.contains("第 8 步门禁拦截"));
+        // 连续两次生成同样参数 → 文本完全一致（保证剥离-拼回幂等的前提）
+        let fb2 = build_step_feedback_suffix(&conn, &s.id, ws, false, true, 8, 50).unwrap();
+        assert_eq!(fb, fb2, "同参数下尾巴文本必须完全一致，否则拼回后前缀会漂移");
+    }
+
+    /// C3-b：尾巴拼接后仍只在末尾出现一次（唯一性 + 位置）。
+    ///
+    /// 模拟 agent.rs:2447 的实际拼接方式，断言剥离时可用
+    /// 「末尾的 `\n\n【`」无歧义定位。
+    #[test]
+    fn c3_feedback_suffix_appended_once_at_tail() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        store::init_schema(&conn).unwrap();
+        let s = store::create_session(&conn, ".", None, "c3-tail", "confirm").unwrap();
+        let ws = std::path::Path::new(".");
+
+        let tool_output = "登录页元素：\n<button @e1>登录</button>\n".repeat(200);
+        let fb = build_step_feedback_suffix(&conn, &s.id, ws, false, true, 8, 50).unwrap();
+
+        // 复刻 agent.rs:2447-2448 的拼接
+        let mut composed = tool_output.clone();
+        composed.push_str("\n\n");
+        composed.push_str(&fb);
+
+        assert!(composed.ends_with(&fb), "尾巴必须位于末尾");
+        // 剥离后必须精确还原工具输出（剥离-拼回完全可逆）
+        let stripped = composed.strip_suffix(&fb).unwrap().strip_suffix("\n\n").unwrap();
+        assert_eq!(stripped, tool_output, "剥离-拼回必须完全可逆");
+
+        // 唯一性：拼接用的分隔符「\n\n【」在整条消息中只应出现一次。
+        // 工具输出本身不含该序列时，可用它作为无歧义的剥离边界。
+        assert_eq!(
+            composed.matches("\n\n【").count(),
+            1,
+            "剥离边界「\\n\\n【」在整条消息中必须唯一，否则定位有歧义"
+        );
     }
 }

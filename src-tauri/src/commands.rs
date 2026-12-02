@@ -1161,6 +1161,16 @@ pub async fn save_attachment(
         mime_type
     };
 
+    // 8. 图片降采样衍生：长边 >1536 时生成 `*_llm.<ext>` 供大模型注入使用。
+    //
+    // 设计约束（详见 docs/VISION_REALTIME_DYNAMIC_PERCEPTION_AND_TOKEN_GOVERNANCE_SPEC.md §10）：
+    // 1. 原图字节绝不改写（UI 预览保真 + 参数可回滚，避免不可逆损毁）；
+    // 2. 衍生文件一次性生成后固定，保证历史前缀字节恒定（保护全量 KV Cache）；
+    // 3. 任何失败均静默回退，绝不阻断附件保存主流程。
+    if is_img {
+        generate_llm_image_derivative(&target_path).await;
+    }
+
     Ok(crate::models::Attachment {
         id,
         name,
@@ -1169,6 +1179,66 @@ pub async fn save_attachment(
         path: target_path.to_string_lossy().to_string(),
         is_image: is_img,
     })
+}
+
+/// 大模型注入用图片降采样上限（长边像素）
+const LLM_IMAGE_MAX_EDGE: u32 = 1536;
+
+/// 为图片附件生成大模型注入用降采样衍生文件（`<stem>_llm.<ext>`）。
+///
+/// 仅当长边严格大于 [`LLM_IMAGE_MAX_EDGE`] 时生成；否则直接返回（小图不放大，避免无意义膨胀）。
+/// 全流程 CPU 密集编解码，包裹在 `spawn_blocking` 中避免阻塞 tokio 工作线程。
+async fn generate_llm_image_derivative(original_path: &std::path::Path) {
+    // 幂等：衍生文件已存在则跳过（保证字节恒定）
+    let Some(derivative_path) = llm_derivative_path(original_path) else {
+        return;
+    };
+    if derivative_path.exists() {
+        return;
+    }
+
+    let src = original_path.to_path_buf();
+    let dst = derivative_path.clone();
+
+    let _ = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let bytes = std::fs::read(&src).map_err(|e| format!("读取原图失败: {e}"))?;
+        let img = image::load_from_memory(&bytes).map_err(|e| format!("解析图片失败: {e}"))?;
+
+        let (w, h) = (img.width(), img.height());
+        let max_edge = w.max(h);
+        if max_edge <= LLM_IMAGE_MAX_EDGE {
+            // 长边在阈值内，不生成衍生文件，注入时回退原图
+            return Ok(());
+        }
+
+        // 等比缩放计算目标尺寸（至少 1px，防止极小比值导致零尺寸）
+        let scale = LLM_IMAGE_MAX_EDGE as f64 / max_edge as f64;
+        let new_w = ((w as f64 * scale).round() as u32).max(1);
+        let new_h = ((h as f64 * scale).round() as u32).max(1);
+        let resized = img.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3);
+
+        // 含透明通道的图保留 PNG，避免透明背景被填黑
+        if resized.color().has_alpha() {
+            resized.save_with_format(&dst, image::ImageFormat::Png)
+                .map_err(|e| format!("保存衍生 PNG 失败: {e}"))?;
+        } else {
+            let rgb = resized.to_rgb8();
+            rgb.save_with_format(&dst, image::ImageFormat::Jpeg)
+                .map_err(|e| format!("保存衍生 JPEG 失败: {e}"))?;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// 推导衍生文件路径：`photo.jpg` → `photo_llm.jpg`；`photo.png` → `photo_llm.png`。
+///
+/// 返回 `None` 表示无法推导（如无扩展名），此时调用方直接回退原图。
+pub(crate) fn llm_derivative_path(original_path: &std::path::Path) -> Option<PathBuf> {
+    let stem = original_path.file_stem()?.to_string_lossy().to_string();
+    let ext = original_path.extension()?.to_string_lossy().to_string();
+    let file_name = format!("{stem}_llm.{ext}");
+    Some(original_path.with_file_name(file_name))
 }
 
 #[tauri::command]
@@ -4714,7 +4784,7 @@ pub async fn browser_user_interact(
     x: Option<f64>,
     y: Option<f64>,
     text: Option<String>,
-) -> Result<(), String> {
+) -> Result<serde_json::Value, String> {
     let session = crate::browser::global_browser_manager()
         .get(&session_id)
         .await
@@ -4726,16 +4796,97 @@ pub async fn browser_user_interact(
                 let clean = t.trim();
                 if clean.starts_with('@') || !clean.is_empty() {
                     let _ = session.interact("click", clean, None).await?;
-                    return Ok(());
+                    // @ref 路径无坐标，无法做 elementFromPoint 判定；焦点来源按 native 处理
+                    let focus = session.query_focused_element(None, None, false).await;
+                    return Ok(serde_json::json!({ "clicked": true, "focus": focus }));
                 }
             }
             let px = x.unwrap_or(0.0);
             let py = y.unwrap_or(0.0);
-            session.user_click(px, py).await
+            // user_click 返回「是否执行了精确兜底聚焦」，用于标记 focus.source
+            let fallback_applied = session.user_click(px, py).await?;
+            // 点击后查询焦点元素：前端据此判断是否把键盘焦点切到面板输入框
+            // （聚焦语义重构，2026-12-02）
+            let focus = session
+                .query_focused_element(Some(px), Some(py), fallback_applied)
+                .await;
+            Ok(serde_json::json!({ "clicked": true, "focus": focus }))
         }
         "type" => {
             let t = text.unwrap_or_default();
-            session.user_type_text(&t).await
+            session.user_type_text(&t).await?;
+            Ok(serde_json::json!({ "typed": true }))
+        }
+        // 【2026-12-02】按键穿透：把 Backspace / Delete 等按键真实派发进网页。
+        //
+        // 使用场景：外层输入框为空时按退格，用户意图是「删网页里的字」而非「删外层空框」。
+        // 底层能力由 `session.dispatch_key()` 提供（已支持 Backspace/Delete/Tab/方向键等）。
+        "key" => {
+            let k = text.unwrap_or_default();
+            let key = k.trim();
+            if key.is_empty() {
+                return Err("缺少按键名".to_string());
+            }
+            let ok = session.dispatch_key(key).await;
+            if !ok {
+                return Err(format!("不支持的按键: {key}"));
+            }
+            Ok(serde_json::json!({ "keySent": key }))
+        }
+        // 【2026-12-02】一次性清空网页当前聚焦输入框（Ctrl+Backspace 使用）。
+        //
+        // 为什么不用逐次 Backspace：长文本要按几十次，体验不可接受。
+        // 为什么不用简单的 `el.value = ''`：React/Vue 受控组件会拦截直接赋值，
+        // 必须走原型链原生 setter 并派发 input/change 事件，双向绑定才会同步。
+        "clear" => {
+            let script = r#"(() => {
+    try {
+        const a = document.activeElement;
+        if (!a || a === document.body || a === document.documentElement) {
+            return { cleared: false, reason: 'no-focus' };
+        }
+        const tag = (a.tagName || '').toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA') {
+            const proto = tag === 'INPUT' ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+            const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+            if (desc && desc.set) {
+                desc.set.call(a, '');
+            } else {
+                a.value = '';
+            }
+            a.dispatchEvent(new Event('input', { bubbles: true }));
+            a.dispatchEvent(new Event('change', { bubbles: true }));
+            return { cleared: true };
+        }
+        if (a.isContentEditable === true) {
+            a.textContent = '';
+            a.dispatchEvent(new InputEvent('input', { bubbles: true }));
+            return { cleared: true };
+        }
+        return { cleared: false, reason: 'not-editable' };
+    } catch (e) {
+        return { cleared: false, reason: String(e) };
+    }
+})()"#;
+            let res = session
+                .cdp()
+                .send(
+                    "Runtime.evaluate",
+                    Some(serde_json::json!({
+                        "expression": script,
+                        "returnByValue": true
+                    })),
+                    Some(session.target_session_id()),
+                    std::time::Duration::from_secs(3),
+                )
+                .await?;
+            let cleared = res
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.get("cleared"))
+                .and_then(|c| c.as_bool())
+                .unwrap_or(false);
+            Ok(serde_json::json!({ "cleared": cleared }))
         }
         _ => Err(format!("不支持的人工交互动作: {action}")),
     }
@@ -4786,177 +4937,6 @@ pub async fn browser_navigate_url(
         ),
         Err(e) => crate::browser::diag::log("command", format!("navigate 失败: {e}")),
     }
-    res
-}
-
-#[tauri::command]
-pub async fn save_browser_storage_state(
-    state: State<'_, crate::AppState>,
-    session_id: String,
-) -> Result<String, String> {
-    let session = crate::browser::global_browser_manager()
-        .get(&session_id)
-        .await
-        .ok_or_else(|| "当前会话暂无活动的浏览器调试实例".to_string())?;
-
-    let ws_path = {
-        let db = state.db.lock();
-        let raw_ws = store::get_session(&db, &session_id)?
-            .map(|s| s.workspace_path)
-            .unwrap_or_default();
-        std::path::PathBuf::from(raw_ws)
-    };
-
-    // 智能解析有效的工作区根目录（优先使用 session 已绑定目录或全局数据目录兜底）
-    let effective_ws = if !ws_path.as_os_str().is_empty() && ws_path.exists() {
-        ws_path
-    } else if let Some(sws) = session.get_workspace().await {
-        if sws.exists() { sws } else { crate::browser::storage::resolve_storage_workspace(&ws_path) }
-    } else {
-        crate::browser::storage::resolve_storage_workspace(&ws_path)
-    };
-
-    let curr_url = session.get_debug_state().await.ok().map(|d| d.url);
-    let state_res = crate::browser::storage::save_storage_state(
-        session.cdp(),
-        session.target_session_id(),
-        &effective_ws,
-        curr_url.as_deref(),
-    )
-    .await?;
-
-    let path = crate::browser::storage::get_storage_state_path(&effective_ws, curr_url.as_deref());
-    let filename = path.file_name().and_then(|f| f.to_str()).unwrap_or("storage_state.json");
-    let total_storage = state_res.local_storage.len() + state_res.session_storage.len();
-
-    Ok(format!(
-        "已成功固化【{}】登录态：{} 个 Cookie，{} 个 Storage 项 (Token/Cache 已锁定)",
-        filename,
-        state_res.cookies.len(),
-        total_storage
-    ))
-}
-
-#[tauri::command]
-pub async fn restore_browser_storage_state(
-    state: State<'_, crate::AppState>,
-    session_id: String,
-) -> Result<bool, String> {
-    let session = crate::browser::global_browser_manager()
-        .get(&session_id)
-        .await
-        .ok_or_else(|| "当前会话暂无活动的浏览器调试实例".to_string())?;
-
-    let ws_path = {
-        let db = state.db.lock();
-        let raw_ws = store::get_session(&db, &session_id)?
-            .map(|s| s.workspace_path)
-            .unwrap_or_default();
-        std::path::PathBuf::from(raw_ws)
-    };
-
-    let effective_ws = if !ws_path.as_os_str().is_empty() && ws_path.exists() {
-        ws_path
-    } else if let Some(sws) = session.get_workspace().await {
-        if sws.exists() { sws } else { crate::browser::storage::resolve_storage_workspace(&ws_path) }
-    } else {
-        crate::browser::storage::resolve_storage_workspace(&ws_path)
-    };
-
-    let curr_url = session.get_debug_state().await.ok().map(|d| d.url);
-    crate::browser::storage::restore_storage_state(
-        session.cdp(),
-        session.target_session_id(),
-        &effective_ws,
-        curr_url.as_deref(),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn get_browser_storage_state_summary(
-    state: State<'_, crate::AppState>,
-    session_id: String,
-) -> Result<crate::browser::StorageStateSummary, String> {
-    let session = crate::browser::global_browser_manager().get(&session_id).await;
-
-    let ws_path = {
-        let db = state.db.lock();
-        let raw_ws = store::get_session(&db, &session_id)?
-            .map(|s| s.workspace_path)
-            .unwrap_or_default();
-        std::path::PathBuf::from(raw_ws)
-    };
-
-    let effective_ws = if !ws_path.as_os_str().is_empty() && ws_path.exists() {
-        ws_path
-    } else if let Some(ref s) = session {
-        if let Some(sws) = s.get_workspace().await {
-            if sws.exists() { sws } else { crate::browser::storage::resolve_storage_workspace(&ws_path) }
-        } else {
-            crate::browser::storage::resolve_storage_workspace(&ws_path)
-        }
-    } else {
-        crate::browser::storage::resolve_storage_workspace(&ws_path)
-    };
-
-    let curr_url = if let Some(ref s) = session {
-        s.get_debug_state().await.ok().map(|d| d.url)
-    } else {
-        None
-    };
-
-    Ok(crate::browser::storage::get_storage_state_summary(&effective_ws, curr_url.as_deref()))
-}
-
-#[tauri::command]
-pub async fn clear_browser_storage_state(
-    state: State<'_, crate::AppState>,
-    session_id: String,
-) -> Result<bool, String> {
-    let session = crate::browser::global_browser_manager().get(&session_id).await;
-
-    let ws_path = {
-        let db = state.db.lock();
-        let raw_ws = store::get_session(&db, &session_id)?
-            .map(|s| s.workspace_path)
-            .unwrap_or_default();
-        std::path::PathBuf::from(raw_ws)
-    };
-
-    let effective_ws = if !ws_path.as_os_str().is_empty() && ws_path.exists() {
-        ws_path
-    } else if let Some(ref s) = session {
-        if let Some(sws) = s.get_workspace().await {
-            if sws.exists() { sws } else { crate::browser::storage::resolve_storage_workspace(&ws_path) }
-        } else {
-            crate::browser::storage::resolve_storage_workspace(&ws_path)
-        }
-    } else {
-        crate::browser::storage::resolve_storage_workspace(&ws_path)
-    };
-
-    let curr_url = if let Some(ref s) = session {
-        s.get_debug_state().await.ok().map(|d| d.url)
-    } else {
-        None
-    };
-
-    let res = crate::browser::storage::clear_storage_state(&effective_ws, curr_url.as_deref());
-
-    if let Some(ref s) = session {
-        let sid = Some(s.target_session_id());
-        // 彻底清理当前运行中浏览器视窗的 Cookies 与 Web Storage，防止内存残留
-        let _ = s.cdp().send("Network.clearBrowserCookies", None, sid, std::time::Duration::from_secs(3)).await;
-        let _ = s.cdp().send("Runtime.evaluate", Some(serde_json::json!({
-            "expression": "try { localStorage.clear(); } catch (_) {} try { sessionStorage.clear(); } catch (_) {}",
-            "returnByValue": false
-        })), sid, std::time::Duration::from_secs(3)).await;
-
-        // 重新加载页面使清理生效
-        let _ = s.cdp().send("Page.reload", Some(serde_json::json!({ "ignoreCache": true })), sid, std::time::Duration::from_secs(5)).await;
-    }
-
     res
 }
 
@@ -5021,6 +5001,17 @@ pub async fn browser_scroll_viewport(
 }
 
 #[tauri::command]
+pub async fn browser_reload_page(
+    session_id: String,
+) -> Result<crate::browser::BrowserDebugState, String> {
+    let session = crate::browser::global_browser_manager()
+        .get(&session_id)
+        .await
+        .ok_or_else(|| "当前会话暂无活动的浏览器调试实例".to_string())?;
+    session.reload_page().await
+}
+
+#[tauri::command]
 pub async fn browser_open_devtools_window(
     session_id: String,
 ) -> Result<(), String> {
@@ -5034,6 +5025,68 @@ pub async fn browser_open_devtools_window(
 #[tauri::command]
 pub fn list_agent_sops() -> Result<Vec<crate::sop_catalog::SopItem>, String> {
     Ok(crate::sop_catalog::get_sop_catalog())
+}
+
+// ==================== 浏览器调试日志（Browser Journal） ====================
+
+/// 开启/关闭调试日志（默认关闭；每次启动强制回归关闭）
+#[tauri::command]
+pub async fn browser_journal_set_enabled(enabled: bool) -> Result<bool, String> {
+    Ok(crate::browser::journal::set_enabled(enabled))
+}
+
+/// 分页查询调试日志（列表级，仅元数据 + 首行标题）
+#[tauri::command]
+pub async fn browser_journal_query(
+    q: crate::browser::journal::types::JournalQuery,
+) -> Result<crate::browser::journal::types::JournalPage, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::browser::journal::query(&q))
+        .await
+        .map_err(|e| format!("查询调试日志失败: {e}"))?
+}
+
+/// 读取单条事件完整内容（点击详情时才调用）
+#[tauri::command]
+pub async fn browser_journal_event(
+    id: u64,
+) -> Result<crate::browser::journal::types::JournalEvent, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::browser::journal::read_event(id))
+        .await
+        .map_err(|e| format!("读取调试日志详情失败: {e}"))?
+}
+
+/// 读取被截断事件的完整原文分片
+#[tauri::command]
+pub async fn browser_journal_text(id: u64) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::browser::journal::read_text(id))
+        .await
+        .map_err(|e| format!("读取完整原文失败: {e}"))?
+}
+
+/// 清空调试日志（含 texts 分片）
+#[tauri::command]
+pub async fn browser_journal_clear() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(crate::browser::journal::clear)
+        .await
+        .map_err(|e| format!("清空调试日志失败: {e}"))?
+}
+
+/// 导出调试日志，返回导出文件路径
+#[tauri::command]
+pub async fn browser_journal_export(target: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = target.map(std::path::PathBuf::from);
+        crate::browser::journal::export(p.as_deref())
+    })
+    .await
+    .map_err(|e| format!("导出调试日志失败: {e}"))?
+}
+
+/// 调试日志运行状态与统计
+#[tauri::command]
+pub async fn browser_journal_stats(
+) -> Result<crate::browser::journal::types::JournalStats, String> {
+    Ok(crate::browser::journal::stats())
 }
 
 #[cfg(test)]

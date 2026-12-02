@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ActivePlanDetail, ApprovalRule, Attachment, CollaboratorCreateInput, CollaboratorUpdateInput, ContextViewport, CurrentBoard, DataStatus, DbStats, OptimizeResult, FileTextContent, GrowthItem, Message, MergeSummary, PlanSummary, TimelineTask, TimelineTaskItem, TaskType, TaskStatus, FocusFloatingTarget, Project, ProjectLink, ProjectSopInfo, RunningSession, Session, SessionActiveState, SessionCompaction, SessionCreateInput, SessionModelsUpdateInput, Settings, SkillItem, TempAlloc, TempChanges, TempFileDiff, TempInfo, TokenStatsReport, ToolEvent, ToolInfo, ViewerTabItem, DiffHunk, FileOutlineItem, LongTask, TaskCheckpoint, TaskSubItem, PathInspectResult, SnapshotFileDiff, RevertResult, ReapplyResult, PurgeResult, JevCfg, PlanReviewReport, ToolLogFilter, ToolLogQueryResult, LlmRequestTrace, DirectDecisionResult, BrowserDebugState, ViewportInfo, InteractiveElement, McpServerConfig, McpToolDefinition, StorageStateSummary, PageHealthState } from "./types";
+import type { ActivePlanDetail, ApprovalRule, Attachment, CollaboratorCreateInput, CollaboratorUpdateInput, ContextViewport, CurrentBoard, DataStatus, DbStats, OptimizeResult, FileTextContent, GrowthItem, Message, MergeSummary, PlanSummary, TimelineTask, TimelineTaskItem, TaskType, TaskStatus, FocusFloatingTarget, Project, ProjectLink, ProjectSopInfo, RunningSession, Session, SessionActiveState, SessionCompaction, SessionCreateInput, SessionModelsUpdateInput, Settings, SkillItem, TempAlloc, TempChanges, TempFileDiff, TempInfo, TokenStatsReport, ToolEvent, ToolInfo, ViewerTabItem, DiffHunk, FileOutlineItem, LongTask, TaskCheckpoint, TaskSubItem, PathInspectResult, SnapshotFileDiff, RevertResult, ReapplyResult, PurgeResult, JevCfg, PlanReviewReport, ToolLogFilter, ToolLogQueryResult, LlmRequestTrace, DirectDecisionResult, BrowserDebugState, ViewportInfo, InteractiveElement, McpServerConfig, McpToolDefinition, PageHealthState, BrowserInteractResult, FocusedElementInfo, JournalSummary, JournalEvent, JournalQuery, JournalPage, JournalStats, JournalKind } from "./types";
 
 /**
  * 读请求防重入去重拦截器：
@@ -479,8 +479,11 @@ export const ipc = {
     invoke<BrowserDebugState>("get_browser_debug_state", { sessionId }),
   browserNavigateUrl: (sessionId: string, url: string) =>
     invoke<BrowserDebugState>("browser_navigate_url", { sessionId, url }),
+  /** 真正重加载当前页面（等价 F5）。区别于 getBrowserDebugState（只重取快照）。 */
+  browserReloadPage: (sessionId: string) =>
+    invoke<BrowserDebugState>("browser_reload_page", { sessionId }),
   browserUserInteract: (sessionId: string, action: string, x?: number, y?: number, text?: string) =>
-    invoke<void>("browser_user_interact", {
+    invoke<BrowserInteractResult>("browser_user_interact", {
       sessionId,
       action,
       x: x ?? null,
@@ -502,14 +505,6 @@ export const ipc = {
     invoke<void>("browser_open_devtools_window", { sessionId }),
   closeBrowserSession: (sessionId: string) =>
     invoke<void>("close_browser_session", { sessionId }),
-  saveBrowserStorageState: (sessionId: string) =>
-    invoke<string>("save_browser_storage_state", { sessionId }),
-  restoreBrowserStorageState: (sessionId: string) =>
-    invoke<boolean>("restore_browser_storage_state", { sessionId }),
-  getBrowserStorageStateSummary: (sessionId: string) =>
-    invoke<StorageStateSummary>("get_browser_storage_state_summary", { sessionId }),
-  clearBrowserStorageState: (sessionId: string) =>
-    invoke<boolean>("clear_browser_storage_state", { sessionId }),
 
   // MCP 服务管理 (Model Context Protocol)
   listMcpServers: () =>
@@ -522,9 +517,25 @@ export const ipc = {
     invoke<McpToolDefinition[]>("test_mcp_server", { command, args, env }),
   reloadMcpServers: () =>
     invoke<void>("reload_mcp_servers"),
+
+  // ==================== 浏览器调试日志（Browser Journal） ====================
+  journalSetEnabled: (enabled: boolean) =>
+    invoke<boolean>("browser_journal_set_enabled", { enabled }),
+  journalQuery: (q: JournalQuery) =>
+    invoke<JournalPage>("browser_journal_query", { q }),
+  journalEvent: (id: number) =>
+    invoke<JournalEvent>("browser_journal_event", { id }),
+  journalText: (id: number) =>
+    invoke<string>("browser_journal_text", { id }),
+  journalClear: () =>
+    invoke<void>("browser_journal_clear"),
+  journalExport: (target?: string) =>
+    invoke<string>("browser_journal_export", { target: target ?? null }),
+  journalStats: () =>
+    invoke<JournalStats>("browser_journal_stats"),
 };
 
-export type { ActivePlanDetail, PlanSummary, TimelineTask, TimelineTaskItem, TaskType, TaskStatus, FocusFloatingTarget, Message, Session, SessionActiveState, Project, ProjectLink, RunningSession, Settings, ToolEvent, DataStatus, TempAlloc, TempInfo, MergeSummary, GrowthItem, SkillItem, ProjectSopInfo, TokenStatsReport, CollaboratorCreateInput, CollaboratorUpdateInput, SessionCreateInput, SessionModelsUpdateInput, FileTextContent, ViewerTabItem, FileOutlineItem, DiffHunk, LongTask, TaskCheckpoint, TaskSubItem, PathInspectResult, SnapshotFileDiff, RevertResult, ReapplyResult, BrowserDebugState, ViewportInfo, InteractiveElement, McpServerConfig, McpToolDefinition, StorageStateSummary, PageHealthState };
+export type { ActivePlanDetail, PlanSummary, TimelineTask, TimelineTaskItem, TaskType, TaskStatus, FocusFloatingTarget, Message, Session, SessionActiveState, Project, ProjectLink, RunningSession, Settings, ToolEvent, DataStatus, TempAlloc, TempInfo, MergeSummary, GrowthItem, SkillItem, ProjectSopInfo, TokenStatsReport, CollaboratorCreateInput, CollaboratorUpdateInput, SessionCreateInput, SessionModelsUpdateInput, FileTextContent, ViewerTabItem, FileOutlineItem, DiffHunk, LongTask, TaskCheckpoint, TaskSubItem, PathInspectResult, SnapshotFileDiff, RevertResult, ReapplyResult, BrowserDebugState, ViewportInfo, InteractiveElement, McpServerConfig, McpToolDefinition, PageHealthState, BrowserInteractResult, FocusedElementInfo, JournalSummary, JournalEvent, JournalQuery, JournalPage, JournalStats, JournalKind };
 
 
 

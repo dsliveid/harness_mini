@@ -50,7 +50,7 @@ function ItemMenu({
   items,
   onClose,
 }: {
-  items: { label: string; danger?: boolean; onClick: () => void }[];
+  items: { label: string; danger?: boolean; title?: string; onClick: () => void }[];
   onClose: () => void;
 }) {
   return (
@@ -71,6 +71,7 @@ function ItemMenu({
           <button
             key={it.label}
             className={`w-full text-left px-3 py-1.5 text-[13px] hover:bg-panel3 transition-colors ${it.danger ? "text-red-400" : "text-ink"}`}
+            title={it.title}
             onClick={(e) => {
               e.stopPropagation();
               onClose();
@@ -104,7 +105,7 @@ interface SessionRowProps {
   onSelect: (id: string) => void;
   onToggleMenu: (id: string) => void;
   onCloseMenu: () => void;
-  menuItems: { label: string; danger?: boolean; onClick: () => void }[];
+  menuItems: { label: string; danger?: boolean; title?: string; onClick: () => void }[];
 }
 
 const SessionRow = memo(function SessionRow({
@@ -232,7 +233,40 @@ export function Sidebar() {
   // 未归入项目（纯对话）的会话
   const ungrouped = sorted.filter((s) => !s.projectId);
 
+  // 复制文本到剪贴板：优先 Clipboard API，非安全上下文/权限受限时降级到 execCommand
+  const copyText = async (text: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      /* 继续走降级分支 */
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-1000px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleCopySessionId = async (sessionId: string) => {
+    const ok = await copyText(sessionId);
+    pushToast(ok ? `已复制会话 ID：${sessionId}` : `复制失败，会话 ID：${sessionId}`, ok ? "success" : undefined);
+  };
+
   const sessionMenu = (s: Session) => [
+    { label: "复制会话 ID", title: s.id, onClick: () => void handleCopySessionId(s.id) },
     { label: "会话设置", onClick: () => setSessionSettings(s.id) },
     { label: "重命名", onClick: async () => {
         const t = await askPrompt({ title: "重命名会话", value: s.title });

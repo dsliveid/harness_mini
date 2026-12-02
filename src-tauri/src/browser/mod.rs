@@ -4,12 +4,14 @@ pub mod detector;
 pub mod diag;
 pub mod dom_script;
 pub mod evaluator;
+pub mod flows;
+pub mod focus;
 pub mod fs_probe;
+pub mod journal;
 pub mod login_sop;
 pub mod perceive;
 pub mod session;
 pub mod snapshot;
-pub mod storage;
 pub mod transport;
 
 pub use perceive::model::{
@@ -18,11 +20,6 @@ pub use perceive::model::{
 pub use transport::{global_browser_daemon, BrowserDaemon, CdpClient};
 pub use evaluator::{evaluate_page_state, PageHealthState};
 pub use session::{BrowserDebugState, BrowserSession, ViewportInfo};
-pub use storage::{
-    clear_storage_state, ensure_gitignore_entries, get_storage_state_path,
-    get_storage_state_summary, restore_storage_state, save_storage_state,
-    storage_filename_for_url, StorageState, StorageStateSummary,
-};
 
 use crate::tools::ToolCtx;
 use serde_json::Value;
@@ -145,6 +142,22 @@ fn get_session_key(ctx: &ToolCtx) -> String {
 }
 
 pub async fn browser_navigate(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
+    if !journal::is_enabled() {
+        return browser_navigate_inner(args, ctx).await;
+    }
+    let t0 = std::time::Instant::now();
+    journal::record_tool_call(ctx, "browser_navigate", args);
+    let res = browser_navigate_inner(args, ctx).await;
+    journal::record_tool_result(
+        ctx,
+        "browser_navigate",
+        t0.elapsed().as_millis() as u64,
+        &res,
+    );
+    res
+}
+
+async fn browser_navigate_inner(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
     let url = args
         .get("url")
         .and_then(|v| v.as_str())
@@ -189,6 +202,17 @@ pub async fn browser_navigate(args: &Value, ctx: &ToolCtx) -> Result<String, Str
 }
 
 pub async fn browser_batch(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
+    if !journal::is_enabled() {
+        return browser_batch_inner(args, ctx).await;
+    }
+    let t0 = std::time::Instant::now();
+    journal::record_tool_call(ctx, "browser_batch", args);
+    let res = browser_batch_inner(args, ctx).await;
+    journal::record_tool_result(ctx, "browser_batch", t0.elapsed().as_millis() as u64, &res);
+    res
+}
+
+async fn browser_batch_inner(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
     let session_key = get_session_key(ctx);
     let manager = global_browser_manager();
     let session = manager
@@ -199,10 +223,37 @@ pub async fn browser_batch(args: &Value, ctx: &ToolCtx) -> Result<String, String
     // 操作互斥：防并发批次与人工接管交错在同一 CDP target 上
     let _guard = session.acquire_op_lock().await?;
 
-    // 登录硬门禁：未登录时直接返回结构化 AUTH_REQUIRED + SOP 路径，
-    // 避免 Agent 忽略软提示继续点业务按钮（原设计只在 markdown 里放一行 ⚠️）。
-    // 例外：批次自身已包含登录动作时不拦截，避免自锁。
-    if !batch::batch_looks_like_login(args) {
+    // ===== 参数归一化（2026-11-30 七期新增，必须在登录门禁之前）=====
+    //
+    // 实测（会话 94aba16d seq=5-6）：模型发出 {"action":"fill","ref":"@e123"}（字段名错误），
+    // 导致 batch_looks_like_login / batch_is_readonly_only 都读不到 op → 都返回 false
+    // → 被登录门禁误报成 AUTH_REQUIRED。模型以为需要登录，去读 SOP 后重发，白白浪费 3 步。
+    //
+    // 修复：参数校验与别名归一化前移到门禁之前。
+    //   - 格式确实错误 → 立即返回 INVALID_ARGUMENT（明确告知正确字段名）
+    //   - 只是用了别名 → 自动归一化 + 记录告警，后续流程正常走
+    let normalized = batch::normalize_batch_args(args)?;
+    let normalized_args = &normalized.args;
+    let alias_warnings = &normalized.warnings;
+
+    // ===== 登录门禁（2026-11-30 九期重构：从「硬拦截」改为「执行 + 分级提醒」）=====
+    //
+    // 历史问题（连续 3 个会话复现，八轮补丁未收敛）：
+    // 旧判据 `batch_looks_like_login()` 用 `target.contains("password") || value.contains("${secret:")`
+    // 假设模型必用 `input[type=password]` + `${secret:}` 占位符。
+    //
+    // 实测原始参数（会话 9ee7374f）：
+    //   seq=29: {"op":"fill","target":"@ee2677aba","value":"zyt"}
+    //           {"op":"fill","target":"@ee0593220","value":"123qwe,."}
+    //   字段完全合法，但 target 是哈希 ref（不含 "password"）、value 是明文（不含 "${secret:"）
+    //   → 判据两个条件都不命中 → 被误判为「非登录批次」→ 硬拦截 → 返回 AUTH_REQUIRED
+    //
+    // 代价对比：
+    //   · 误拦截：模型卡死、5~10 步浪费、用户困惑（已连续 3 个会话出现）
+    //   · 误放行：在登录页点了一次业务按钮 → 元素不存在 → 一次失败，模型看到错误自然调整
+    //   结论：**误放行代价远小于误拦截**。因此改为「默认放行 + 提醒」。
+    let mut auth_notice: Option<String> = None;
+    if !batch::batch_is_readonly_only(normalized_args) {
         if let Ok(st) = session.get_debug_state().await {
             if let crate::browser::evaluator::PageHealthState::Unauthenticated { current_url, reason } = &st.page_state {
                 let ws = if ctx.workspace.as_os_str().is_empty() {
@@ -210,7 +261,13 @@ pub async fn browser_batch(args: &Value, ctx: &ToolCtx) -> Result<String, String
                 } else {
                     ctx.workspace.clone()
                 };
-                return Err(login_sop::auth_required_message(&ws, current_url, reason));
+                // 只在「写操作 + 看起来不像登录动作」时提醒（避免登录流程本身被噪音干扰）
+                let has_write = batch::batch_has_write_ops(normalized_args);
+                let looks_login = batch::batch_looks_like_login(normalized_args);
+                if has_write && !looks_login {
+                    auth_notice = Some(build_auth_notice(&st, &ws, current_url, reason));
+                }
+                // 注意：不 return，继续执行批次
             }
         }
     }
@@ -234,7 +291,7 @@ pub async fn browser_batch(args: &Value, ctx: &ToolCtx) -> Result<String, String
         crate::browser::credential::load_secret(ws, mk, key).ok().flatten()
     };
 
-    let outcome = match batch::execute_batch(&session, args, &lookup).await {
+    let outcome = match batch::execute_batch(&session, normalized_args, &lookup).await {
         Ok(o) => o,
         Err(e) => {
             if e.contains("channel closed") || e.contains("CDP 连接已断开") {
@@ -249,10 +306,146 @@ pub async fn browser_batch(args: &Value, ctx: &ToolCtx) -> Result<String, String
         manager.close(&session_key).await;
     }
 
-    Ok(batch::render_outcome(&outcome))
+    let mut rendered = batch::render_outcome(&outcome);
+
+    // 十一期：结果含告警/失败时，提示日志路径（避免用户手工拷贝诊断数据）
+    let has_problem = !outcome.ok
+        || rendered.contains("⚠️")
+        || rendered.contains("❌");
+    if has_problem {
+        rendered.push_str(&format!(
+            "\n> 📄 详细诊断已写入日志：`{}`（含本次调用的完整 JS 返回/失败原因，无需手工拷贝对话）\n",
+            crate::browser::diag::log_path_hint()
+        ));
+    }
+
+    // 未登录提醒（九期新增）：非阻断，仅追加在结果开头
+    if let Some(ref notice) = auth_notice {
+        rendered = format!("{notice}{rendered}");
+    }
+
+    // 别名兼容告警（七期新增）：用了旧字段名但已自动纠正，提示模型下次用正确字段
+    if !alias_warnings.is_empty() {
+        let warn_block = format!(
+            "> ⚠️ **参数兼容提示**：{}。\n\
+             > 已自动按正确字段名处理。正确写法：`{{\"op\":\"fill\",\"target\":\"@e123\",\"value\":\"xxx\"}}`\n\
+             > （字段名是 `op` 不是 `action`，是 `target` 不是 `ref`）\n\n",
+            alias_warnings.join("；")
+        );
+        rendered = format!("{warn_block}{rendered}");
+    }
+
+    Ok(rendered)
+}
+
+/// 构造未登录场景下的「非阻断」提醒（2026-11-30 九期新增）
+///
+/// 与旧的 `format_auth_diagnosis` 的区别：
+/// - 旧版用于 `return Err(...)` 硬拦截，导致模型卡死
+/// - 新版只作为**执行结果的前缀提醒**，批次照常执行
+fn build_auth_notice(
+    st: &BrowserDebugState,
+    workspace: &std::path::Path,
+    current_url: &str,
+    reason: &str,
+) -> String {
+    let el_count = st.elements.len();
+    let mut out = format!(
+        "> ⚠️ **当前页面处于未登录态**（原因：`{reason}`，URL：`{current_url}`）\n\
+         > 本批次含写操作，但它看起来不像登录动作。已**照常执行**（不再阻断，避免卡死）。\n\
+         > 若这是业务操作，很可能因未登录而失败——请确认是否需要先完成登录。\n"
+    );
+    out.push_str(&format!("> 可交互元素：{el_count} 个\n"));
+
+    if el_count == 0 {
+        out.push_str(
+            "> ⚠️ **页面无可交互元素，登录表单未渲染**。可能原因：站点要求人工登录、页面仍在加载、\
+             或站点侧缓存/凭据异常。建议：让用户在浏览器视窗中人工完成登录，或重新 browser_navigate 同一 URL 重试。\n",
+        );
+    }
+    if !st.notices.is_empty() {
+        out.push_str(&format!("> 页面提示：{}\n", st.notices.iter().take(3).cloned().collect::<Vec<_>>().join(" / ")));
+    }
+
+    // 复用一个更详细的现场诊断（含控制台错误、报错遮罩等），保持信息完整
+    let detail = format_auth_diagnosis(st, workspace, current_url);
+    if !detail.is_empty() {
+        out.push_str("\n");
+        out.push_str(&detail);
+    }
+
+    out.push('\n');
+    out
+}
+
+/// 生成未登录拦截时的现场只读诊断摘要。
+///
+/// 目的（2026-11-30）：会话 ea4e3cf8 中 Agent 卡在登录第一步，根因是登录页**只渲染水印、
+/// 表单未挂载**（截图已证实），但 AUTH_REQUIRED 只告知「需要登录」，未说明页面实际状态，
+/// 导致 Agent 反复重试同一套 fill 动作。这里把可交互元素数量、页面提示、控制台错误一并带出，
+/// 让 Agent 一眼看出「不是我没登录，而是登录表单根本没渲染」。
+fn format_auth_diagnosis(st: &BrowserDebugState, _workspace: &std::path::Path, _current_url: &str) -> String {
+    let el_count = st.elements.len();
+    let mut out = String::from("### 🔍 未登录页现场诊断（只读，供判断页面是否正常渲染）\n");
+    out.push_str(&format!(
+        "- **可交互元素数量**: {el_count}{}\n",
+        if el_count == 0 { "（⚠️ 为 0 说明登录表单尚未挂载/渲染失败，此时任何 fill/click 都必然失败）" } else { "" }
+    ));
+
+    // 【2026-12-02 决策】此处原输出「落盘凭据快照」状态提示。
+    // 快照机制整体删除后不再存在该文件，相关文案一并移除，避免误导 Agent 去清理不存在的快照。
+
+    if !st.notices.is_empty() {
+        out.push_str("- **页面提示**:\n");
+        for n in st.notices.iter().take(5) {
+            out.push_str(&format!("  - {n}\n"));
+        }
+    }
+    if !st.dom_overlays.is_empty() {
+        out.push_str("- **页面报错遮罩**:\n");
+        for o in st.dom_overlays.iter().take(5) {
+            out.push_str(&format!("  - {o}\n"));
+        }
+    }
+    if !st.console_errors.is_empty() {
+        out.push_str("- **控制台错误（最近 3 条）**:\n");
+        for e in st.console_errors.iter().rev().take(3) {
+            out.push_str(&format!("  - {e}\n"));
+        }
+    }
+
+    if el_count == 0 {
+        out.push_str(
+            "\n> ⚠️ **诊断结论**：页面当前没有任何可交互元素，登录表单未渲染。\n\
+             > 可能原因：需要人工登录（站点未保留登录态）、页面仍在加载、或站点侧凭据/缓存异常。\n\
+             > 处理建议（按优先级）：\n\
+             > 1. 请用户在浏览器视窗中**人工完成一次登录**，登录态会由持久化 profile 缓存自动保留；\n\
+             > 2. 重新调用 `browser_navigate` 到同一 URL 重试（等待页面完全加载）；\n\
+             > 3. 若仍白屏，改导航到 **`<站点根>/index.html`**（完整重载入口，可绕过前端路由守卫）；\n\
+             > 4. 再不行才排查该环境后端（控制台 401 可能指向接口异常）。\n\
+             > **不要反复重试 fill/click，它们此刻必然失败。**\n",
+        );
+    }
+    out
 }
 
 pub async fn browser_get_debug_state(ctx: &ToolCtx) -> Result<String, String> {
+    if !journal::is_enabled() {
+        return browser_get_debug_state_inner(ctx).await;
+    }
+    let t0 = std::time::Instant::now();
+    journal::record_tool_call(ctx, "browser_get_debug_state", &serde_json::json!({}));
+    let res = browser_get_debug_state_inner(ctx).await;
+    journal::record_tool_result(
+        ctx,
+        "browser_get_debug_state",
+        t0.elapsed().as_millis() as u64,
+        &res,
+    );
+    res
+}
+
+async fn browser_get_debug_state_inner(ctx: &ToolCtx) -> Result<String, String> {
     let session_key = get_session_key(ctx);
     let manager = global_browser_manager();
     let session = manager
@@ -273,6 +466,22 @@ pub async fn browser_get_debug_state(ctx: &ToolCtx) -> Result<String, String> {
 }
 
 pub async fn browser_screenshot(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
+    if !journal::is_enabled() {
+        return browser_screenshot_inner(args, ctx).await;
+    }
+    let t0 = std::time::Instant::now();
+    journal::record_tool_call(ctx, "browser_screenshot", args);
+    let res = browser_screenshot_inner(args, ctx).await;
+    journal::record_tool_result(
+        ctx,
+        "browser_screenshot",
+        t0.elapsed().as_millis() as u64,
+        &res,
+    );
+    res
+}
+
+async fn browser_screenshot_inner(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
     let full_page = args
         .get("full_page")
         .and_then(|v| v.as_bool())
@@ -349,6 +558,10 @@ pub async fn browser_screenshot(args: &Value, ctx: &ToolCtx) -> Result<String, S
     }
     let _ = tokio::fs::write(&legacy_target, &bytes).await;
 
+    // 调试日志：仅登记资产路径字符串，不复制图片字节
+    // （图片由 ArtifactManager 走 CAS 去重 + 滚动配额管理，Agent 侧拿到的也只是路径文本）
+    journal::record_artifact(ctx, "browser_screenshot", &original_str);
+
     let approx_kb = bytes.len() / 1024;
     Ok(format!(
         "### 浏览器页面屏幕快照已成功捕获\n\
@@ -365,6 +578,147 @@ pub async fn browser_close(ctx: &ToolCtx) -> Result<String, String> {
     let session_key = get_session_key(ctx);
     global_browser_manager().close(&session_key).await;
     Ok("浏览器调试会话已成功关闭".to_string())
+}
+
+// ---------------- 调试流程固化工具（flows） ----------------
+
+/// 解析 host：显式入参 > 当前活动会话的页面 URL。
+///
+/// 之所以允许从会话自动派生：Agent 绝大多数时候只记得「我现在在这个站点上」，
+/// 让它每次手填 `127.0.0.1:8080` 既啰嗦又易错。
+async fn resolve_flow_host(ctx: &ToolCtx, explicit: Option<&str>) -> Result<String, String> {
+    if let Some(h) = explicit.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return flows::sanitize_host(h);
+    }
+    let session_key = get_session_key(ctx);
+    let session = global_browser_manager().get(&session_key).await;
+    if let Some(session) = session {
+        if let Ok(url) = session.current_url().await {
+            let host = flows::host_from_url(&url);
+            if !host.is_empty() {
+                return Ok(host);
+            }
+        }
+    }
+    Err("无法确定目标站点：当前没有活动的浏览器会话，请显式传参 `host`（如 \"127.0.0.1:8080\"）".into())
+}
+
+pub async fn save_browser_flow(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
+    let flow = args
+        .get("flow")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "缺少必需参数 `flow`（如 login / 新增机构）".to_string())?;
+
+    let steps_val = args
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            "缺少必需参数 `steps`：请把本次**已验证跑通**的 browser_batch steps 数组原样传入"
+                .to_string()
+        })?;
+    if steps_val.is_empty() {
+        return Err("`steps` 不能为空数组".into());
+    }
+
+    let host = resolve_flow_host(ctx, args.get("host").and_then(|v| v.as_str())).await?;
+
+    let pitfalls: Vec<String> = args
+        .get("pitfalls")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let info = flows::save_flow(
+        &ctx.workspace,
+        &host,
+        flow,
+        args.get("goal").and_then(|v| v.as_str()).unwrap_or(""),
+        args.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+        steps_val,
+        &pitfalls,
+        args.get("selectors"),
+        args.get("notes").and_then(|v| v.as_str()).unwrap_or(""),
+    )
+    .await?;
+
+    let mut out = format!(
+        "### 调试流程已{}：`{}` @ `{}`\n\
+         - **落盘路径**: `{}`\n\
+         - **步骤数**: {}\n\
+         - **累计成功次数**: {}\n\
+         > 下次调试同一模块，先调 `load_browser_flow(flow=\"{}\")` 取回步骤直接回放，无需再探查控件类型。",
+        if info.created { "创建" } else { "更新" },
+        info.flow,
+        info.host,
+        info.rel_path,
+        info.steps_count,
+        info.success_count,
+        info.flow
+    );
+    if !info.warnings.is_empty() {
+        out.push_str("\n\n⚠️ **注意**：\n");
+        for w in &info.warnings {
+            out.push_str(&format!("- {}\n", w));
+        }
+    }
+    Ok(out)
+}
+
+pub async fn load_browser_flow(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
+    let flow = args.get("flow").and_then(|v| v.as_str());
+    let host = resolve_flow_host(ctx, args.get("host").and_then(|v| v.as_str())).await?;
+
+    let Some(flow) = flow.filter(|s| !s.trim().is_empty()) else {
+        // 未指定 flow 时降级为索引，避免 Agent 靠猜名字
+        let index = flows::list_flows(&ctx.workspace, Some(&host)).await?;
+        return Ok(format!("（未指定 flow，返回站点 `{host}` 的流程索引）\n\n{index}"));
+    };
+
+    let (meta, content) = flows::read_flow(&ctx.workspace, &host, flow).await?;
+    let replay = flows::extract_steps_json(&content).unwrap_or_else(|| "{}".to_string());
+
+    Ok(format!(
+        "### 已载入调试流程：`{}` @ `{}`\n\
+         - **目标**: {}\n\
+         - **入口 URL**: {}\n\
+         - **步骤数**: {} · **累计成功**: {} 次 · **更新于**: {}\n\n\
+         ⚠️ 下方 `steps` 为**已验证跑通过的历史序列**，请先按原样用 `browser_batch` 回放；\
+         若站点已改版导致某步失效，再针对失败步局部修正，**不要整体推倒重探**。\n\n\
+         ```json\n{replay}\n```\n\n\
+         ### 关键避坑\n{}\n\n\
+         ---\n以下是完整流程文档（含选择器备忘）：\n\n{}",
+        meta.flow,
+        meta.host,
+        if meta.goal.is_empty() { "-" } else { &meta.goal },
+        if meta.url.is_empty() { "-" } else { &meta.url },
+        meta.steps_count,
+        meta.success_count,
+        if meta.updated_at.is_empty() { "-" } else { &meta.updated_at },
+        if meta.pitfalls.is_empty() {
+            "（暂无记录）".to_string()
+        } else {
+            meta.pitfalls
+                .iter()
+                .map(|p| format!("- {}", p))
+                .collect::<Vec<_>>()
+                .join("\n")
+        },
+        content
+    ))
+}
+
+pub async fn list_browser_flows(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
+    let explicit = args.get("host").and_then(|v| v.as_str());
+    // 列表工具不强制要求活动会话：无会话时降级为「列出全部站点」
+    let host = match resolve_flow_host(ctx, explicit).await {
+        Ok(h) => Some(h),
+        Err(_) => None,
+    };
+    flows::list_flows(&ctx.workspace, host.as_deref()).await
 }
 
 #[cfg(test)]

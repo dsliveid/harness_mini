@@ -9,6 +9,10 @@
 | **创建时间** | 2026-10-23 |
 | **核心机制** | 工具参数 Token 级实时流式透传 · 步骤微观状态机 (Step Phase FSM) · 步骤级思考隔离与防穿透 · 页面刷新零占位消息同步 · 图像生成与架构图表双轨路由 · 前端交互式 Mermaid 原生渲染 |
 
+> 📌 **边界说明**：本文聚焦「双轨视觉」中的**图表/图片产出侧路由**（图像生成 vs Mermaid 渲染）。
+> **输入侧视觉感知**（截图、screencast 帧流、recognize_image 调用、图像 token 成本）不在本文范围，
+> 请参见 `VISION_REALTIME_DYNAMIC_PERCEPTION_AND_TOKEN_GOVERNANCE_SPEC.md`。
+
 ---
 
 ## 一、 现场故障复盘与根因透视

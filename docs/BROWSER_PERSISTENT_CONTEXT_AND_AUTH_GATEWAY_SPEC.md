@@ -1,13 +1,23 @@
 # 浏览器原生持久化上下文与声明式鉴权网关实施方案
 (BROWSER_PERSISTENT_CONTEXT_AND_AUTH_GATEWAY_SPEC)
 
-> ⚠️ **【部分被取代 · 2026-11-24】**
-> 本文的「持久化上下文 / storage_state 注入 / 语义状态机感知」设计**仍然有效并继续沿用**。
-> 但其中依赖 `pipeline.rs` 的**登录自动填充流水线**（`execute_auth_pipeline`）已失效——
-> 该文件从未在 `browser/mod.rs` 声明 `mod`、`cargo` 从未编译、全项目零调用。
-> 登录流程现改为 `.harness/login_sop.md` 文档驱动 + `browser_batch` 一次性执行，
-> 详见 [`docs/BROWSER_BATCH_AND_SNAPSHOT_DIFF_SPEC.md`](BROWSER_BATCH_AND_SNAPSHOT_DIFF_SPEC.md) 第九、十章。
-> 本文第 307 行「接入 browser_interact 后置检查」的待办同样作废（该工具已删除，改为 batch 前置门禁）。
+> 🚫 **【核心机制已被取代 · 2026-12-02】**
+> 原文称「持久化上下文 / storage_state 注入」仍然有效——该结论**已作废**。
+>
+> 按用户明确指令，以下机制**已全部删除代码**：
+> - 持久化上下文复用（`.harness/browser_profile`）→ 改为一律使用一次性临时 profile，关闭即清理
+> - `storage_state` 快照注入 / 固化 / 清除 → `browser/storage.rs` 模块整体删除
+> - `navigate()` 导航前凭据注入、`purge_auth_state` 过期凭据自愈 → 均已删除
+>
+> **现行方案**见 [`BROWSER_CACHE_ONLY_AUTH_SPEC.md`](BROWSER_CACHE_ONLY_AUTH_SPEC.md)：
+> 浏览器**不保留任何登录态**。
+>
+> 以下 2026-11-24 的部分失效说明仍然成立：
+> - 依赖 `pipeline.rs` 的**登录自动填充流水线**（`execute_auth_pipeline`）已失效
+> - 登录流程现改为 `.harness/login_sop.md` 文档驱动 + `browser_batch` 一次性执行
+> - 第 307 行「接入 browser_interact 后置检查」的待办作废（该工具已删除，改为 batch 前置门禁）
+>
+> 本文仅作历史记录保留，**不得据此进行开发或验收**。
 
 | 属性 | 说明 |
 | :--- | :--- |

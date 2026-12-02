@@ -15,3 +15,7 @@ scripts/sqlite_bench/
 
 # 第三方输入法注入 WebView2/Chromium 的原生告警日志（非本项目输出，勿提交）
 src-tauri/debug.log
+
+# Harness Browser Storage State Snapshots
+.harness/storage_states/
+.harness/storage_state.json

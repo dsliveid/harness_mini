@@ -147,7 +147,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "browser_batch",
-            description: "【浏览器操作唯一入口】在一个批次中按顺序执行多个动作，一次工具调用完成原本需要多次往返的连续操作（如登录：填账号→填密码→点登录→选机构→断言进入主页）。\n\n关键优势：\n1. 连续操作只需 1 次调用，不再每动一下都要重调工具；\n2. click 走 CDP 真实鼠标事件（isTrusted=true），并在点击前用 elementFromPoint 校验坐标是否真被目标接收；若被遮罩挡住会重试 3 次（等动画/重滚/偏移点），仍失败则明确报 CLICK_BLOCKED，**绝不静默降级**——避免「点了但没生效却报成功」；\n3. 填充采用原生 value setter，绕过 React _valueTracker，受控组件可正常触发 onChange；\n4. wait_for_* 为真轮询（带超时），超时会附带诊断分级；表达式语法非法会立即报错而非空转；\n5. 密码用 ${secret:KEY} 占位符，明文不入对话、不进日志，回显一律 ***；\n6. probe_options 判断下拉「未展开/加载中/空数据/有 N 项」；probe_page 一次看清「当前有哪些弹窗、表单项、哪些按钮点得动、有什么提示」，**优先用它替代截图**；\n7. wait_for_network_idle 基于 CDP 在途请求数判定（需连续 300ms 静默），**会真实等待表单提交/SPA 路由的 XHR 完成**，不再 0ms 虚假返回；超时会报出在途请求数与前几条 URL；\n8. 元素清单已按「弹窗内元素 / 页面元素」分组，弹窗内元素带 inDialog 标记，同 placeholder 的输入框不会再分不清归属。\n\n操作建议：\n- 打开弹窗后先调 probe_page，拿到表单项与按钮的真实可点击性，再决定怎么填怎么点；\n- 用 @eXXXXXXXX 稳定 ref 或 CSS / :has-text('登录') 语义选择器定位元素；\n- 中间态用 wait_for_selector 而非直接下一步；机构弹窗可能不出现时加 \"optional\": true；\n- 结尾断言（wait_for_url / assert_text）建议加 \"critical\": true，避免被 optional 掩盖；\n- **断言提示文案前先 probe_page 看 notices 里的真实文案，不要靠猜**（「新增成功」可能是「操作成功」/「保存成功」，猜错必然断言失败）：先 probe_page → 复制 notices 原文 → 再 assert_text；\n- wait_for_selector 报「所有 N 个实例均不可见」说明命中了历史残留的隐藏节点；诊断中出现 multiple_instances_some_visible 时，请用 probe_page 或可见实例的 @ref 定位，不要盲目滚动；\n- assert_text 对 body 会自动收窄到提示容器（message/alert/toast），不会拿整页导航文本比对；\n- 看到 ⚠️[合成点击-可能未生效] 时，务必用 probe_page 或 assert_text 复核，不要直接判定成功。",
+            description: "【浏览器操作唯一入口】在一个批次中按顺序执行多个动作，一次工具调用完成原本需要多次往返的连续操作（如登录：填账号→填密码→点登录→选机构→断言进入主页）。\n\n关键优势：\n1. 连续操作只需 1 次调用，不再每动一下都要重调工具；\n2. click 走 CDP 真实鼠标事件（isTrusted=true），并在点击前用 elementFromPoint 校验坐标是否真被目标接收；若被遮罩挡住会重试 3 次（等动画/重滚/偏移点），仍失败则明确报 CLICK_BLOCKED，**绝不静默降级**——避免「点了但没生效却报成功」；\n3. 填充采用原生 value setter，绕过 React _valueTracker，受控组件可正常触发 onChange；\n4. wait_for_* 为真轮询（带超时），超时会附带诊断分级；表达式语法非法会立即报错而非空转；\n5. 密码用 ${secret:KEY} 占位符，明文不入对话、不进日志，回显一律 ***；\n6. probe_options 判断下拉「未展开/加载中/空数据/有 N 项」，并**列出每一项的真实文本**；probe_page 一次看清「当前有哪些弹窗、表单项、可点击卡片、哪些按钮点得动、有什么提示」，**优先用它替代截图**；\n7. wait_for_network_idle 基于 CDP 在途请求数判定（需连续 300ms 静默），**会真实等待表单提交/SPA 路由的 XHR 完成**，不再 0ms 虚假返回；超时会报出在途请求数与前几条 URL；\n8. 元素清单已按「弹窗内元素 / 页面元素」分组，弹窗内元素带 inDialog 标记，同 placeholder 的输入框不会再分不清归属；\n9. **set_datetime 是日期时间控件的唯一正确用法**：一次完成「点开面板→填日期→填时间→点面板内确定→验证面板关闭→回读实际生效值」。绝不建议用 fill + press_enter + :has-text('确定') 手工拼装——实测那样会点错「确定」导致面板未关、后续操作全部被遮挡。\n\n操作建议：\n- 打开弹窗后先调 probe_page，拿到表单项与按钮的真实可点击性，再决定怎么填怎么点；\n- 用 @eXXXXXXXX 稳定 ref 或 CSS / :has-text('登录') 语义选择器定位元素；\n- **日期/时间输入框一律用 set_datetime**（target=输入框选择器，value='2026-12-10 08:00'），不要手写多步；若 set_datetime 报「值未被组件正确接受」，说明该控件只接受日历点选，此时先 probe_page 看面板结构再决定；\n- **关日期面板一律用 close_picker**，不要用 :has-text('确定')——页面上常有多个「确定」，全局匹配必然点错；\n- 中间态用 wait_for_selector 而非直接下一步；机构弹窗可能不出现时加 \"optional\": true；\n- 结尾断言（wait_for_url / assert_text）建议加 \"critical\": true，避免被 optional 掩盖；\n- **断言提示文案前先 probe_page 看 notices 里的真实文案，不要靠猜**（「新增成功」可能是「操作成功」/「保存成功」，猜错必然断言失败）：先 probe_page → 复制 notices 原文 → 再 assert_text；\n- wait_for_selector 报「所有 N 个实例均不可见」时，诊断里会附带「可见祖先定位」，请按该提示操作，不要盲目滚动；\n- **若 probe_options 能读到选项但 pick_* 却报 0 个候选**，说明两套浮层解析不一致。请改用 debug_dropdown（target 传同一输入框选择器）导出真实 DOM 结构，按输出定位，**不要连续盲试不同 pick_* 写法**；\n- assert_text 对 body 会自动收窄到提示容器（message/alert/toast），不会拿整页导航文本比对；\n- 看到 ⚠️[no_observable_change] 时，务必用 probe_page 或 assert_text 复核，不要直接判定成功。",
             risk: Risk::Execute,
             scope: ToolScope::MainOnly,
             schema: json!({
@@ -164,11 +164,11 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                             "properties": {
                                 "op": {
                                     "type": "string",
-                                    "enum": ["click", "fill", "type", "press_key", "press_enter", "scroll", "wait_for_selector", "wait_for_url", "wait_for_function", "wait_for_network_idle", "pick_first", "pick_by_index", "pick_by_text", "probe_options", "probe_page", "assert_text", "assert_url", "pause"],
-                                    "description": "动作类型：click(点击) fill(填值) type(输入) press_key(按键) press_enter(回车) scroll(滚动) wait_for_selector(等元素) wait_for_url(等URL) wait_for_function(等JS真值) wait_for_network_idle(等加载完) pick_first(选第一个) pick_by_index(选第N个) pick_by_text(按文字选) probe_options(探测下拉选项数/是否为空) probe_page(探测界面结构:弹窗/表单/按钮可点击性/提示) assert_text(断言文字) assert_url(断言URL) pause(转人工)"
+                                    "enum": ["click", "fill", "type", "press_key", "press_enter", "scroll", "wait_for_selector", "wait_for_url", "wait_for_function", "wait_for_network_idle", "pick_first", "pick_by_index", "pick_by_text", "probe_options", "probe_page", "set_datetime", "close_picker", "debug_dropdown", "assert_text", "assert_url", "pause"],
+                                    "description": "动作类型：click(点击) fill(填文本值，**不适用于日期/时间控件**) type(输入) press_key(按键:Tab/Escape/Enter/Backspace/Delete/方向键/Space) press_enter(回车，**在日期控件上会把值重置为当前时间**) scroll(滚动) wait_for_selector(等元素) wait_for_url(等URL) wait_for_function(等JS真值) wait_for_network_idle(等加载完) pick_first(选第一个) pick_by_index(选第N个) pick_by_text(按文字选) probe_options(探测下拉选项数/是否为空) probe_page(探测界面结构:弹窗/表单/按钮可点击性/提示/日期控件) set_datetime(⭐日期时间原子操作——**遇到日期/时间控件必须用它**) close_picker(关闭日期面板并验证) debug_dropdown(排查下拉浮层结构) assert_text(断言文字) assert_url(断言URL) pause(转人工)"
                                 },
-                                "target": {"type": "string", "description": "稳定 ref（如 @e3f8a1c2）、CSS 选择器，或 :has-text('登录') 语义选择器。pick_*/probe_options 时为容器或输入框选择器"},
-                                "value": {"type": "string", "description": "填入文本 / 按键名 / 断言期望值；支持 ${secret:KEY} 占位符（如 ${secret:login_pwd}）"},
+                                "target": {"type": "string", "description": "稳定 ref（如 @e3f8a1c2）、CSS 选择器，或 :has-text('登录') 语义选择器。probe_options 时为下拉输入框。pick_* 时既可以传**列表容器**（在其内部选第 N 项），也可以传**单个可点击元素**（如 .login-tips，此时 pick_first 会直接点它）。set_datetime 时为日期时间输入框（用 probe_page 输出的「📅 检测到日期/时间控件」区块里的 target）"},
+                                "value": {"type": "string", "description": "填入文本 / 按键名 / 断言期望值；支持 ${secret:KEY} 占位符（如 ${secret:login_pwd}）。**【日期/时间一律用 set_datetime 的 value】**，格式 YYYY-MM-DD HH:mm[:ss] 或 YYYY-MM-DD 或 HH:mm[:ss]；不要用 fill 填日期（受控组件会丢弃，回读值为空）。press_key 的 value 支持 Tab/Escape/Enter/Backspace/Delete/ArrowUp/ArrowDown/ArrowLeft/ArrowRight/Space"},
                                 "pattern": {"type": "string", "description": "wait_for_url 的正则表达式"},
                                 "index": {"type": "integer", "description": "pick_by_index 的序号（从 1 开始）"},
                                 "timeout_ms": {"type": "integer", "description": "该步超时毫秒，默认 10000（wait_for_url 至少 15000）"},
@@ -221,6 +221,59 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             schema: json!({
                 "type": "object",
                 "properties": {}
+            }),
+        },
+        ToolSpec {
+            name: "save_browser_flow",
+            description: "【调试流程固化·主动写入】把本次**已验证跑通**的 browser_batch steps 序列固化到工作区流程库，下次调试同一站点同一模块可直接回放，彻底免除「每次都要重新 probe 控件类型、反复试错」的痛苦。\n\n存储维度 = `host` × `flow`（`.harness/browser_flows/<host>/<flow>.md`），host 缺省从当前活动会话 URL 自动派生，也可显式传参。**特别注意**：本工具绝不会被系统自动调用——只有你判断「这条流程以后还会复用」时主动调用才会落盘，避免半成品污染库。\n\n更新语义（同名同 host 再次保存）：steps 按最新跑通的序列整体覆盖、pitfalls 合并去重（历史踩坑不丢）、success_count 递增。\n\n使用时机：browser_batch 已确认跑通（结尾有 assert/wait_for_url 断言成功）后立刻调用；**不要**在流程还失败时就保存。",
+            risk: Risk::Write,
+            scope: ToolScope::MainOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "flow": {"type": "string", "description": "流程名，支持中文（如 login / 新增机构 / 导出报表）。同名同 host 再次保存即为更新"},
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "**已验证跑通**的 browser_batch steps 数组，结构与 browser_batch 完全一致，原样传入即可（下次可零转换回放）"
+                    },
+                    "host": {"type": "string", "description": "可选：站点标识（如 \"127.0.0.1:8080\"）。缺省时自动从当前活动浏览器会话的页面 URL 派生"},
+                    "goal": {"type": "string", "description": "该流程要达成的业务目标（如「在机构管理页新增一个机构」）"},
+                    "url": {"type": "string", "description": "流程入口 URL（下次回放时先 navigate 到这里）"},
+                    "pitfalls": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "踩坑清单，每条一句话。例如「日期输入框 fill 无效必须用 set_datetime」「页面上有两个确定，禁用 :has-text('确定')」。这些是下次免于试错的最关键资产，务必写"
+                    },
+                    "selectors": {"type": "object", "description": "选择器备忘键值对，如 {\"账号\": \"input[name=username]\", \"提交\": \"button:has-text('保存')\"}"},
+                    "notes": {"type": "string", "description": "其它备注（前置条件、依赖数据等）"}
+                },
+                "required": ["flow", "steps"]
+            }),
+        },
+        ToolSpec {
+            name: "load_browser_flow",
+            description: "【调试流程固化·读取入口】调试**任何模块之前**先调用它：若该站点已有固化流程，直接返回可零转换回放的 steps JSON + 关键避坑清单，据此用 browser_batch 一次跑通，无需再探查控件类型。\n\n未指定 flow 时降级返回该站点的流程索引。\n\n若返回「该站点暂无流程」，说明是首次调试——此时正常探查控件、跑通后用 save_browser_flow 固化即可。**严禁**把 A 站点的选择器套用到 B 站点（跨 host 不会自动兜底）。",
+            risk: Risk::ReadOnly,
+            scope: ToolScope::MainOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "flow": {"type": "string", "description": "流程名（如 login / 新增机构）。省略时返回该站点的流程索引"},
+                    "host": {"type": "string", "description": "可选：站点标识（如 \"127.0.0.1:8080\"）。缺省时自动从当前活动浏览器会话的页面 URL 派生"}
+                }
+            }),
+        },
+        ToolSpec {
+            name: "list_browser_flows",
+            description: "列出工作区已固化的全部浏览器调试流程（按站点分组，含步骤数、累计成功次数、更新时间与目标）。首次进入陌生站点或不确定流程叫什么名字时先调它。",
+            risk: Risk::ReadOnly,
+            scope: ToolScope::MainOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "可选：只列出该站点（如 \"127.0.0.1:8080\"）。省略时列出全部站点；无活动会话时自动降级为全部站点"}
+                }
             }),
         },
         ToolSpec {

@@ -21,32 +21,10 @@ pub enum CompactionConfirmPolicy {
     AutoApplySilent,
 }
 
-fn truncate_preview(s: &str, max_chars: usize) -> String {
-    let s = s.trim();
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let truncated: String = s.chars().take(max_chars).collect();
-        format!("{}...", truncated)
-    }
-}
-
-/// 安全按字符数截断文本，可选保留首尾两端（适合工具输出与终端日志）
-fn truncate_text_block(s: &str, max_chars: usize, head_tail: bool) -> String {
-    let total_chars = s.chars().count();
-    if total_chars <= max_chars {
-        return s.to_string();
-    }
-    if !head_tail || max_chars < 40 {
-        let head: String = s.chars().take(max_chars).collect();
-        return format!("{head}...[已截断]");
-    }
-    let head_len = max_chars / 2;
-    let tail_len = max_chars.saturating_sub(head_len);
-    let head: String = s.chars().take(head_len).collect();
-    let tail: String = s.chars().skip(total_chars.saturating_sub(tail_len)).collect();
-    format!("{head}\n...[已折叠中间输出，共 {total_chars} 字符]...\n{tail}")
-}
+/// ⚠️ 本文件的截断能力全部由 [`crate::text`] 提供，不再保留本地实现。
+/// 历史事故：本地手写切片曾两次因字节/字符单位错位 panic（见 `text` 模块文档）。
+use crate::text::clip_preview;
+use crate::text::fold_to_budget;
 
 /// 精炼提取 assistant 消息中的工具调用清单，避免纯工具步在摘要中被忽略
 fn format_tool_calls_brief(tcs: &serde_json::Value) -> String {
@@ -67,7 +45,7 @@ fn format_tool_calls_brief(tcs: &serde_json::Value) -> String {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let compact_args = args.trim().replace(['\r', '\n'], " ");
-        let args_preview = truncate_preview(&compact_args, 100);
+        let args_preview = clip_preview(&compact_args, 100, false);
         if args_preview.is_empty() {
             parts.push(name.to_string());
         } else {
@@ -96,8 +74,8 @@ pub(crate) fn format_compaction_history(
         };
         let raw_content = m.content.as_deref().unwrap_or("").trim();
         let body = match m.role.as_str() {
-            "tool" => truncate_text_block(raw_content, 600, true),
-            _ => truncate_text_block(raw_content, 1200, false),
+            "tool" => fold_to_budget(raw_content, 600, true),
+            _ => fold_to_budget(raw_content, 1200, false),
         };
         let tools_brief = if m.role == "assistant" {
             m.tool_calls
@@ -405,6 +383,39 @@ pub fn evaluate_context_viewport(
         pt > 0 && pt <= max_sane_pt
     });
 
+    // 最近一条用户消息的 seq：用于判定「工具产生的图片是否真的会被注入上下文」。
+    //
+    // 与 context/message_stream.rs 的注入判据保持一致：
+    // - 用户消息附件（role == "user"）→ **永久注入**，始终计入
+    // - 工具结果图片（role == "tool"）→ 仅 `seq >= last_user_seq` 的活跃回合注入，历史回合不计入
+    //
+    // 历史实现对所有图片一律按 1000 计，导致上下文用量仪表盘系统性偏高，
+    // 会让「减少图片注入」类优化的效果被估算噪声淹没。
+    let last_user_seq = uncompacted
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| m.seq)
+        .max()
+        .unwrap_or(i64::MIN);
+
+    // 单条消息附件占用的估算 token
+    let estimate_attachments = |m: &crate::models::Message| -> usize {
+        let mut sum = 0;
+        if let Some(ref atts) = m.attachments {
+            let inject_image = m.role != "tool" || m.seq >= last_user_seq;
+            for att in atts {
+                if att.is_image {
+                    if inject_image {
+                        sum += 1000;
+                    }
+                } else {
+                    sum += 200;
+                }
+            }
+        }
+        sum
+    };
+
     let (baseline_tokens, is_estimated) = if let Some(idx) = last_asst_idx {
         let last_asst = uncompacted[idx];
         let (pt, ct) = extract_msg_tokens(last_asst);
@@ -420,11 +431,7 @@ pub fn evaluate_context_viewport(
             if let Some(ref tcs) = m.tool_calls {
                 active += estimate_value_tokens(tcs);
             }
-            if let Some(ref atts) = m.attachments {
-                for att in atts {
-                    active += if att.is_image { 1000 } else { 200 };
-                }
-            }
+            active += estimate_attachments(m);
         }
         (active, false)
     } else {
@@ -440,11 +447,7 @@ pub fn evaluate_context_viewport(
             if let Some(ref tcs) = m.tool_calls {
                 est += estimate_value_tokens(tcs);
             }
-            if let Some(ref atts) = m.attachments {
-                for att in atts {
-                    est += if att.is_image { 1000 } else { 200 };
-                }
-            }
+            est += estimate_attachments(m);
         }
         for c in &compactions {
             est += estimate_tokens(&c.summary_markdown);
@@ -630,19 +633,21 @@ pub async fn propose_and_execute_compaction(
 
     let start_seq = candidate_msgs.first().map(|m| m.seq).unwrap_or(0);
     let end_seq = candidate_msgs.last().map(|m| m.seq).unwrap_or(0);
-    let start_preview = truncate_preview(
+    let start_preview = clip_preview(
         candidate_msgs
             .first()
             .and_then(|m| m.content.as_deref())
             .unwrap_or(""),
         40,
+        false,
     );
-    let end_preview = truncate_preview(
+    let end_preview = clip_preview(
         candidate_msgs
             .last()
             .and_then(|m| m.content.as_deref())
             .unwrap_or(""),
         40,
+        false,
     );
 
     let timeout_secs = 30u64;

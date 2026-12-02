@@ -1921,6 +1921,114 @@ export interface InteractiveElement {
   href?: string;
 }
 
+/**
+ * 点击网页快照后回传的焦点元素信息（2026-12-02 聚焦语义重构）。
+ *
+ * 面板视窗是静态截图，用户在截图上点中网页输入框后，
+ * 前端依据 `editable` + `source` 决定是否把键盘焦点自动切到面板的文本输入框。
+ *
+ * `source` 是本次重构的关键：区分「浏览器原生聚焦」与「脚本精确兜底聚焦」，
+ * 让前端能判断该事实是否可信。旧实现只返回 editable，导致
+ * 「兜底脚本误聚焦第一个输入框」被当作「用户点了输入框」。
+ *
+ * - `native`：浏览器原生聚焦（点击真实输入框，HTML 规范行为）—— 可信
+ * - `fallback`：精确兜底聚焦（pointer-events:none 场景）—— 可信
+ * - `none`：无可用输入焦点 —— 前端应释放面板输入框焦点
+ *
+ * 已知限制：跨 iframe 场景下只能拿到 IFRAME 元素本身，`editable` 会是 false。
+ */
+export interface FocusedElementInfo {
+  editable: boolean;
+  source?: "native" | "fallback" | "none" | null;
+  tag?: string | null;
+  type?: string | null;
+  placeholder?: string | null;
+  value?: string | null;
+  readOnly?: boolean | null;
+  name?: string | null;
+  /** elementFromPoint 直接命中的元素本身是否可输入（排障用） */
+  hitEditable?: boolean | null;
+}
+
+/** `browser_user_interact` 命令的结构化返回 */
+export interface BrowserInteractResult {
+  clicked?: boolean;
+  typed?: boolean;
+  focus?: FocusedElementInfo | null;
+  /** 按键穿透：本次成功派发进网页的按键名（2026-12-02） */
+  keySent?: string | null;
+  /** 一次性清空网页聚焦输入框是否成功（2026-12-02） */
+  cleared?: boolean | null;
+}
+
+// ==================== 浏览器调试日志（Browser Journal） ====================
+
+/** 事件种类：Agent 工具调用入参 / Agent 实际拿到的原文 / 浏览器侧快照 / 人工接管 / CDP 层 */
+export type JournalKind =
+  | "agent_tool_call"
+  | "agent_tool_result"
+  | "snapshot"
+  | "user_action"
+  | "cdp";
+
+/** 列表级摘要：仅元数据 + 首行标题，不含详细内容 */
+export interface JournalSummary {
+  id: number;
+  seq: number;
+  ts: string;
+  turn?: string | null;
+  kind: string;
+  actor: string;
+  tool: string;
+  ok: boolean;
+  dur_ms: number;
+  orig_chars: number;
+  truncated: boolean;
+  title: string;
+}
+
+/** 单条事件完整内容（点击详情时才加载） */
+export interface JournalEvent extends JournalSummary {
+  event?: string | null;
+  kept_chars: number;
+  text_file?: string | null;
+  text: string;
+  payload?: unknown;
+  artifact?: string | null;
+}
+
+/** 分页查询入参 */
+export interface JournalQuery {
+  cursor?: string | null;
+  limit?: number;
+  dir?: "back" | "fwd";
+  keyword?: string | null;
+  kinds?: string[] | null;
+  after_id?: number | null;
+}
+
+/** 分页查询结果 */
+export interface JournalPage {
+  items: JournalSummary[];
+  next_cursor: string | null;
+  prev_cursor: string | null;
+  total: number;
+  active_file: string;
+  rotated: boolean;
+  note?: string | null;
+}
+
+/** 调试日志运行状态与统计 */
+export interface JournalStats {
+  enabled: boolean;
+  total: number;
+  by_kind: Record<string, number>;
+  bytes: number;
+  active_file: string;
+  rotated_files: string[];
+  dir: string;
+}
+
 export type PageHealthState =
   | { type: "Ready" }
   | { type: "Unauthenticated"; payload: { current_url: string; reason: string } }
@@ -1968,20 +2076,6 @@ export interface McpToolDefinition {
   name: string;
   description?: string;
   inputSchema: any;
-}
-
-export interface StorageStateSummary {
-  exists: boolean;
-  file_path: string;
-  host?: string;
-  port?: number;
-  landing_url?: string;
-  cookie_count: number;
-  local_storage_count: number;
-  session_storage_count: number;
-  local_storage_keys: string[];
-  session_storage_keys: string[];
-  updated_at?: string;
 }
 
 

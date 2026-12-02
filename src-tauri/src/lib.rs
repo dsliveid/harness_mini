@@ -31,6 +31,7 @@ pub mod sop_catalog;
 mod store;
 pub mod task;
 mod temp;
+pub mod text;
 mod tools;
 
 use agent::SessionHandle;
@@ -566,6 +567,10 @@ pub fn run() {
                 crate::panic_guard::set_log_dir(&resolved);
                 // 浏览器诊断日志同源落盘，便于排查「浏览器一直启动中」这类跨层静默失败
                 crate::browser::diag::set_log_dir(&resolved);
+                // 浏览器调试日志（Browser Journal）：独立 JSONL 落盘，默认关闭
+                if let Err(e) = crate::browser::journal::init(&resolved) {
+                    crate::browser::diag::log("journal.init", format!("初始化失败: {e}"));
+                }
                 crate::browser::diag::log(
                     "app.start",
                     format!("启动完成，数据目录={}", resolved.display()),
@@ -893,11 +898,15 @@ pub fn run() {
             commands::close_browser_session,
             commands::browser_user_wheel,
             commands::browser_scroll_viewport,
+            commands::browser_reload_page,
             commands::browser_open_devtools_window,
-            commands::save_browser_storage_state,
-            commands::restore_browser_storage_state,
-            commands::get_browser_storage_state_summary,
-            commands::clear_browser_storage_state,
+            commands::browser_journal_set_enabled,
+            commands::browser_journal_query,
+            commands::browser_journal_event,
+            commands::browser_journal_text,
+            commands::browser_journal_clear,
+            commands::browser_journal_export,
+            commands::browser_journal_stats,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

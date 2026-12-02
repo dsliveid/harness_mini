@@ -11,15 +11,26 @@ pub struct ExecutionContext {
     pub truncation_notice: Option<TruncationNotice>,
 }
 
+/// 单行预览委托 [`crate::text::clip_preview`]：折叠换行 + 按字符截断，不持有本地切片逻辑。
 fn truncate_preview(s: &str, max_chars: usize) -> String {
-    let s = s.trim().replace(['\r', '\n'], " ");
-    let mut chars = s.chars();
-    let truncated: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{truncated}...")
-    } else {
-        truncated
+    crate::text::clip_preview(s, max_chars, true)
+}
+
+/// 读取图片字节用于注入大模型：优先使用落盘时生成的降采样衍生文件（`*_llm.<ext>`），
+/// 衍生文件不存在时回退原图。
+///
+/// 设计依据（详见 docs/VISION_REALTIME_DYNAMIC_PERCEPTION_AND_TOKEN_GOVERNANCE_SPEC.md §10）：
+/// 1. 降采样在附件落盘阶段一次性完成，此处只做「选择读哪个文件」，**绝不做动态重压缩**——
+///    否则同一图片在不同轮次可能产生微小字节差异，直接导致全前缀 KV Cache 失效。
+/// 2. 原图始终保留在 `att.path`，本函数只影响送入模型的那一份，UI 预览不受影响。
+fn read_image_for_inject(original_path: &str) -> Result<Vec<u8>, std::io::Error> {
+    let original = std::path::Path::new(original_path);
+    if let Some(derivative) = crate::commands::llm_derivative_path(original) {
+        if let Ok(bytes) = std::fs::read(&derivative) {
+            return Ok(bytes);
+        }
     }
+    std::fs::read(original)
 }
 
 /// 组装不可变执行上下文流 (Layer 1 ~ Layer 4)
@@ -121,7 +132,7 @@ pub fn assemble_execution_context_with_vision(
                     for att in atts {
                         if att.is_image {
                             if main_has_vision {
-                                if let Ok(bytes) = std::fs::read(&att.path) {
+                                if let Ok(bytes) = read_image_for_inject(&att.path) {
                                     use base64::Engine;
                                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                                     let fallback = (!att.mime_type.is_empty()).then_some(att.mime_type.as_str());
@@ -216,7 +227,7 @@ pub fn assemble_execution_context_with_vision(
                                     if let Some(ref att_list) = atts {
                                         for att in att_list {
                                             if att.is_image {
-                                                if let Ok(bytes) = std::fs::read(&att.path) {
+                                                if let Ok(bytes) = read_image_for_inject(&att.path) {
                                                     use base64::Engine;
                                                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                                                     let fallback = (!att.mime_type.is_empty()).then_some(att.mime_type.as_str());
@@ -537,6 +548,137 @@ mod tests {
         let (msgs2, _, _) = assemble_execution_context(&conn, &s.id, "sys", 32000);
         let msgs2 = msgs2.unwrap();
         assert_eq!(msgs2[1]["content"], "纯净消息");
+    }
+
+    // ═══════════════ 阶段 4a：投影层契约（缓存硬约束 C1） ═══════════════
+    //
+    // 以下三条测试把「装配层零折叠、投影纯函数、前缀逐字节稳定」从**注释约定**
+    // 升级为**机械断言**。它们是阶段 4b 的前置保障：
+    //   - 若装配层偷偷加了裁剪，4b 的「入库保真 = 请求可补取」立论即刻失效；
+    //   - 若投影引入任何不确定性，前缀缓存会静默退化（不报错，只变贵）。
+    //
+    // 注意：本条测试的旧注释（367-370 行）曾描述「10 步滑窗衰减 + 分级折叠」，
+    // 那是历史设计，已被 434 行的「100% 完整保留原文」断言取代。
+
+    /// C1-a：投影是纯函数 —— 同一 DB 状态连续投影，结果必须逐字节相同。
+    ///
+    /// 任何「按当前剩余预算动态裁剪」的实现都会让本测试变红，
+    /// 因为那会导致同一历史消息在不同请求里被渲染成不同文本 → 前缀分叉。
+    #[test]
+    fn projection_is_pure_and_deterministic() {
+        let conn = Connection::open_in_memory().unwrap();
+        store::init_schema(&conn).unwrap();
+        let s = store::create_session(&conn, "D:\\workspace", None, "投影纯函数", "confirm").unwrap();
+
+        store::new_message(&conn, &s.id, "user", Some("开始".into()), false).unwrap();
+        let tc = json!([{"id": "call_p", "type": "function", "function": {"name": "browser_navigate", "arguments": "{}"}}]);
+        let a1 = store::new_message(&conn, &s.id, "assistant", None, false).unwrap();
+        store::update_message_tool_calls(&conn, &a1.id, &tc, "", None).unwrap();
+        let m_tool = crate::models::Message {
+            id: "tp".into(), session_id: s.id.clone(), run_id: None, seq: 3, role: "tool".into(),
+            content: Some("页面元素：\n".to_string() + &"<button @e1>登录</button>\n".repeat(400)),
+            reasoning: None, tool_calls: None, tool_call_id: Some("call_p".into()),
+            queued: false, usage: None, created_at: "2026-01-01T00:00:02Z".into(), tool_events: vec![],
+            duration_ms: None, turn_duration_ms: None, prompt_tokens: None, completion_tokens: None, total_tokens: None,
+            cached_tokens: None, is_estimated: None, attachments: None, reverted_at: None, runtime_anchor: None,
+        };
+        store::insert_message(&conn, &m_tool).unwrap();
+
+        let render = || {
+            let (msgs, _, _) = assemble_execution_context(&conn, &s.id, "sys", 128000);
+            serde_json::to_string(&msgs.unwrap()).unwrap()
+        };
+
+        let r1 = render();
+        let r2 = render();
+        let r3 = render();
+        assert_eq!(r1, r2, "连续两次投影结果必须逐字节相同");
+        assert_eq!(r2, r3, "连续三次投影结果必须逐字节相同");
+    }
+
+    /// C1-b：装配层必须**逐字注入**入库内容，不得二次折叠。
+    ///
+    /// 这条锁死了一个关键事实：入库折叠是全链路唯一折叠。
+    /// 如果未来有人在装配层加裁剪，这条会变红——那是正确的，
+    /// 因为那会让 4b 的「入库全量落盘即可保证 agent 可补取」失去意义。
+    #[test]
+    fn projection_preserves_tool_content_verbatim() {
+        let conn = Connection::open_in_memory().unwrap();
+        store::init_schema(&conn).unwrap();
+        let s = store::create_session(&conn, "D:\\workspace", None, "逐字保真", "confirm").unwrap();
+
+        store::new_message(&conn, &s.id, "user", Some("开始".into()), false).unwrap();
+        // 远超任何折叠预算的超长内容（含中文，顺带覆盖字符边界）
+        let huge = "登录按钮组与表单结构说明\n".repeat(2000); // 约 26,000 字符
+        let tc = json!([{"id": "call_v", "type": "function", "function": {"name": "browser_navigate", "arguments": "{}"}}]);
+        let a1 = store::new_message(&conn, &s.id, "assistant", None, false).unwrap();
+        store::update_message_tool_calls(&conn, &a1.id, &tc, "", None).unwrap();
+        let m_tool = crate::models::Message {
+            id: "tv".into(), session_id: s.id.clone(), run_id: None, seq: 3, role: "tool".into(),
+            content: Some(huge.clone()), reasoning: None, tool_calls: None, tool_call_id: Some("call_v".into()),
+            queued: false, usage: None, created_at: "2026-01-01T00:00:02Z".into(), tool_events: vec![],
+            duration_ms: None, turn_duration_ms: None, prompt_tokens: None, completion_tokens: None, total_tokens: None,
+            cached_tokens: None, is_estimated: None, attachments: None, reverted_at: None, runtime_anchor: None,
+        };
+        store::insert_message(&conn, &m_tool).unwrap();
+
+        let (msgs, _, _) = assemble_execution_context(&conn, &s.id, "sys", 128000);
+        let msgs = msgs.unwrap();
+        let injected = msgs
+            .iter()
+            .find(|m| m.get("tool_call_id").and_then(|v| v.as_str()) == Some("call_v"))
+            .expect("必须找到 tool 消息");
+        assert_eq!(
+            injected["content"].as_str().unwrap(),
+            huge,
+            "装配层必须逐字注入，绝不可二次折叠"
+        );
+    }
+
+    /// C1-c：追加新轮次后，旧前缀序列化结果必须不变（前缀稳定 → 缓存可命中）。
+    #[test]
+    fn prefix_stable_across_appended_turns() {
+        let conn = Connection::open_in_memory().unwrap();
+        store::init_schema(&conn).unwrap();
+        let s = store::create_session(&conn, "D:\\workspace", None, "前缀稳定", "confirm").unwrap();
+
+        store::new_message(&conn, &s.id, "user", Some("第一轮".into()), false).unwrap();
+        let tc = json!([{"id": "call_s", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]);
+        let a1 = store::new_message(&conn, &s.id, "assistant", None, false).unwrap();
+        store::update_message_tool_calls(&conn, &a1.id, &tc, "", None).unwrap();
+        let m_tool = crate::models::Message {
+            id: "ts".into(), session_id: s.id.clone(), run_id: None, seq: 3, role: "tool".into(),
+            content: Some("文件内容：核心逻辑说明".into()), reasoning: None, tool_calls: None,
+            tool_call_id: Some("call_s".into()), queued: false, usage: None,
+            created_at: "2026-01-01T00:00:02Z".into(), tool_events: vec![],
+            duration_ms: None, turn_duration_ms: None, prompt_tokens: None, completion_tokens: None, total_tokens: None,
+            cached_tokens: None, is_estimated: None, attachments: None, reverted_at: None, runtime_anchor: None,
+        };
+        store::insert_message(&conn, &m_tool).unwrap();
+
+        let before = {
+            let (m, _, _) = assemble_execution_context(&conn, &s.id, "sys", 128000);
+            m.unwrap()
+        };
+        let before_len = before.len();
+
+        // 追加第二轮
+        store::new_message(&conn, &s.id, "user", Some("第二轮".into()), false).unwrap();
+        store::new_message(&conn, &s.id, "assistant", Some("第二轮答复".into()), false).unwrap();
+
+        let after = {
+            let (m, _, _) = assemble_execution_context(&conn, &s.id, "sys", 128000);
+            m.unwrap()
+        };
+        assert!(after.len() > before_len, "追加后消息数应增加");
+        // 旧前缀逐条逐字节相同
+        for (i, old) in before.iter().enumerate() {
+            assert_eq!(
+                serde_json::to_string(old).unwrap(),
+                serde_json::to_string(&after[i]).unwrap(),
+                "第 {i} 条消息的前缀被破坏，缓存将在此处分叉"
+            );
+        }
     }
 
     #[test]

@@ -172,6 +172,10 @@ browser-use 在 1.0/V4 做了架构级重写，官方 README 原文：
 ## 7. 对本项目的三条最高杠杆改进（按 ROI 排序）
 
 > 对标事实：本项目 `browser/session.rs` 已有 `real_click_by_selector`（真实鼠标）、`user_click`（坐标）、`start_screencast`、`snapshot`、`evaluator`；`daemon.rs` 已有 context 隔离与僵尸清理；`credential`+`login_sop` 固化登录。架构方向与业界收敛形态一致。
+>
+> 📌 **视觉/token 专项延伸**：本文的「语义优先 + 视觉兜底」结论，其**成本量化、四路线对标与落地优先级**已由
+> `VISION_REALTIME_DYNAMIC_PERCEPTION_AND_TOKEN_GOVERNANCE_SPEC.md` 承接。其中 §6 实测确认：`start_screencast` 虽已实现，
+> 但 `screencast_tx` 全库**无任何 `subscribe()` 消费方**，`start_screencast` 亦无调用方 —— 即实时帧流目前是「落地了一半的断头管」。
 
 1. **把 agent-browser 的「click 必须失败」语义完整落地**
    官方原话：hidden / disabled / 视口外 / 被其他元素覆盖 → 失败而非成功。本项目已修 probe_page，建议进一步把 `visible + stable + enabled + receives-events` 四态断言做成**统一前置断言函数**，任何交互入口强制先过。

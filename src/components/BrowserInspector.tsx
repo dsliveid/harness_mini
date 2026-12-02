@@ -1,8 +1,8 @@
-import { useEffect, useState, useRef } from "react";
+﻿import { useEffect, useState, useRef } from "react";
 import { ipc } from "../ipc";
 import { useStore, currentSession } from "../store";
-import type { BrowserDebugState, InteractiveElement, StorageStateSummary } from "../types";
-import { resolveSessionActiveModel } from "../types";
+import { BrowserJournalPanel } from "./BrowserJournalPanel";
+import type { BrowserDebugState, InteractiveElement, FocusedElementInfo } from "../types";
 import {
   Globe,
   X,
@@ -17,36 +17,59 @@ import {
   Activity,
   Terminal,
   Search,
-  Sparkles,
   ExternalLink,
-  ChevronRight,
-  ChevronDown,
-  ChevronUp,
   Send,
   Loader2,
   List,
-  ShieldCheck,
-  CheckCircle2,
   Maximize2,
-  Lock,
-  Save,
-  Database,
-  Layers,
+  Settings,
+  ChevronDown,
+  ChevronUp,
   FileText,
-  Copy,
+  MoreHorizontal,
 } from "./Icons";
 
-type ActiveTab = "view" | "elements" | "data" | "console" | "network" | "storage";
+type ActiveTab = "view" | "elements" | "data" | "console" | "network" | "journal";
+
+/**
+ * 给 IPC Promise 加超时兜底。
+ *
+ * 【2026-12-02 为什么必须有】后端 `browser_capture_screenshot` / `get_browser_debug_state`
+ * 一旦因 CDP 挂起、浏览器进程卡死而不 resolve 也不 reject，前端 await 会永久悬停，
+ * 导致 fetchState 的 finally 永不执行 → loading 永久 true → 刷新按钮被 disabled 永久置灰，
+ * 表现为「点刷新永远没反应」。加超时后一定能走到 finally。
+ */
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(
+      () =>
+        reject(
+          new Error(
+            `${label}超时（${Math.round(ms / 1000)}s 无响应）。可能是浏览器进程已卡死，可点「关闭浏览器」后重新导航。`,
+          ),
+        ),
+      ms,
+    );
+    p.then(
+      (v) => {
+        window.clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        window.clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
 
 export function BrowserInspector() {
   const show = useStore((s) => s.showBrowserInspector);
   const setShow = useStore((s) => s.setShowBrowserInspector);
   const session = useStore((s) => currentSession(s));
-  const settings = useStore((s) => s.settings);
   const currentId = useStore((s) => s.currentId);
   const pushToast = useStore((s) => s.pushToast);
 
-  const activeModel = resolveSessionActiveModel(settings, session, null);
   const sessionId = session?.id || currentId || "";
 
   const [activeTab, setActiveTab] = useState<ActiveTab>("view");
@@ -59,76 +82,231 @@ export function BrowserInspector() {
   const [typeInput, setTypeInput] = useState("");
   const [elementSearch, setElementSearch] = useState("");
   const [clickRipple, setClickRipple] = useState<{ x: number; y: number } | null>(null);
+  // 当前网页焦点元素（点中可输入元素时用于提示 + 自动聚焦面板输入框）
+  const [focusedTarget, setFocusedTarget] = useState<FocusedElementInfo | null>(null);
+  const typeInputRef = useRef<HTMLInputElement>(null);
+  // 按键穿透节流锁：长按退格时浏览器约 30 次/秒重复触发 keydown，
+  // 用布尔锁直接丢帧（比时间节流更跟手，且天然避免 IPC 堆积）。
+  const keyInFlightRef = useRef(false);
 
-  // 登录态快照状态 (StorageState 网关)
-  const [storageSummary, setStorageSummary] = useState<StorageStateSummary | null>(null);
-  const [loadingSummary, setLoadingSummary] = useState(false);
-  const [savingStorage, setSavingStorage] = useState(false);
-  const [restoringStorage, setRestoringStorage] = useState(false);
-  const [clearingStorage, setClearingStorage] = useState(false);
+  // 说明（2026-12-02）：登录态快照 (StorageState) 机制、以及浏览器 profile 缓存免登
+  // 均已按需求整体取消。浏览器不保留任何登录态，每次启动均为全新临时 profile；
+  // 视窗面板也不渲染「未登录态」提示横幅，登录与否由用户观察页面截图自行判断。
 
   const storeTab = useStore((s) => s.browserInspectorTab);
   useEffect(() => {
-    if (storeTab) {
-      if ((storeTab as string) === "auth") {
-        setActiveTab("storage");
-      } else {
-        setActiveTab(storeTab as ActiveTab);
-      }
+    // 兼容历史遗留的 "auth"/"storage" 取值：统一回落到视窗 Tab
+    const legacy = storeTab as string | undefined;
+    if (legacy === "auth" || legacy === "storage") {
+      setActiveTab("view");
+      return;
     }
+    if (storeTab) setActiveTab(storeTab as ActiveTab);
   }, [storeTab]);
 
   const [zoomMode, setZoomMode] = useState<"fit" | "original">("fit");
   const [scrolling, setScrolling] = useState(false);
   const [capturingFull, setCapturingFull] = useState(false);
+  // 视窗设置下拉菜单开关（把顶部/上翻/下翻/底部/长截图/1:1 收敛为一个入口）
+  const [showViewMenu, setShowViewMenu] = useState(false);
+  // 【2026-12-02】顶栏「更多」下拉菜单开关。
+  // 顶栏原有 6 个并列按钮（调试日志 / 独立调试窗口 / 刷新 / 快照 / 关闭浏览器 / 关闭面板），
+  // 在窄面板下会换行挤压地址栏。收敛为：主按钮「刷新」常驻 + 「更多」菜单承载低频操作。
+  const [showToolbarMenu, setShowToolbarMenu] = useState(false);
+
+  // 浏览器调试日志开关（默认关闭，后端每次启动强制归零）
+  const [journalEnabled, setJournalEnabled] = useState(false);
+  const [journalTotal, setJournalTotal] = useState(0);
+
+  // 进入面板时同步一次开关与条数（后端可能因重启已归零）
+  useEffect(() => {
+    if (!show) return;
+    void (async () => {
+      try {
+        const st = await ipc.journalStats();
+        setJournalEnabled(st.enabled);
+        setJournalTotal(st.total);
+      } catch {
+        // 忽略：日志未初始化时保持默认关闭
+      }
+    })();
+  }, [show]);
+
+  const toggleJournal = async () => {
+    const next = !journalEnabled;
+    try {
+      await ipc.journalSetEnabled(next);
+      setJournalEnabled(next);
+      pushToast(
+        next
+          ? "已开启浏览器调试日志：后续每次 Agent 浏览器交互都会记录"
+          : "已关闭浏览器调试日志",
+        "info",
+      );
+    } catch (e: any) {
+      pushToast(`切换调试日志失败：${String(e?.message ?? e)}`, "error");
+    }
+  };
+
+  // 切换 Tab 时关闭视窗设置菜单 / 更多菜单，避免菜单残留在其它 Tab 上
+  useEffect(() => {
+    setShowViewMenu(false);
+    setShowToolbarMenu(false);
+  }, [activeTab]);
+
+  // Ctrl+拖动 本地平移截图：记录拖拽起点与容器初始滚动位置
+  const panStateRef = useRef<{
+    active: boolean;
+    justPanned: boolean;
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  }>({
+    active: false,
+    justPanned: false,
+    startX: 0,
+    startY: 0,
+    scrollLeft: 0,
+    scrollTop: 0,
+  });
+  const [panning, setPanning] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement>(null);
   const wheelThrottleTimer = useRef<number | null>(null);
   const wheelAccumRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
 
-  // 获取当前站点的 StorageState 快照摘要
-  const fetchStorageSummary = async () => {
-    if (!sessionId) return;
-    setLoadingSummary(true);
-    try {
-      const summary = await ipc.getBrowserStorageStateSummary(sessionId);
-      setStorageSummary(summary);
-    } catch {
-      setStorageSummary(null);
-    } finally {
-      setLoadingSummary(false);
-    }
-  };
+  // 【2026-12-02 刷新按钮「点了没反应」修复】
+  // 根因与对应处理，逐条对照：
+  // ① 无 sessionId 时静默 return —— 改为给一次 info 提示，让用户知道要先去地址栏启动。
+  // ② 截图 / 取状态两个 IPC 串行且无超时，后端 CDP 一挂起，finally 永不执行，
+  //    loading 永久 true → 按钮被 disabled 永久置灰 =「始终没反应」。
+  //    改为 withTimeout 兜底（状态 10s、截图 8s），finally 必达。
+  // ③ 失败被 catch 静默吞掉 —— 非静默模式补 error toast。
+  // ④ 手动刷新拿到的快照与 2.5s 轮询结果一致，视觉上「毫无变化」——
+  //    补 success toast + 记录 lastRefreshAt（按钮 title 显示上次刷新时刻）。
+  // ⑤ 手动刷新与静默轮询并发两次截图会互相拖慢 —— inFlightRef 去重：
+  //    静默轮询见在飞直接跳过（顺带解决轮询请求堆积），手动刷新等前一次结束后再跑。
+  const inFlightRef = useRef<Promise<void> | null>(null);
+  const [lastRefreshAt, setLastRefreshAt] = useState<number | null>(null);
 
-  // 加载状态
-  const fetchState = async (silently = false) => {
+  const doFetchState = async (silently: boolean) => {
     if (!sessionId) return;
     if (!silently) setLoading(true);
     try {
-      const state = await ipc.getBrowserDebugState(sessionId);
+      const state = await withTimeout(
+        ipc.getBrowserDebugState(sessionId),
+        10000,
+        "读取调试状态",
+      );
       setDebugState(state);
+      setLastRefreshAt(Date.now());
       // 同时获取截图
       try {
-        const shot = await ipc.browserCaptureScreenshot(sessionId);
+        const shot = await withTimeout(
+          ipc.browserCaptureScreenshot(sessionId),
+          8000,
+          "截取屏幕快照",
+        );
         const dataUrl = shot.startsWith("data:") ? shot : `data:image/jpeg;base64,${shot}`;
         setScreenshotUrl(dataUrl);
       } catch {
-        // ignore screenshot error if not ready
+        // 截图失败不影响「已连接」状态展示，静默忽略（页面可能尚未首帧渲染）
       }
+      if (!silently) pushToast("已刷新调试状态与屏幕快照（页面未重新加载）", "success");
     } catch (e: any) {
+      const msg = String(e?.message || e);
       if (!silently) {
-        setDebugState(null);
-        setScreenshotUrl(null);
+        // 只有后端明确回「无活跃实例」时才清空画面；
+        // 超时/网络类错误保留上一次成功快照，避免一次抖动把面板清成空白。
+        if (msg.includes("暂无活动的浏览器调试实例")) {
+          setDebugState(null);
+          setScreenshotUrl(null);
+        }
+        pushToast(`刷新失败: ${msg}`, "error");
       }
     } finally {
       if (!silently) setLoading(false);
     }
   };
 
+  // 加载状态
+  const fetchState = async (silently = false) => {
+    if (!sessionId) {
+      if (!silently) {
+        pushToast("当前会话没有活跃的浏览器实例，请先在地址栏输入网址并回车启动", "info");
+      }
+      return;
+    }
+    // 已有请求在飞：静默轮询直接跳过（避免 2.5s 一次而单次耗时更长时请求堆积）；
+    // 手动刷新则先等它结束，保证不会两次截图并发互相拖慢。
+    if (inFlightRef.current) {
+      if (silently) return;
+      try {
+        await inFlightRef.current;
+      } catch {
+        /* 上一次失败与本此无关，继续走自己的流程 */
+      }
+    }
+    const task = doFetchState(silently);
+    inFlightRef.current = task;
+    try {
+      await task;
+    } finally {
+      if (inFlightRef.current === task) inFlightRef.current = null;
+    }
+  };
+
+  // 【2026-12-02 关键语义纠正】「刷新」= 真正重新加载页面（F5）
+  //
+  // 背景：修复前的顶栏「刷新」只调 get_browser_debug_state + capture_screenshot，
+  // 即「重读 DOM + 重截图」，页面本身从不 reload。用户实测反馈：
+  // 「提示已刷新，但页面内容没变，我刚输入的内容还在页面上」——因为压根没重载。
+  // 现在分两个动作，语义各自明确：
+  //   · handleReloadPage  → Page.reload + 等就绪 + 重取快照（顶栏「刷新」，等价 F5）
+  //   · fetchState        → 只重取状态与截图，不动页面（顶栏「快照」小按钮）
+  const handleReloadPage = async () => {
+    if (!sessionId) {
+      pushToast("当前会话没有活跃的浏览器实例，请先在地址栏输入网址并回车启动", "info");
+      return;
+    }
+    if (loading) return;
+    setLoading(true);
+    try {
+      const state = await withTimeout(
+        ipc.browserReloadPage(sessionId),
+        35000,
+        "重新加载页面",
+      );
+      setDebugState(state);
+      setLastRefreshAt(Date.now());
+      // 重载后清空输入相关的临时 UI 态：页面 DOM 已换新，旧焦点目标必然失效
+      setFocusedTarget(null);
+      setTypeInput("");
+      try {
+        const shot = await withTimeout(
+          ipc.browserCaptureScreenshot(sessionId),
+          8000,
+          "截取屏幕快照",
+        );
+        const dataUrl = shot.startsWith("data:") ? shot : `data:image/jpeg;base64,${shot}`;
+        setScreenshotUrl(dataUrl);
+      } catch {
+        /* 重载后首帧可能尚未渲染，截图失败不影响「已重载」结论 */
+      }
+      pushToast("页面已重新加载", "success");
+    } catch (e: any) {
+      pushToast(`重新加载页面失败: ${String(e?.message || e)}`, "error");
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (!show || !sessionId) return;
-    void fetchState();
-    void fetchStorageSummary();
+    // 面板打开时首次拉取用静默模式：避免每次打开面板都弹一条「已刷新」成功提示，
+    // 手动点顶栏「刷新」按钮才是非静默路径（有 toast 反馈 + 按钮转圈）。
+    void fetchState(true);
 
     // 弹窗开启时，每 2.5 秒静默轮询一次最新页面快照与状态
     const timer = setInterval(() => {
@@ -137,65 +315,6 @@ export function BrowserInspector() {
 
     return () => clearInterval(timer);
   }, [show, sessionId]);
-
-  // 固化全量登录态 (Storage State: Cookies + LocalStorage + SessionStorage)
-  const handleSaveStorageState = async () => {
-    if (!sessionId || savingStorage) return;
-    setSavingStorage(true);
-    try {
-      const msg = await ipc.saveBrowserStorageState(sessionId);
-      pushToast(msg || "已成功固化当前登录态快照（Cookies + Storage）", "success");
-      void fetchStorageSummary();
-      void fetchState(true);
-    } catch (err: any) {
-      pushToast(`固化登录态失败: ${err}`, "error");
-    } finally {
-      setSavingStorage(false);
-    }
-  };
-
-  // 恢复并注入已固化的登录态快照
-  const handleRestoreStorageState = async () => {
-    if (!sessionId || restoringStorage) return;
-    setRestoringStorage(true);
-    try {
-      const ok = await ipc.restoreBrowserStorageState(sessionId);
-      if (ok) {
-        pushToast("已成功注入登录态快照，页面已刷新激活！", "success");
-        setTimeout(() => {
-          void fetchState(true);
-        }, 1200);
-        void fetchStorageSummary();
-        void fetchState(true);
-      } else {
-        pushToast("未找到对应站点的登录态快照文件", "warning");
-      }
-    } catch (err: any) {
-      pushToast(`载入登录态失败: ${err}`, "error");
-    } finally {
-      setRestoringStorage(false);
-    }
-  };
-
-  // 清除当前站点的登录态快照
-  const handleClearStorageState = async () => {
-    if (!sessionId || clearingStorage) return;
-    setClearingStorage(true);
-    try {
-      const ok = await ipc.clearBrowserStorageState(sessionId);
-      if (ok) {
-        pushToast("已成功彻底清除快照文件与浏览器内存凭据，页面已重载！", "info");
-      } else {
-        pushToast("当前站点已无残留快照", "info");
-      }
-      void fetchStorageSummary();
-      void fetchState(true);
-    } catch (err: any) {
-      pushToast(`清除快照失败: ${err}`, "error");
-    } finally {
-      setClearingStorage(false);
-    }
-  };
 
   // 手动导航至 URL
   const handleManualNavigate = async (targetUrl?: string) => {
@@ -219,7 +338,13 @@ export function BrowserInspector() {
       setDebugState(state);
       setManualUrl("");
       try {
-        const shot = await ipc.browserCaptureScreenshot(sessionId);
+        // 同源隐患修复：导航成功后若截图 IPC 挂起，navigating 会永久为 true
+        // 导致「跳转」按钮永久置灰，故同样加超时兜底。
+        const shot = await withTimeout(
+          ipc.browserCaptureScreenshot(sessionId),
+          8000,
+          "截取屏幕快照",
+        );
         const dataUrl = shot.startsWith("data:") ? shot : `data:image/jpeg;base64,${shot}`;
         setScreenshotUrl(dataUrl);
       } catch {}
@@ -235,6 +360,11 @@ export function BrowserInspector() {
   const handleViewportClick = async (e: React.MouseEvent<HTMLImageElement>) => {
     if (!sessionId || interacting) return;
 
+    // 【2026-12-02】Ctrl+拖动 是「本地平移截图」，不应触发网页点击。
+    // 浏览器在拖动结束后仍会派发一次 click，这里过滤掉，避免平移变成误点击。
+    if (e.ctrlKey) return;
+    if (panStateRef.current.justPanned) return;
+
     const img = e.currentTarget;
     const rect = img.getBoundingClientRect();
 
@@ -247,13 +377,42 @@ export function BrowserInspector() {
     const clickX = Math.max(0, Math.min(1440, Math.round((e.clientX - rect.left) * scaleX)));
     const clickY = Math.max(0, Math.min(960, Math.round((e.clientY - rect.top) * scaleY)));
 
-    // 显示点击涟漪动画
-    setClickRipple({ x: e.clientX - rect.left, y: e.clientY - rect.top });
-    setTimeout(() => setClickRipple(null), 500);
+    // 【2026-12-02 修复涟漪偏移】
+    // 涟漪用 position:absolute 定位，其基准是「最近的 position:relative 祖先」。
+    // 旧实现直接用 `e.clientX - imgRect.left`，即相对 **img** 的坐标；
+    // 但定位父级是外层包裹 div，在 fit 模式下该 div 远大于 img（居中留白），
+    // 两个基准不一致 → 涟漪出现在点击点左上方。
+    // 正确做法：以 offsetParent（真正的定位父级）的矩形为基准，并补偿其边框宽度。
+    {
+      const parent = img.offsetParent as HTMLElement | null;
+      const baseRect = (parent ?? img).getBoundingClientRect();
+      const borderLeft = parent ? parent.clientLeft : 0;
+      const borderTop = parent ? parent.clientTop : 0;
+      setClickRipple({
+        x: e.clientX - baseRect.left - borderLeft,
+        y: e.clientY - baseRect.top - borderTop,
+      });
+      setTimeout(() => setClickRipple(null), 500);
+    }
 
     setInteracting(true);
     try {
-      await ipc.browserUserInteract(sessionId, "click", clickX, clickY);
+      const res = await ipc.browserUserInteract(sessionId, "click", clickX, clickY);
+      // 【聚焦语义重构 2026-12-02】只有「浏览器原生聚焦」或「精确兜底聚焦」才算真正点中输入框。
+      // source 是后端给出的可信度标记，避免旧实现中「兜底误聚焦第一个输入框」被当作用户意图。
+      const focus = res?.focus ?? null;
+      const trusted = !!focus?.editable && (focus.source === "native" || focus.source === "fallback");
+      if (trusted) {
+        setFocusedTarget(focus);
+        // 等一拍再聚焦，避免与点击涟漪动画/React 状态更新抢时序
+        requestAnimationFrame(() => typeInputRef.current?.focus());
+      } else {
+        // 点中非输入元素（文字 / 按钮 / 空白区域）→ 解除面板输入框焦点，
+        // 避免焦点残留在已失效的目标上，导致后续打字被送入错误位置。
+        // 注意：保留 typeInput 已输入文本，防止误点导致内容丢失。
+        setFocusedTarget(null);
+        typeInputRef.current?.blur();
+      }
       // 快速触发快照刷新以即时呈现光标聚焦
       setTimeout(() => void fetchState(true), 250);
     } catch (err: any) {
@@ -271,12 +430,86 @@ export function BrowserInspector() {
       await ipc.browserUserInteract(sessionId, "type", undefined, undefined, typeInput);
       pushToast(`已向焦点元素输入: "${typeInput}"`, "info");
       setTypeInput("");
-      setTimeout(() => void fetchState(true), 500);
+      // 800ms 后再刷新：给站点的异步渲染 / 受控表单同步留出余量
+      setTimeout(() => void fetchState(true), 800);
+      // 仅当仍存在有效的网页输入目标时，才把焦点留在输入框（便于连续输入）；
+      // 若用户已点击空白处取消聚焦，则不再强行抢回焦点。
+      if (focusedTarget) {
+        requestAnimationFrame(() => typeInputRef.current?.focus());
+      }
     } catch (err: any) {
       pushToast(`输入失败: ${err}`, "error");
     } finally {
       setInteracting(false);
     }
+  };
+
+  // 【2026-12-02】按键穿透：把 Backspace / Delete 派发进网页。
+  //
+  // 触发条件（由输入框 onKeyDown 判定后调用）：外层输入框为空 + 网页有聚焦输入框。
+  // 用 keyInFlightRef 丢帧而非时间节流：长按时上一帧未完成就丢弃本次，
+  // 既保证响应跟手，又不会堆积 IPC。
+  const handleSendKey = async (key: string) => {
+    if (!sessionId || keyInFlightRef.current) return;
+    keyInFlightRef.current = true;
+    try {
+      await ipc.browserUserInteract(sessionId, "key", undefined, undefined, key);
+      // 删除后 300ms 刷新（比输入的 800ms 短），否则连按删除会感觉"卡住"
+      setTimeout(() => void fetchState(true), 300);
+    } catch {
+      // 静默失败：连按删除时弹 toast 会刷屏，不打扰用户
+    } finally {
+      keyInFlightRef.current = false;
+    }
+  };
+
+  // 【2026-12-02】一次性清空网页当前聚焦输入框（Ctrl+Backspace）。
+  // 长文本逐字删除要按几十次，清空是必需能力。
+  const handleClearWebInput = async () => {
+    if (!sessionId) return;
+    try {
+      const res = await ipc.browserUserInteract(sessionId, "clear");
+      if (res?.cleared) {
+        setTimeout(() => void fetchState(true), 300);
+      } else {
+        pushToast("当前网页没有可清空的聚焦输入框", "warning");
+      }
+    } catch (err: any) {
+      pushToast(`清空失败: ${err}`, "error");
+    }
+  };
+
+  // 【2026-12-02】输入框按键分流（按键穿透的入口）
+  //
+  // 规则：
+  //   1. Enter                 → 发送文字
+  //   2. 中文输入法组合中        → 不拦截（否则会破坏拼音输入）
+  //   3. Ctrl+Backspace        → 清空网页输入框
+  //   4. 退格/Delete 且外层有字 → 浏览器默认删外层自己的字
+  //   5. 退格/Delete 且外层为空 → 转发进网页删内容
+  //   6. 其他键                → 不干预
+  const handleTypeInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      void handleSendText();
+      return;
+    }
+    // 中文输入法组合期间（正在拼拼音），所有按键都属于输入法，绝不转发
+    if (e.nativeEvent.isComposing) return;
+
+    if (e.ctrlKey && (e.key === "Backspace" || e.key === "Delete")) {
+      e.preventDefault();
+      void handleClearWebInput();
+      return;
+    }
+
+    const isDeleteKey = e.key === "Backspace" || e.key === "Delete";
+    if (!isDeleteKey) return;
+    // 外层还有字 → 交给浏览器默认行为，只删外层内容
+    if (typeInput.length > 0) return;
+
+    // 外层已空 → 穿透到网页
+    e.preventDefault();
+    void handleSendKey(e.key);
   };
 
   // 关闭浏览器实例
@@ -303,9 +536,21 @@ export function BrowserInspector() {
     }
   };
 
-  // 滚轮事件透传
+  // 滚轮事件：1:1 模式下滚「本地截图视图」，fit 模式才转发给远程网页
+  //
+  // 修复冲突（2026-12-02）：旧实现无条件把滚轮转发给远程页面，
+  // 导致 1:1 放大后想滚本地看细节时，实际滚动的是网页，本地视图纹丝不动。
+  // 现在的分流规则符合用户直觉：
+  //   - fit 模式：截图完整可见，滚轮无本地可滚内容 → 转发远程滚动网页
+  //   - 1:1 模式：截图超出容器，滚轮应滚本地视图（远程滚动改用顶部/底部/滚轮在 fit 下进行）
   const handleViewportWheel = (e: React.WheelEvent) => {
     if (!sessionId) return;
+    // 1:1 模式下滚「本地截图视图」，不转发给远程网页
+    if (zoomMode === "original") {
+      // 保留浏览器对滚动容器的默认滚动行为即可（容器 overflow-auto 会自动处理）。
+      // 这里不再 preventDefault，让原生滚动生效；也不再拦截转发。
+      return;
+    }
     wheelAccumRef.current.dx += e.deltaX;
     wheelAccumRef.current.dy += e.deltaY;
 
@@ -320,6 +565,50 @@ export function BrowserInspector() {
         } catch {}
       }, 60);
     }
+  };
+
+  // Ctrl + 拖动：本地平移静态截图（不发给网页）
+  //
+  // 设计意图（用户确认）：1:1 放大后想快速移动到某个局部时，
+  // 按 Ctrl 拖动比拖滚动条更顺手，且 Ctrl 是修饰键，误触概率低。
+  // 普通拖动仍然透传给网页点击，行为不变。
+  const handleViewportMouseDown = (e: React.MouseEvent) => {
+    if (!e.ctrlKey) return;
+    const el = viewportRef.current;
+    if (!el) return;
+    e.preventDefault();
+    panStateRef.current = {
+      active: true,
+      justPanned: false,
+      startX: e.clientX,
+      startY: e.clientY,
+      scrollLeft: el.scrollLeft,
+      scrollTop: el.scrollTop,
+    };
+    setPanning(true);
+  };
+
+  const handleViewportMouseMove = (e: React.MouseEvent) => {
+    const st = panStateRef.current;
+    if (!st.active) return;
+    const el = viewportRef.current;
+    if (!el) return;
+    e.preventDefault();
+    // 反向补偿：鼠标向右拖 → 视图向左移（内容跟随手指的直觉）
+    el.scrollLeft = st.scrollLeft - (e.clientX - st.startX);
+    el.scrollTop = st.scrollTop - (e.clientY - st.startY);
+  };
+
+  const endViewportPan = () => {
+    if (!panStateRef.current.active) return;
+    panStateRef.current.active = false;
+    panStateRef.current.justPanned = true;
+    setPanning(false);
+    // 拖动结束后浏览器仍会派发一次 click，用一个短窗口期抑制它，
+    // 避免「平移」被误当成「点击网页元素」。
+    window.setTimeout(() => {
+      panStateRef.current.justPanned = false;
+    }, 220);
   };
 
   // 快捷视口滚动
@@ -343,7 +632,13 @@ export function BrowserInspector() {
     setCapturingFull(true);
     try {
       pushToast("正在截取全页面长图 (Beyond Viewport)...", "info");
-      const shot = await ipc.browserCaptureScreenshot(sessionId, true);
+      // 长图比视口截图慢得多，超时给到 30s；同样是为了保证 finally 必达，
+      // 否则 capturingFull 永久 true →「全页长图」按钮永久置灰。
+      const shot = await withTimeout(
+        ipc.browserCaptureScreenshot(sessionId, true),
+        30000,
+        "截取全页面长图",
+      );
       const dataUrl = shot.startsWith("data:") ? shot : `data:image/jpeg;base64,${shot}`;
       setScreenshotUrl(dataUrl);
       pushToast("全页面长图已捕获完成", "success");
@@ -353,6 +648,16 @@ export function BrowserInspector() {
       setCapturingFull(false);
     }
   };
+
+  // 面板关闭时清理焦点相关状态，避免下次打开残留「正在输入 → xxx」徽章
+  useEffect(() => {
+    if (!show) {
+      setFocusedTarget(null);
+      setTypeInput("");
+      setShowViewMenu(false);
+      setShowToolbarMenu(false);
+    }
+  }, [show]);
 
   if (!show) return null;
 
@@ -370,88 +675,40 @@ export function BrowserInspector() {
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 animate-in fade-in duration-150">
-      <div className="bg-panel border border-edge rounded-2xl shadow-2xl flex flex-col w-full max-w-6xl h-[90vh] overflow-hidden text-ink">
-        {/* 顶栏 Header */}
-        <div className="h-13 px-5 border-b border-edge flex items-center justify-between shrink-0 bg-panel2/50">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-lg bg-accent/15 border border-accent/30 flex items-center justify-center text-accent">
-              <Globe size={18} />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="font-semibold text-[14px]">原生 Chromium 网页调试工作台</span>
-                <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-400 border border-blue-500/30">
-                  CDP 驱动 · 人工接管
-                </span>
-              </div>
-              <div className="text-[11px] text-inkdim flex items-center gap-2 mt-0.5 flex-wrap">
-                <span className="flex items-center gap-1">
-                  <span>会话 ID:</span>
-                  <span className="font-mono text-ink">{sessionId.slice(0, 16)}...</span>
-                </span>
-                <span className="text-edge">·</span>
-                <span className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-panel3 border border-edge/60 text-ink text-[11px]">
-                  <Sparkles size={11} className="text-purple-400" />
-                  <span className="text-inkdim">提炼模型:</span>
-                  <span className="font-semibold text-purple-300">
-                    {activeModel ? `${activeModel.provider.name} · ${activeModel.model}` : "未配置模型"}
-                  </span>
-                </span>
-              </div>
-            </div>
+      <div
+        className="bg-panel border border-edge rounded-2xl shadow-2xl flex flex-col w-full max-w-6xl h-[90vh] overflow-hidden text-ink"
+        onMouseDown={(e) => {
+          // 【2026-12-02】点击面板空白区域时取消输入框焦点：
+          // 只要按下点不是输入框本身、也不是「输入」按钮，就解除焦点并清掉目标徽章。
+          // 用 onMouseDown 而非 onClick，是为了在焦点自然转移前就处理，避免闪烁。
+          const target = e.target as HTMLElement;
+          if (target.closest('input, textarea, [contenteditable="true"]')) return;
+          // 「输入」按钮需要保持焦点（发送后还会把焦点还给输入框），故排除
+          if (target.closest('[data-keep-type-focus="true"]')) return;
+          // 网页截图点击由 handleViewportClick 自行决定聚焦/失焦，这里不插手，
+          // 否则会先失焦再重聚焦，出现一次可见的闪烁。
+          if (target.closest('[data-viewport-shot="true"]')) return;
+          if (typeInputRef.current && document.activeElement === typeInputRef.current) {
+            typeInputRef.current.blur();
+            setFocusedTarget(null);
+          }
+        }}
+      >
+        {/* 顶栏 Header：单行 —— Globe 标识 + 连接状态 + 页面标题 + 地址栏 + 操作按钮 */}
+        {/* 【2026-12-02 精简】移除原「原生 Chromium 网页调试工作台 / CDP 驱动 · 人工接管」品牌文案、
+            会话 ID、提炼模型三块展示性冗余信息，并把原第二层「地址与状态条」合并进来。 */}
+        <div className="min-h-13 px-4 py-1.5 border-b border-edge flex items-center gap-2.5 flex-wrap shrink-0 bg-panel2/50">
+          <div className="w-8 h-8 rounded-lg bg-accent/15 border border-accent/30 flex items-center justify-center text-accent shrink-0">
+            <Globe size={18} />
           </div>
 
-          <div className="flex items-center gap-2">
-            {debugState && (
-              <button
-                onClick={() => void handleOpenDevtools()}
-                className="px-2.5 py-1.5 rounded-lg border border-accent/40 bg-accent/10 hover:bg-accent/20 text-accent text-[12px] flex items-center gap-1.5 transition-colors cursor-pointer"
-                title="在系统独立浏览器中打开官方 Chromium DevTools 调试面板（享受 100% 原生 120fps 渲染、拖拽真实滚动条、F12 控制台审查）"
-              >
-                <ExternalLink size={13} />
-                <span>独立调试窗口</span>
-              </button>
-            )}
-
-            <button
-              onClick={() => void fetchState()}
-              disabled={loading}
-              className="px-2.5 py-1.5 rounded-lg border border-edge hover:bg-panel3 text-[12px] text-inkdim hover:text-ink flex items-center gap-1.5 transition-colors cursor-pointer"
-              title="刷新调试状态与屏幕快照"
-            >
-              <RefreshCw size={13} className={loading ? "animate-spin text-accent" : ""} />
-              <span>刷新</span>
-            </button>
-
-            {debugState && (
-              <button
-                onClick={() => void handleCloseSession()}
-                className="px-2.5 py-1.5 rounded-lg border border-red-500/30 text-red-400 hover:bg-red-500/10 text-[12px] flex items-center gap-1.5 transition-colors cursor-pointer"
-                title="关闭当前浏览器的后台独立进程"
-              >
-                <Trash2 size={13} />
-                <span>关闭浏览器</span>
-              </button>
-            )}
-
-            <button
-              onClick={() => setShow(false)}
-              className="p-1.5 rounded-lg text-inkdim hover:text-ink hover:bg-panel3 transition-colors cursor-pointer ml-1"
-            >
-              <X size={18} />
-            </button>
-          </div>
-        </div>
-
-        {/* 地址与状态指示条 */}
-        {debugState ? (
-          <div className="px-5 py-2.5 bg-panel3/30 border-b border-edge/60 flex items-center justify-between gap-4 text-[12px]">
-            <div className="flex items-center gap-2.5 flex-1 min-w-0">
+          {debugState ? (
+            <>
               <span className="text-[11px] font-semibold text-emerald-400 bg-emerald-500/15 px-2 py-0.5 rounded border border-emerald-500/30 shrink-0 flex items-center gap-1">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                 已连接
               </span>
-              <span className="font-medium text-ink truncate shrink-0 max-w-[170px]" title={debugState.title}>
+              <span className="font-medium text-ink text-[12.5px] truncate max-w-[180px] shrink" title={debugState.title}>
                 {debugState.title || "未命名网页"}
               </span>
               <form
@@ -459,7 +716,7 @@ export function BrowserInspector() {
                   e.preventDefault();
                   void handleManualNavigate();
                 }}
-                className="flex items-center gap-1.5 flex-1 min-w-0 bg-panel px-2.5 py-1 rounded-md border border-edge/60 font-mono text-[11.5px] focus-within:border-accent"
+                className="flex items-center gap-1.5 flex-1 min-w-[200px] bg-panel px-2.5 py-1 rounded-md border border-edge/60 font-mono text-[11.5px] focus-within:border-accent"
               >
                 <Globe size={12} className="shrink-0 text-accent" />
                 <input
@@ -467,7 +724,7 @@ export function BrowserInspector() {
                   value={manualUrl || debugState.url}
                   onChange={(e) => setManualUrl(e.target.value)}
                   placeholder="输入新地址回车跳转..."
-                  className="bg-transparent border-none text-[11.5px] text-ink outline-none flex-1 truncate font-mono"
+                  className="bg-transparent border-none text-[11.5px] text-ink outline-none flex-1 min-w-0 truncate font-mono"
                 />
                 {manualUrl && manualUrl !== debugState.url && (
                   <button
@@ -479,107 +736,241 @@ export function BrowserInspector() {
                   </button>
                 )}
               </form>
+            </>
+          ) : (
+            <span className="text-[12px] text-inkdim flex-1 min-w-0 truncate">
+              网页调试
+            </span>
+          )}
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {/* 【2026-12-02】主操作常驻：真正重新加载页面（等价 F5） */}
+            <button
+              onClick={() => void handleReloadPage()}
+              disabled={loading}
+              className="px-2.5 py-1.5 rounded-lg border border-edge hover:bg-panel3 text-[12px] text-inkdim hover:text-ink flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+              title={
+                lastRefreshAt
+                  ? `重新加载当前页面（等价 F5 / Ctrl+R，页面内容会被重置）\n上次刷新：${new Date(lastRefreshAt).toLocaleTimeString()}`
+                  : "重新加载当前页面（等价 F5 / Ctrl+R，页面内容会被重置）"
+              }
+            >
+              <RefreshCw size={13} className={loading ? "animate-spin text-accent" : ""} />
+              <span>{loading ? "加载中…" : "刷新"}</span>
+            </button>
+
+            {/* 「更多」下拉：收敛原本并列的 5 个低频按钮，避免顶栏拥挤换行挤压地址栏 */}
+            <div className="relative shrink-0">
+              <button
+                onClick={() => setShowToolbarMenu((v) => !v)}
+                className={`px-2.5 py-1.5 rounded-lg border text-[12px] flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  showToolbarMenu
+                    ? "border-accent/50 bg-accent/10 text-accent"
+                    : "border-edge text-inkdim hover:text-ink hover:bg-panel3"
+                }`}
+                title="更多：刷新快照 / 独立调试窗口 / 调试日志 / 关闭浏览器"
+              >
+                <MoreHorizontal size={14} />
+                <span>更多</span>
+                <ChevronDown
+                  size={12}
+                  className={showToolbarMenu ? "rotate-180 transition-transform" : "transition-transform"}
+                />
+              </button>
+
+              {showToolbarMenu && (
+                <>
+                  {/* 点击遮罩关闭 */}
+                  <div className="fixed inset-0 z-40" onClick={() => setShowToolbarMenu(false)} />
+                  <div className="absolute right-0 top-full mt-1.5 z-50 w-56 bg-panel border border-edge rounded-xl shadow-2xl py-1.5 text-[12px]">
+                    <div className="px-3 py-1 text-[10.5px] text-inkdim uppercase tracking-wide">
+                      状态
+                    </div>
+                    <button
+                      onClick={() => { void fetchState(); setShowToolbarMenu(false); }}
+                      disabled={loading}
+                      className="w-full px-3 py-1.5 text-left text-ink hover:bg-panel3 disabled:opacity-50 transition-colors cursor-pointer flex items-center gap-2"
+                      title="只重新读取调试状态与屏幕快照，不重新加载页面（不会清空页面已输入内容）"
+                    >
+                      <Activity size={12} className="text-inkdim shrink-0" />
+                      <span>刷新快照</span>
+                      <span className="ml-auto text-[10px] text-inkdim">不重载</span>
+                    </button>
+
+                    {debugState && (
+                      <button
+                        onClick={() => { void handleOpenDevtools(); setShowToolbarMenu(false); }}
+                        className="w-full px-3 py-1.5 text-left text-ink hover:bg-panel3 transition-colors cursor-pointer flex items-center gap-2"
+                        title="在系统独立浏览器中打开官方 Chromium DevTools 调试面板（100% 原生 120fps 渲染、拖拽真实滚动条、F12 控制台审查）"
+                      >
+                        <ExternalLink size={12} className="text-inkdim shrink-0" />
+                        <span>独立调试窗口</span>
+                      </button>
+                    )}
+
+                    <div className="my-1 border-t border-edge/60" />
+                    <div className="px-3 py-1 text-[10.5px] text-inkdim uppercase tracking-wide">
+                      调试日志
+                    </div>
+                    <button
+                      onClick={() => { void toggleJournal(); setShowToolbarMenu(false); }}
+                      className="w-full px-3 py-1.5 text-left text-ink hover:bg-panel3 transition-colors cursor-pointer flex items-center gap-2"
+                      title="开启后开始记录每次 Agent 浏览器交互现场"
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          journalEnabled ? "bg-emerald-400 animate-pulse" : "bg-inkdim/50"
+                        }`}
+                      />
+                      <span>{journalEnabled ? "关闭调试日志" : "开启调试日志"}</span>
+                      {journalEnabled ? (
+                        <span className="ml-auto text-[10px] px-1 rounded-full bg-emerald-500/20 text-emerald-300 font-mono">
+                          已开启
+                        </span>
+                      ) : journalTotal > 0 ? (
+                        <span className="ml-auto text-[10px] px-1 rounded-full bg-accent/20 text-accent font-mono">
+                          {journalTotal}
+                        </span>
+                      ) : null}
+                    </button>
+
+                    {debugState && (
+                      <>
+                        <div className="my-1 border-t border-edge/60" />
+                        <button
+                          onClick={() => { void handleCloseSession(); setShowToolbarMenu(false); }}
+                          className="w-full px-3 py-1.5 text-left text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer flex items-center gap-2"
+                          title="关闭当前浏览器的后台独立进程"
+                        >
+                          <Trash2 size={12} className="shrink-0" />
+                          <span>关闭浏览器</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
 
-            {/* 标签页切换 */}
-            <div className="flex items-center gap-1 bg-panel2 p-0.5 rounded-lg border border-edge/60 shrink-0">
-              <button
-                onClick={() => setActiveTab("view")}
-                className={`px-3 py-1 rounded text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
-                  activeTab === "view"
-                    ? "bg-accent/20 text-accent shadow-xs"
-                    : "text-inkdim hover:text-ink hover:bg-panel3"
-                }`}
-              >
-                <Monitor size={12} />
-                <span>视窗与接管</span>
-              </button>
-              <button
-                onClick={() => setActiveTab("elements")}
-                className={`px-3 py-1 rounded text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
-                  activeTab === "elements"
-                    ? "bg-accent/20 text-accent shadow-xs"
-                    : "text-inkdim hover:text-ink hover:bg-panel3"
-                }`}
-              >
-                <MousePointer size={12} />
-                <span>交互元素 (@e)</span>
-                <span className="text-[10px] px-1 rounded-full bg-panel3 text-inkdim">
-                  {debugState.elements.length}
-                </span>
-              </button>
-              <button
-                onClick={() => setActiveTab("data")}
-                className={`px-3 py-1 rounded text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
-                  activeTab === "data"
-                    ? "bg-accent/20 text-accent shadow-xs"
-                    : "text-inkdim hover:text-ink hover:bg-panel3"
-                }`}
-              >
-                <List size={12} />
-                <span>数据与表格</span>
-                {((debugState.tables?.length || 0) + (debugState.notices?.length || 0) > 0) && (
-                  <span className="text-[10px] px-1 rounded-full bg-emerald-500/20 text-emerald-400 font-mono">
-                    {(debugState.tables?.length || 0) + (debugState.notices?.length || 0)}
-                  </span>
-                )}
-              </button>
-              <button
-                onClick={() => setActiveTab("console")}
-                className={`px-3 py-1 rounded text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
-                  activeTab === "console"
-                    ? "bg-accent/20 text-accent shadow-xs"
-                    : "text-inkdim hover:text-ink hover:bg-panel3"
-                }`}
-              >
-                <Bug size={12} />
-                <span>控制台异常</span>
-                {debugState.console_errors.length > 0 && (
-                  <span className="text-[10px] px-1 rounded-full bg-red-500/20 text-red-400 font-mono">
-                    {debugState.console_errors.length}
-                  </span>
-                )}
-              </button>
-              <button
-                onClick={() => setActiveTab("network")}
-                className={`px-3 py-1 rounded text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
-                  activeTab === "network"
-                    ? "bg-accent/20 text-accent shadow-xs"
-                    : "text-inkdim hover:text-ink hover:bg-panel3"
-                }`}
-              >
-                <Activity size={12} />
-                <span>网络请求异常</span>
-                {debugState.network_errors.length > 0 && (
-                  <span className="text-[10px] px-1 rounded-full bg-amber-500/20 text-amber-400 font-mono">
-                    {debugState.network_errors.length}
-                  </span>
-                )}
-              </button>
-              <button
-                onClick={() => {
-                  setActiveTab("storage");
-                  void fetchStorageSummary();
-                }}
-                className={`px-3 py-1 rounded text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
-                  activeTab === "storage"
-                    ? "bg-accent/20 text-accent shadow-xs"
-                    : "text-inkdim hover:text-ink hover:bg-panel3"
-                }`}
-              >
-                <Database size={12} />
-                <span>登录态 (StorageState)</span>
-                {storageSummary?.exists && (
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                )}
-              </button>
-            </div>
+            <button
+              onClick={() => setShow(false)}
+              className="p-1.5 rounded-lg text-inkdim hover:text-ink hover:bg-panel3 transition-colors cursor-pointer"
+              title="关闭面板"
+            >
+              <X size={18} />
+            </button>
           </div>
-        ) : null}
+        </div>
+
+        {/* 标签页切换行（独立成行，不再与地址栏横向争抢空间）
+            注意：Tab 行必须常驻——即使没有活跃浏览器实例，也要能进入「调试日志」查看历史记录。 */}
+        <div className="px-4 py-2 bg-panel3/30 border-b border-edge/60 flex items-center gap-1 text-[12px] flex-wrap">
+          <button
+            onClick={() => setActiveTab("view")}
+            className={`px-3 py-1 rounded text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
+              activeTab === "view"
+                ? "bg-accent/20 text-accent shadow-xs"
+                : "text-inkdim hover:text-ink hover:bg-panel3"
+            }`}
+          >
+            <Monitor size={12} />
+            <span>视窗与接管</span>
+          </button>
+          <button
+            onClick={() => setActiveTab("elements")}
+            className={`px-3 py-1 rounded text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
+              activeTab === "elements"
+                ? "bg-accent/20 text-accent shadow-xs"
+                : "text-inkdim hover:text-ink hover:bg-panel3"
+            }`}
+          >
+            <MousePointer size={12} />
+            <span>交互元素 (@e)</span>
+            {debugState && (
+              <span className="text-[10px] px-1 rounded-full bg-panel3 text-inkdim">
+                {debugState.elements.length}
+              </span>
+            )}
+          </button>
+          <button
+            onClick={() => setActiveTab("data")}
+            className={`px-3 py-1 rounded text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
+              activeTab === "data"
+                ? "bg-accent/20 text-accent shadow-xs"
+                : "text-inkdim hover:text-ink hover:bg-panel3"
+            }`}
+          >
+            <List size={12} />
+            <span>数据与表格</span>
+            {debugState &&
+              (debugState.tables?.length || 0) + (debugState.notices?.length || 0) > 0 && (
+                <span className="text-[10px] px-1 rounded-full bg-emerald-500/20 text-emerald-400 font-mono">
+                  {(debugState.tables?.length || 0) + (debugState.notices?.length || 0)}
+                </span>
+              )}
+          </button>
+          <button
+            onClick={() => setActiveTab("console")}
+            className={`px-3 py-1 rounded text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
+              activeTab === "console"
+                ? "bg-accent/20 text-accent shadow-xs"
+                : "text-inkdim hover:text-ink hover:bg-panel3"
+            }`}
+          >
+            <Bug size={12} />
+            <span>控制台异常</span>
+            {debugState && debugState.console_errors.length > 0 && (
+              <span className="text-[10px] px-1 rounded-full bg-red-500/20 text-red-400 font-mono">
+                {debugState.console_errors.length}
+              </span>
+            )}
+          </button>
+          <button
+            onClick={() => setActiveTab("network")}
+            className={`px-3 py-1 rounded text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
+              activeTab === "network"
+                ? "bg-accent/20 text-accent shadow-xs"
+                : "text-inkdim hover:text-ink hover:bg-panel3"
+            }`}
+          >
+            <Activity size={12} />
+            <span>网络请求异常</span>
+            {debugState && debugState.network_errors.length > 0 && (
+              <span className="text-[10px] px-1 rounded-full bg-amber-500/20 text-amber-400 font-mono">
+                {debugState.network_errors.length}
+              </span>
+            )}
+          </button>
+          <button
+            onClick={() => setActiveTab("journal")}
+            className={`px-3 py-1 rounded text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
+              activeTab === "journal"
+                ? "bg-accent/20 text-accent shadow-xs"
+                : "text-inkdim hover:text-ink hover:bg-panel3"
+            }`}
+            title="浏览器调试日志：记录每次 Agent 交互时浏览器里有什么、Agent 实际拿到什么"
+          >
+            <FileText size={12} />
+            <span>调试日志</span>
+            {journalEnabled ? (
+              <span className="text-[10px] px-1 rounded-full bg-emerald-500/20 text-emerald-400 font-mono">
+                ON
+              </span>
+            ) : (
+              <span className="text-[10px] px-1 rounded-full bg-panel3 text-inkdim font-mono">OFF</span>
+            )}
+            {journalTotal > 0 && (
+              <span className="text-[10px] px-1 rounded-full bg-accent/20 text-accent font-mono">
+                {journalTotal}
+              </span>
+            )}
+          </button>
+        </div>
+
 
         {/* 内容展示区 */}
         <div className="flex-1 min-h-0 overflow-y-auto p-5">
-          {!debugState ? (
+          {!debugState && activeTab !== "journal" ? (
             <div className="h-full flex flex-col items-center justify-center text-center p-8">
               <div className="w-14 h-14 rounded-2xl bg-panel3 border border-edge flex items-center justify-center text-accent mb-4 shadow-sm">
                 <Globe size={28} />
@@ -652,42 +1043,26 @@ export function BrowserInspector() {
                 </button>
               </div>
             </div>
-          ) : (
+          ) : activeTab === "journal" ? (
+            <div className="h-full flex flex-col gap-3">
+              <div className="text-[12px] text-inkdim flex items-center gap-1.5">
+                <FileText size={14} className="text-accent" />
+                <span>
+                  记录每次与 Agent 交互时浏览器里有什么、Agent 实际拿到什么（列表仅元数据，点击查看详情）
+                </span>
+              </div>
+              <div className="flex-1 min-h-0">
+                <BrowserJournalPanel enabled={journalEnabled} />
+              </div>
+            </div>
+          ) : debugState ? (
             <>
               {/* Tab 1: 实时视窗与人工接管 */}
               {activeTab === "view" && (
                 <div className="flex flex-col h-full gap-4">
-                  {/* 页面语义未登录态提示与快照快捷操作 */}
-                  {debugState?.page_state && debugState.page_state.type === "Unauthenticated" && (
-                    <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between gap-3 text-[12px] animate-in fade-in duration-150">
-                      <div className="flex items-center gap-2 text-amber-400 font-medium">
-                        <AlertTriangle size={15} className="shrink-0" />
-                        <span>
-                          页面处于未登录态（检测到重定向或登录表单，理由: <code className="font-mono bg-panel px-1 rounded">{debugState.page_state.payload.reason}</code>）
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          onClick={() => void handleRestoreStorageState()}
-                          disabled={restoringStorage}
-                          className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium text-[11.5px] flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors disabled:opacity-50"
-                          title="尝试从本地快照注入 Cookies/Storage 凭据并重载"
-                        >
-                          {restoringStorage ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-                          <span>注入登录态快照</span>
-                        </button>
-                        <button
-                          onClick={() => {
-                            setActiveTab("storage");
-                            void fetchStorageSummary();
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg border border-edge bg-panel hover:bg-panel3 text-ink text-[11.5px] transition-colors cursor-pointer"
-                        >
-                          登录态管理
-                        </button>
-                      </div>
-                    </div>
-                  )}
+                  {/* 【2026-12-02 决策】此处原渲染「页面处于未登录态（理由: url_redirect）」横幅。
+                      按用户要求取消 token 缓存流程后，浏览器不再保留登录态、也不再对该状态做提示，
+                      页面是否已登录完全由用户直接观察下方网页截图判断，故整块移除。 */}
 
                   {debugState?.page_state && debugState.page_state.type === "ActionBlocked" && (
                     <div className="p-3 rounded-xl bg-purple-500/10 border border-purple-500/30 flex items-center justify-between gap-3 text-[12px]">
@@ -712,140 +1087,167 @@ export function BrowserInspector() {
                     </div>
                   )}
 
-                  {/* 人工接管输入提示条 */}
-                  <div className="flex items-center justify-between gap-3 bg-panel2 p-3 rounded-xl border border-edge">
-                    <div className="flex items-center gap-2 text-[12px] text-inkdim">
-                      <MousePointer size={14} className="text-accent shrink-0" />
-                      <span>
-                        <strong className="text-ink font-medium">人工接管模式：</strong>
-                        直接点击下方网页快照任意位置即可派发原生鼠标点击。在右侧输入文本可直接打字至聚焦输入框。
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <div className="flex items-center gap-1.5 bg-panel border border-edge rounded-lg px-2.5 py-1">
+                  {/* 人工接管 + 视窗操作：合并为单行，右侧收敛为「设置」下拉菜单 */}
+                  <div className="flex items-center justify-between gap-3 bg-panel2 px-3 py-2 rounded-xl border border-edge">
+                    <div className="flex items-center gap-2 flex-1 min-w-0">
+                      {focusedTarget && (
+                        <span
+                          className="text-[10.5px] px-2 py-1 rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 shrink-0 max-w-[220px] truncate"
+                          title={`${focusedTarget.tag || ""} ${focusedTarget.type || ""} ${focusedTarget.name || ""}`.trim()}
+                        >
+                          正在输入 → {focusedTarget.placeholder || focusedTarget.name || focusedTarget.tag || "网页输入框"}
+                        </span>
+                      )}
+                      <div className="flex items-center gap-1.5 bg-panel border border-edge rounded-lg px-2.5 py-1 flex-1 min-w-[160px] max-w-[420px]">
                         <Terminal size={12} className="text-inkdim shrink-0" />
                         <input
+                          ref={typeInputRef}
                           type="text"
                           value={typeInput}
                           onChange={(e) => setTypeInput(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") void handleSendText();
-                          }}
-                          placeholder="输入文本打字..."
-                          className="bg-transparent border-none text-[12px] text-ink outline-none w-44"
+                          onKeyDown={handleTypeInputKeyDown}
+                          placeholder={
+                            focusedTarget
+                              ? "回车送入，空框退格删网页内容"
+                              : "输入文本打字..."
+                          }
+                          className="bg-transparent border-none text-[12px] text-ink outline-none flex-1 min-w-0"
                         />
                       </div>
                       <button
+                        data-keep-type-focus="true"
                         onClick={() => void handleSendText()}
                         disabled={!typeInput || interacting}
-                        className="px-3 py-1.5 rounded-lg bg-accent text-white text-[12px] font-medium hover:bg-accent/90 disabled:opacity-50 transition-colors flex items-center gap-1 cursor-pointer"
+                        className="px-3 py-1.5 rounded-lg bg-accent text-white text-[12px] font-medium hover:bg-accent/90 disabled:opacity-50 transition-colors flex items-center gap-1 cursor-pointer shrink-0"
                       >
                         <Send size={12} />
                         <span>输入</span>
                       </button>
                     </div>
+
+                    {/* 设置下拉：视口滚动 / 长截图 / 缩放 */}
+                    <div className="relative shrink-0">
+                      <button
+                        onClick={() => setShowViewMenu((v) => !v)}
+                        className={`px-2.5 py-1.5 rounded-lg border text-[12px] flex items-center gap-1.5 transition-colors cursor-pointer ${
+                          showViewMenu
+                            ? "border-accent/50 bg-accent/10 text-accent"
+                            : "border-edge text-inkdim hover:text-ink hover:bg-panel3"
+                        }`}
+                        title="视窗操作：滚动 / 长截图 / 缩放"
+                      >
+                        <Settings size={13} />
+                        <span>设置</span>
+                        <ChevronDown size={12} className={showViewMenu ? "rotate-180 transition-transform" : "transition-transform"} />
+                      </button>
+
+                      {showViewMenu && (
+                        <>
+                          {/* 点击遮罩关闭 */}
+                          <div className="fixed inset-0 z-40" onClick={() => setShowViewMenu(false)} />
+                          <div className="absolute right-0 top-full mt-1.5 z-50 w-52 bg-panel border border-edge rounded-xl shadow-2xl py-1.5 text-[12px]">
+                            <div className="px-3 py-1 text-[10.5px] text-inkdim uppercase tracking-wide">滚动网页</div>
+                            {([
+                              { dir: "top", label: "回到顶部", icon: ChevronUp },
+                              { dir: "up", label: "上翻一屏", icon: ChevronUp },
+                              { dir: "down", label: "下翻一屏", icon: ChevronDown },
+                              { dir: "bottom", label: "跳到最底部", icon: ChevronDown },
+                            ] as const).map((item) => (
+                              <button
+                                key={item.dir}
+                                onClick={() => { void handleScrollAction(item.dir); setShowViewMenu(false); }}
+                                disabled={scrolling}
+                                className="w-full px-3 py-1.5 text-left text-ink hover:bg-panel3 disabled:opacity-50 transition-colors cursor-pointer flex items-center gap-2"
+                              >
+                                <item.icon size={12} className="text-inkdim shrink-0" />
+                                <span>{item.label}</span>
+                                {item.dir === "down" && debugState?.viewport?.has_more_down && (
+                                  <span className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse ml-auto" />
+                                )}
+                              </button>
+                            ))}
+
+                            <div className="my-1 border-t border-edge/60" />
+                            <div className="px-3 py-1 text-[10.5px] text-inkdim uppercase tracking-wide">视窗</div>
+                            <button
+                              onClick={() => { void handleCaptureFullPage(); setShowViewMenu(false); }}
+                              disabled={capturingFull}
+                              className="w-full px-3 py-1.5 text-left text-ink hover:bg-panel3 disabled:opacity-50 transition-colors cursor-pointer flex items-center gap-2"
+                            >
+                              <Camera size={12} className="text-inkdim shrink-0" />
+                              <span>{capturingFull ? "截长图中…" : "全页面长截图"}</span>
+                            </button>
+                            <button
+                              onClick={() => { setZoomMode(zoomMode === "fit" ? "original" : "fit"); setShowViewMenu(false); }}
+                              className="w-full px-3 py-1.5 text-left text-ink hover:bg-panel3 transition-colors cursor-pointer flex items-center gap-2"
+                            >
+                              <Maximize2 size={12} className="text-inkdim shrink-0" />
+                              <span>{zoomMode === "fit" ? "切换 1:1 像素" : "切换适应窗口"}</span>
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
                   </div>
 
-                  {/* 视口与长页面滚动控制条 */}
-                  <div className="flex items-center justify-between gap-3 bg-panel2/60 px-3.5 py-2 rounded-xl border border-edge text-[11.5px]">
-                    <div className="flex items-center gap-2 text-inkdim flex-wrap min-w-0">
-                      <span className="font-semibold text-ink flex items-center gap-1 shrink-0">
-                        <Monitor size={13} className="text-accent" />
-                        视口概览:
+                  {/* 视窗提示（仅保留下方仍有内容这一有信息量的提示，坐标概览已移除） */}
+                  {debugState.viewport?.has_more_down && (
+                    <div className="flex items-center gap-2 text-[11.5px] text-amber-400 bg-amber-500/10 border border-amber-500/30 px-3 py-1.5 rounded-lg">
+                      <AlertTriangle size={12} className="shrink-0" />
+                      <span>
+                        网页下方仍有未展示内容（折叠约 {debugState.hidden_elements_count || 0} 个元素），可从「设置」下翻查看
                       </span>
-                      {debugState.viewport ? (
-                        <span className="font-mono bg-panel px-2 py-0.5 rounded border border-edge/60 text-ink shrink-0">
-                          Y: {Math.round(debugState.viewport.scroll_y)}px ~ {Math.round(debugState.viewport.scroll_y + debugState.viewport.viewport_height)}px / 总高: {Math.round(debugState.viewport.total_height)}px (第 {debugState.viewport.current_page}/{debugState.viewport.total_pages} 屏)
-                        </span>
-                      ) : (
-                        <span className="font-mono text-ink shrink-0">1440 × 960 (2x Retina)</span>
-                      )}
-
-                      {debugState.viewport?.has_more_down && (
-                        <span className="text-amber-400 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded flex items-center gap-1 shrink-0">
-                          <AlertTriangle size={11} />
-                          下方仍有未展示内容 (折叠约 {debugState.hidden_elements_count || 0} 个元素)
-                        </span>
-                      )}
                     </div>
-
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <div className="flex items-center bg-panel border border-edge rounded-lg p-0.5">
-                        <button
-                          onClick={() => void handleScrollAction("top")}
-                          disabled={scrolling}
-                          className="px-2 py-1 rounded text-[11px] text-inkdim hover:text-ink hover:bg-panel3 transition-colors cursor-pointer"
-                          title="滚动回到页面最顶部"
-                        >
-                          顶部
-                        </button>
-                        <button
-                          onClick={() => void handleScrollAction("up")}
-                          disabled={scrolling}
-                          className="px-2 py-1 rounded text-[11px] text-inkdim hover:text-ink hover:bg-panel3 transition-colors cursor-pointer"
-                          title="向上翻动一屏"
-                        >
-                          上翻
-                        </button>
-                        <button
-                          onClick={() => void handleScrollAction("down")}
-                          disabled={scrolling}
-                          className="px-2 py-1 rounded text-[11px] text-inkdim hover:text-ink hover:bg-panel3 transition-colors cursor-pointer flex items-center gap-1"
-                          title="向下翻动一屏"
-                        >
-                          <span>下翻</span>
-                          {debugState.viewport?.has_more_down && (
-                            <span className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse" />
-                          )}
-                        </button>
-                        <button
-                          onClick={() => void handleScrollAction("bottom")}
-                          disabled={scrolling}
-                          className="px-2 py-1 rounded text-[11px] text-inkdim hover:text-ink hover:bg-panel3 transition-colors cursor-pointer"
-                          title="直达页面最底部"
-                        >
-                          底部
-                        </button>
-                      </div>
-
-                      <button
-                        onClick={() => void handleCaptureFullPage()}
-                        disabled={capturingFull}
-                        className="px-2.5 py-1 rounded-lg border border-edge hover:bg-panel3 text-[11px] text-inkdim hover:text-ink flex items-center gap-1 transition-colors cursor-pointer"
-                        title="捕获整页长图 (Beyond Viewport)"
-                      >
-                        <Camera size={12} className={capturingFull ? "animate-spin text-accent" : ""} />
-                        <span>{capturingFull ? "截长图中…" : "全页面长截图"}</span>
-                      </button>
-
-                      <button
-                        onClick={() => setZoomMode(zoomMode === "fit" ? "original" : "fit")}
-                        className="px-2.5 py-1 rounded-lg border border-edge hover:bg-panel3 text-[11px] text-inkdim hover:text-ink flex items-center gap-1 transition-colors cursor-pointer"
-                        title={zoomMode === "fit" ? "切换至 100% 原始物理分辨率 (可平移查看细节)" : "切换至自适应视窗 (Fit)"}
-                      >
-                        <Maximize2 size={11} />
-                        <span>{zoomMode === "fit" ? "1:1 像素" : "适应窗口"}</span>
-                      </button>
-                    </div>
-                  </div>
+                  )}
 
                   {/* 屏幕快照与交互视窗 */}
+                  {/*
+                    【2026-12-02 修复 1:1 显示不全】
+                    根因：`overflow-auto` + `items-center justify-center` 组合存在 flexbox 经典陷阱——
+                    当内容尺寸大于容器时，flex 居中会把溢出部分推到「滚动原点之外」（负向溢出），
+                    导致左侧/上方内容被裁切且滚动条无法到达，表现为「1:1 只能看到局部，拖不动」。
+
+                    解法：按模式分离对齐方式
+                    - fit：内容不溢出，居中排版（保持原视觉）
+                    - 1:1：改为左上对齐，让内容从滚动原点开始排布，
+                           此时 scrollLeft/scrollTop 可完整覆盖全部区域，Ctrl 拖动与滚动条均可抵达任意局部
+                  */}
                   <div
                     ref={viewportRef}
                     onWheel={handleViewportWheel}
-                    className="flex-1 min-h-[300px] bg-black/40 border border-edge rounded-xl overflow-auto relative flex items-center justify-center p-2"
+                    onMouseDown={handleViewportMouseDown}
+                    onMouseMove={handleViewportMouseMove}
+                    onMouseUp={endViewportPan}
+                    onMouseLeave={endViewportPan}
+                    className={`flex-1 min-h-[300px] bg-black/40 border border-edge rounded-xl overflow-auto relative ${
+                      zoomMode === "fit" ? "flex items-center justify-center p-0" : "p-2"
+                    } ${panning ? "cursor-grabbing" : ""}`}
                   >
                     {screenshotUrl ? (
-                      <div className="relative inline-block shadow-xl rounded overflow-hidden select-none cursor-crosshair">
+                      <div
+                        className={`relative shadow-xl rounded overflow-hidden select-none cursor-crosshair ${
+                          zoomMode === "original"
+                            ? "w-[1440px] min-w-[1440px]"
+                            : "w-full h-full box-border flex items-center justify-center p-2"
+                        }`}
+                      >
+                        {/*
+                          【2026-12-02 修复 fit 模式高度不自适应】
+                          旧实现用硬编码 `max-h-[58vh]` 限制图片高度，
+                          导致容器再高图片也长不大，上下留出大片空白（用户截图实测）。
+                          现改为 `max-w-full max-h-full`：以**容器**为约束上限，
+                          配合上面的 w-full/h-full 包裹层，图片会随容器尺寸真正自适应，
+                          同时 `object-contain` 保持原始宽高比不变形。
+                        */}
                         <img
                           src={screenshotUrl}
                           alt="Browser Viewport"
+                          data-viewport-shot="true"
                           onClick={handleViewportClick}
                           className={
                             zoomMode === "fit"
-                              ? "max-w-full max-h-[58vh] object-contain block bg-white"
-                              : "max-w-none w-[1440px] block bg-white"
+                              ? "max-w-full max-h-full object-contain block bg-white"
+                              : "block bg-white w-[1440px] max-w-none"
                           }
                         />
                         {clickRipple && (
@@ -935,7 +1337,18 @@ export function BrowserInspector() {
                             <button
                               onClick={async () => {
                                 try {
-                                  await ipc.browserUserInteract(sessionId, "click", undefined, undefined, el.ref_id);
+                                  const res = await ipc.browserUserInteract(sessionId, "click", undefined, undefined, el.ref_id);
+                                  // 与截图点击一致：仅当焦点来源可信时才自动聚焦面板输入框
+                                  const focus = res?.focus ?? null;
+                                  const trusted = !!focus?.editable && (focus.source === "native" || focus.source === "fallback");
+                                  if (trusted) {
+                                    setFocusedTarget(focus);
+                                    requestAnimationFrame(() => typeInputRef.current?.focus());
+                                  } else {
+                                    // 非输入元素 → 解除焦点，避免后续打字送入错误位置
+                                    setFocusedTarget(null);
+                                    typeInputRef.current?.blur();
+                                  }
                                   pushToast(`已人工触发点击 ${el.ref_id}`, "success");
                                   setTimeout(() => void fetchState(true), 500);
                                 } catch (e) {
@@ -1051,305 +1464,8 @@ export function BrowserInspector() {
                 </div>
               )}
 
-              {/* Tab 5: 确定性登录态快照 (StorageState 网关) */}
-              {activeTab === "storage" && (
-                <div className="flex flex-col h-full gap-5 max-w-4xl mx-auto w-full overflow-y-auto pr-1">
-                  {/* 核心卡片 1: 登录态快照状态与核心操作区 */}
-                  <div className="p-5 rounded-2xl border border-blue-500/30 bg-blue-500/5 flex flex-col gap-4 shadow-sm">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-blue-500/20 pb-3">
-                      <div className="flex items-center gap-2.5 flex-wrap">
-                        <Database size={19} className="text-blue-400 shrink-0" />
-                        <span className="font-semibold text-[15px] text-ink">
-                          确定性免登快照 (StorageState)
-                        </span>
-                        <span className="text-[10.5px] px-2 py-0.5 rounded-full font-mono bg-blue-500/20 text-blue-300 border border-blue-500/30">
-                          工业级标准 · 对齐 Playwright
-                        </span>
-                        {storageSummary?.exists ? (
-                          <span className="text-[10.5px] px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-medium flex items-center gap-1">
-                            <CheckCircle2 size={11} />
-                            <span>快照已就绪</span>
-                          </span>
-                        ) : (
-                          <span className="text-[10.5px] px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30 font-medium">
-                            ⚪ 未固化快照
-                          </span>
-                        )}
-                      </div>
-
-                      {/* 核心动作按钮组 */}
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <button
-                          type="button"
-                          onClick={() => void handleSaveStorageState()}
-                          disabled={savingStorage}
-                          className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium text-[12px] flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors disabled:opacity-50"
-                          title="抓取当前浏览器视窗中已登录的 Cookies、LocalStorage、SessionStorage 并独立持久化"
-                        >
-                          {savingStorage ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
-                          <span>固化当前登录态快照</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleRestoreStorageState()}
-                          disabled={restoringStorage}
-                          className="px-3.5 py-1.5 rounded-lg border border-blue-500/30 hover:bg-blue-500/10 text-blue-400 font-medium text-[12px] flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50"
-                          title="将已固化的 Cookies 与 Storage 注入当前会话并重载页面"
-                        >
-                          {restoringStorage ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-                          <span>注入并恢复登录态</span>
-                        </button>
-                        {storageSummary?.exists && (
-                          <button
-                            type="button"
-                            onClick={() => void handleClearStorageState()}
-                            disabled={clearingStorage}
-                            className="px-2.5 py-1.5 rounded-lg border border-red-500/30 hover:bg-red-500/10 text-red-400 text-[12px] flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
-                            title="删除该站点已固化的快照文件"
-                          >
-                            {clearingStorage ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
-                            <span>清除快照</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* 快照详细信息格栅 */}
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <div className="p-3 rounded-xl bg-panel/70 border border-edge/60 flex flex-col gap-1">
-                        <div className="text-[11px] text-inkdim flex items-center justify-between">
-                          <span>目标站点 Origin</span>
-                          <Globe size={12} className="text-blue-400" />
-                        </div>
-                        <div className="font-mono text-[12.5px] text-ink font-medium truncate" title={storageSummary?.landing_url || (storageSummary?.host ? `${storageSummary.host}:${storageSummary.port || ""}` : (debugState?.url || "N/A"))}>
-                          {storageSummary?.host ? `${storageSummary.host}${storageSummary.port ? `:${storageSummary.port}` : ""}` : (debugState?.url ? new URL(debugState.url).host : "未连接")}
-                        </div>
-                        <div className="text-[10px] text-inkdim truncate font-mono" title={storageSummary?.landing_url || "物理哈希隔离存储"}>
-                          {storageSummary?.landing_url ? `落地: ${storageSummary.landing_url.replace(/^https?:\/\/[^\/]+/, "")}` : "物理哈希隔离存储"}
-                        </div>
-                      </div>
-
-                      <div className="p-3 rounded-xl bg-panel/70 border border-edge/60 flex flex-col gap-1">
-                        <div className="text-[11px] text-inkdim flex items-center justify-between">
-                          <span>持久化凭据计数</span>
-                          <Database size={12} className="text-emerald-400" />
-                        </div>
-                        <div className="font-mono text-[12.5px] text-ink font-semibold flex items-center gap-1.5 flex-wrap">
-                          <span className="text-emerald-400">{storageSummary?.cookie_count ?? 0}</span>
-                          <span className="text-[11px] font-normal text-inkdim">Cookies</span>
-                          <span className="text-inkdim">/</span>
-                          <span className="text-blue-400">
-                            {(storageSummary?.local_storage_count ?? 0) + (storageSummary?.session_storage_count ?? 0)}
-                          </span>
-                          <span className="text-[11px] font-normal text-inkdim" title={`LocalStorage: ${storageSummary?.local_storage_count ?? 0}, SessionStorage: ${storageSummary?.session_storage_count ?? 0}`}>
-                            Storage ({storageSummary?.local_storage_count ?? 0} LS / {storageSummary?.session_storage_count ?? 0} SS)
-                          </span>
-                        </div>
-                        <div className="text-[10px] text-inkdim truncate">
-                          包含 Cookies、LocalStorage、SessionStorage
-                        </div>
-                      </div>
-
-                      <div className="p-3 rounded-xl bg-panel/70 border border-edge/60 flex flex-col gap-1">
-                        <div className="text-[11px] text-inkdim flex items-center justify-between">
-                          <span>最后固化时间</span>
-                          <RefreshCw size={12} className="text-purple-400" />
-                        </div>
-                        <div className="font-mono text-[12px] text-ink truncate">
-                          {storageSummary?.updated_at ? new Date(storageSummary.updated_at).toLocaleString() : "尚未保存"}
-                        </div>
-                        <div className="text-[10px] text-inkdim truncate" title={storageSummary?.file_path}>
-                          {storageSummary?.exists ? "已加入 .gitignore 防泄露" : "等待人工首次登录固化"}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Storage 键名清单（LocalStorage 与 SessionStorage，帮助确认完整捕获 Token） */}
-                    {((storageSummary?.local_storage_keys && storageSummary.local_storage_keys.length > 0) ||
-                      (storageSummary?.session_storage_keys && storageSummary.session_storage_keys.length > 0)) && (
-                      <div className="flex flex-col gap-2 pt-1">
-                        {storageSummary.local_storage_keys && storageSummary.local_storage_keys.length > 0 && (
-                          <div className="flex flex-col gap-1">
-                            <div className="text-[11px] text-inkdim font-medium flex items-center gap-1.5">
-                              <span className="text-blue-400 font-mono text-[10px] px-1 rounded bg-blue-500/10 border border-blue-500/20">LocalStorage</span>
-                              <span>已捕获 ({storageSummary.local_storage_keys.length}):</span>
-                            </div>
-                            <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
-                              {storageSummary.local_storage_keys.map((k) => (
-                                <span
-                                  key={k}
-                                  className="text-[10.5px] font-mono px-2 py-0.5 rounded-md bg-panel3 border border-edge text-ink"
-                                >
-                                  {k}
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-
-                        {storageSummary.session_storage_keys && storageSummary.session_storage_keys.length > 0 && (
-                          <div className="flex flex-col gap-1">
-                            <div className="text-[11px] text-inkdim font-medium flex items-center gap-1.5">
-                              <span className="text-purple-400 font-mono text-[10px] px-1 rounded bg-purple-500/10 border border-purple-500/20">SessionStorage</span>
-                              <span>已捕获 ({storageSummary.session_storage_keys.length}):</span>
-                            </div>
-                            <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
-                              {storageSummary.session_storage_keys.map((k) => (
-                                <span
-                                  key={k}
-                                  className="text-[10.5px] font-mono px-2 py-0.5 rounded-md bg-panel3 border border-edge text-ink"
-                                >
-                                  {k}
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* 关键安全机制与服务端注销提醒 */}
-                    <div className="text-[11px] p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-300/90 flex items-start gap-2">
-                      <span className="shrink-0 mt-0.5 text-[13px]">💡</span>
-                      <div className="leading-relaxed">
-                        <strong className="text-amber-200">关于服务端 Token 自动注销机制：</strong>
-                        某些现代政企/医务系统（如 YWPT）在网页中点击右上角【退出】时，会发送退出请求并在后端网关将 Token 彻底拉黑注销。此时若再尝试注入该旧快照会触发 401 拦截。
-                        <strong className="text-amber-200 ml-1">正确验证免登：</strong>请直接通过 Harness 的【关闭浏览器】并重新启动会话来验证免登冷启动；若凭据已在服务端作废，仅需重新登录一次并点击【固化当前登录态快照】即可更新。
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 核心卡片 2: 3 步闭环 SOP 标准执行流程 */}
-                  <div className="p-5 rounded-2xl border border-edge bg-panel2 flex flex-col gap-4 shadow-sm">
-                    <div className="flex items-center justify-between border-b border-edge/60 pb-3">
-                      <div className="flex items-center gap-2">
-                        <FileText size={17} className="text-accent shrink-0" />
-                        <span className="font-semibold text-[14px] text-ink">
-                          执行与测试标准流程 (SOP 指南)
-                        </span>
-                      </div>
-                      <span className="text-[11px] text-inkdim">3 步完成免登接入与闭环验证</span>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                      {/* Step 1 */}
-                      <div className="p-4 rounded-xl border border-edge/70 bg-panel flex flex-col gap-2 relative">
-                        <div className="w-6 h-6 rounded-full bg-accent/15 text-accent font-bold text-[12px] flex items-center justify-center font-mono">
-                          1
-                        </div>
-                        <div className="font-semibold text-[13px] text-ink">
-                          视窗首次人工登录
-                        </div>
-                        <p className="text-[11.5px] text-inkdim leading-relaxed">
-                          切换到【视窗】Tab 或独立 Chromium 视窗中，正常输入账号密码。若有短信/图片验证码或科室/组织选择弹窗，直接人工点击完成，直到进入系统主界面。
-                        </p>
-                      </div>
-
-                      {/* Step 2 */}
-                      <div className="p-4 rounded-xl border border-blue-500/30 bg-blue-500/5 flex flex-col gap-2 relative">
-                        <div className="w-6 h-6 rounded-full bg-blue-500/20 text-blue-400 font-bold text-[12px] flex items-center justify-center font-mono">
-                          2
-                        </div>
-                        <div className="font-semibold text-[13px] text-ink">
-                          一键固化快照
-                        </div>
-                        <p className="text-[11.5px] text-inkdim leading-relaxed">
-                          登录成功后，切回本面板点击【固化当前登录态快照】。系统底层通过 CDP 协议将 Cookies、LocalStorage、SessionStorage 冻结为 JSON 并以站点域名物理哈希隔离落盘。
-                        </p>
-                      </div>
-
-                      {/* Step 3 */}
-                      <div className="p-4 rounded-xl border border-emerald-500/30 bg-emerald-500/5 flex flex-col gap-2 relative">
-                        <div className="w-6 h-6 rounded-full bg-emerald-500/20 text-emerald-400 font-bold text-[12px] flex items-center justify-center font-mono">
-                          3
-                        </div>
-                        <div className="font-semibold text-[13px] text-ink">
-                          Agent 自动免登与闭环
-                        </div>
-                        <p className="text-[11.5px] text-inkdim leading-relaxed">
-                          后续无论是 Agent 自动化执行任务、新启会话还是跨会话重启，只要导航至该站点，底层自动预注入全量状态，0 次大模型调用、0 次表单输入、100% 确定性免登。
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 核心卡片 3: 测试与验证指引 (Testing Protocol) */}
-                  <div className="p-5 rounded-2xl border border-edge bg-panel2 flex flex-col gap-3 shadow-sm">
-                    <div className="flex items-center gap-2 border-b border-edge/60 pb-2.5">
-                      <ShieldCheck size={16} className="text-emerald-400 shrink-0" />
-                      <span className="font-semibold text-[13.5px] text-ink">
-                        快速测试与质量保证规范
-                      </span>
-                    </div>
-
-                    <div className="space-y-2 text-[12px] text-inkdim leading-relaxed">
-                      <div className="flex items-start gap-2">
-                        <span className="text-accent font-bold mt-0.5">•</span>
-                        <div>
-                          <strong className="text-ink font-medium">免登恢复测试 (Restore Test)：</strong>
-                          验证免登恢复时，可直接点击【注入并恢复登录态】或关闭浏览器后重新打开测试。
-                          <span className="text-amber-400 font-medium ml-1">
-                            ⚠️ 注意：切勿在系统网页右上角点击【退出登录】，因为主动注销会向后端发送请求拉黑/销毁该 Token，导致凭据在服务端被废弃。
-                          </span>
-                        </div>
-                      </div>
-                      <div className="flex items-start gap-2">
-                        <span className="text-accent font-bold mt-0.5">•</span>
-                        <div>
-                          <strong className="text-ink font-medium">冷启动验证 (Cold-Start Verification)：</strong>
-                          在 Agent 会话对话框输入例如：“请用浏览器访问 http://127.0.0.1:18086/ 并查看当前是否已登录”，验证 Agent 在全新无头沙箱中是否无需点击登录表单直接进入内页。
-                        </div>
-                      </div>
-                      <div className="flex items-start gap-2">
-                        <span className="text-accent font-bold mt-0.5">•</span>
-                        <div>
-                          <strong className="text-ink font-medium">快照清除与失效回滚 (Clear & Rollback Test)：</strong>
-                          点击【清除快照】，刷新视窗，页面应立即返回登录界面；再次登录并固化，免登能力无缝恢复。
-                        </div>
-                      </div>
-                      <div className="flex items-start gap-2">
-                        <span className="text-accent font-bold mt-0.5">•</span>
-                        <div>
-                          <strong className="text-ink font-medium">后端自动化单测 (Rust Cargo Test)：</strong>
-                          终端运行 <code className="px-1.5 py-0.5 rounded bg-panel font-mono text-accent border border-edge/60">cargo test --lib browser::storage</code>，自动验证存储路径哈希隔离、Summary 提取与 WebStorage 注入脚本生成。
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 核心卡片 4: 页面语义状态机 */}
-                  <div className="p-4 rounded-xl border border-edge bg-panel2 flex flex-col gap-2 shadow-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[12.5px] font-semibold text-ink flex items-center gap-1.5">
-                        <Activity size={14} className="text-emerald-400" />
-                        <span>页面语义健康度 (Page State Machine)</span>
-                      </span>
-                      {debugState?.page_state?.type === "Ready" ? (
-                        <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-medium">
-                          🟢 Ready (正常业务态)
-                        </span>
-                      ) : debugState?.page_state?.type === "Unauthenticated" ? (
-                        <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30 font-medium">
-                          🟡 Unauthenticated (未登录态)
-                        </span>
-                      ) : debugState?.page_state?.type === "ActionBlocked" ? (
-                        <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30 font-medium">
-                          🟣 ActionBlocked (弹窗阻断态)
-                        </span>
-                      ) : (
-                        <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-panel3 text-inkdim border border-edge font-medium">
-                          ⚪ 未连接
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-[11px] text-inkdim leading-relaxed">
-                      解耦 CDP HTTP 状态码，直接深度扫描 SPA 路由路径与登录遮罩，为 Agent 任务决策提供高精度语义支撑。
-                    </div>
-                  </div>
-                </div>
-              )}
             </>
-          )}
+          ) : null}
         </div>
       </div>
     </div>

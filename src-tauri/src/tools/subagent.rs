@@ -425,11 +425,7 @@ pub(crate) async fn get_subagent_status_tool(args: &Value, ctx: &ToolCtx) -> Res
             has_pending_approval,
         );
 
-        let preview = if last_reply.len() > 300 {
-            format!("{}...", &last_reply[..last_reply.char_indices().nth(300).map(|(i,_)| i).unwrap_or(last_reply.len())])
-        } else {
-            last_reply.to_string()
-        };
+        let preview = crate::text::clip_preview(last_reply, 300, false);
 
         out.push_str(&format!(
             "- **【{}】** (ID: `{}`)\n  角色: {}\n  状态: {}\n  Token消耗: {}\n  最新输出摘要: {}\n\n",
@@ -1126,11 +1122,7 @@ pub(crate) async fn get_collaborators_tool(ctx: &ToolCtx) -> Result<String, Stri
             .find(|m| m.role == "assistant" && !m.content.as_deref().unwrap_or("").is_empty())
             .and_then(|m| m.content.as_deref())
             .unwrap_or("(就绪待命)");
-        let preview = if last_reply.len() > 200 {
-            format!("{}...", &last_reply[..last_reply.char_indices().nth(200).map(|(i,_)| i).unwrap_or(last_reply.len())])
-        } else {
-            last_reply.to_string()
-        };
+        let preview = crate::text::clip_preview(last_reply, 200, false);
 
         out.push_str(&format!(
             "- **【{}】** (ID: `{}`)\n  角色: {}\n  状态: {}\n  初始职责: {}\n  最新进展: {}\n\n",

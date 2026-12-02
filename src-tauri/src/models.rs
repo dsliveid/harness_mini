@@ -1859,14 +1859,13 @@ pub struct MessagesPage {
 pub const TOOL_RESULT_LIMIT: usize = 64 * 1024;
 
 pub fn truncate_result(s: &str) -> String {
-    if s.len() <= TOOL_RESULT_LIMIT {
-        return s.to_string();
+    // 字节级护栏唯一合法实现：由 crate::text::clip_head_bytes 校准字符边界。
+    let (head, folded) = crate::text::clip_head_bytes(s, TOOL_RESULT_LIMIT);
+    if folded {
+        format!("{head}\n\n[结果过长，已截断至 64KB]")
+    } else {
+        head.to_string()
     }
-    let mut end = TOOL_RESULT_LIMIT;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n\n[结果过长，已截断至 64KB]", &s[..end])
 }
 
 /// 运行中的会话（全局查询结果项）：界面刷新后恢复运行状态用

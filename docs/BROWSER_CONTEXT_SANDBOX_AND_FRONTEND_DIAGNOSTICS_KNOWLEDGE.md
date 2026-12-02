@@ -1,6 +1,14 @@
 # 浏览器上下文沙箱化与前端多维异常感知知识文档
 (BROWSER_CONTEXT_SANDBOX_AND_FRONTEND_DIAGNOSTICS_KNOWLEDGE)
 
+> ⚠️ **StorageState 相关内容已废止（2026-12-02）**：本文中涉及
+> `.harness/storage_state.json`、`StorageState` 持久化网关、
+> `Network.getCookies/setCookies` 免登快照、`.harness/browser_profile` 持久 profile 的描述
+> **均已删除代码，不再适用**。
+> 现行方案见 [`BROWSER_CACHE_ONLY_AUTH_SPEC.md`](BROWSER_CACHE_ONLY_AUTH_SPEC.md)：
+> 浏览器**不保留任何登录态**，每次启动均为全新临时 profile，关闭即清理。
+> 本文其余部分（BrowserContext 沙箱化、Iframe 穿透嗅探、前端诊断总线）仍然有效。
+
 | 属性 | 说明 |
 | :--- | :--- |
 | **文档代号** | `BROWSER_CONTEXT_SANDBOX_AND_FRONTEND_DIAGNOSTICS_KNOWLEDGE` |
