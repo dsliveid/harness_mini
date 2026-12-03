@@ -52,6 +52,12 @@ export function TopBar() {
   const setDraftReasoningEffort = useStore((s) => s.setDraftReasoningEffort);
   const openModelMatrixModal = useStore((s) => s.openModelMatrixModal);
   const setShowBrowserInspector = useStore((s) => s.setShowBrowserInspector);
+  // 【2026-12-03】多会话 tab：入口改为 openBrowserInspectorFor(currentId)；
+  // 并用 browserActivityHint 渲染「后台会话用了浏览器但未加入面板」的红点提示。
+  const openBrowserInspectorFor = useStore((s) => s.openBrowserInspectorFor);
+  const openBrowserDetachedFor = useStore((s) => s.openBrowserDetachedFor);
+  const browserActivityHint = useStore((s) => s.browserActivityHint);
+  const hasBrowserActivityHint = Object.keys(browserActivityHint).length > 0;
 
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [openSessionContextModal, setOpenSessionContextModal] = useState(false);
@@ -616,14 +622,38 @@ export function TopBar() {
           )}
         </div>
 
-        {/* 网页调试控制台入口 */}
+        {/* 网页调试控制台入口
+            【2026-12-03 需求纠偏】主点击 = 直接打开独立窗口（不再弹主窗口内浮窗，
+            避免遮挡会话列表、避免拖不出主窗体）；Ctrl/Meta+点击 = 保留浮窗形态。 */}
         <button
-          onClick={() => setShowBrowserInspector(true)}
-          className="flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-[12px] shrink-0 border border-edge/60 bg-panel hover:bg-panel3 text-inkdim hover:text-ink transition-colors cursor-pointer"
-          title="打开网页调试工作台（实时视窗、可交互 DOM Ref 树、控制台/网络错误审查与人工接管）"
+          onClick={(e) => {
+            const detached = !(e.ctrlKey || e.metaKey);
+            if (currentId && currentId !== DRAFT_ID) {
+              if (detached) {
+                void openBrowserDetachedFor(currentId);
+              } else {
+                openBrowserInspectorFor(currentId);
+              }
+            } else if (detached) {
+              // 草稿态没有真实会话：直接开独立窗口（里面可自行选择/等待会话）
+              void ipc.openBrowserPanel().catch((err: any) =>
+                pushToast(`打开独立窗口失败：${String(err?.message ?? err)}`, "error"),
+              );
+            } else {
+              setShowBrowserInspector(true);
+            }
+          }}
+          className="relative flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-[12px] shrink-0 border border-edge/60 bg-panel hover:bg-panel3 text-inkdim hover:text-ink transition-colors cursor-pointer"
+          title="打开网页调试工作台（独立窗口，可拖到第二块屏幕与对话并排）&#10;按住 Ctrl 点击 = 改为在主窗口内浮窗打开"
         >
           <Globe size={13} className="text-blue-400" />
           <span>网页调试</span>
+          {hasBrowserActivityHint && (
+            <span
+              className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-red-500 ring-2 ring-panel"
+              title={`有 ${Object.keys(browserActivityHint).length} 个未加入面板的会话在后台使用了浏览器，点击对应会话的「网页调试」可查看`}
+            />
+          )}
         </button>
 
         {/* 状态指示（统一 h-8 规格） */}

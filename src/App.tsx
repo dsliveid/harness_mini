@@ -26,7 +26,7 @@ import { EditCollaboratorModal } from "./components/EditCollaboratorModal";
 import { ModelMatrixModal } from "./components/ModelMatrixModal";
 import { ImageLightboxModal } from "./components/ImageLightboxModal";
 import { DiagramLightboxModal } from "./components/DiagramLightboxModal";
-import { BrowserInspector } from "./components/BrowserInspector";
+import { BrowserInspectorHost } from "./browser-panel/BrowserInspectorHost";
 import { WindowHeader } from "./components/WindowHeader";
 
 import { DRAFT_ID } from "./types";
@@ -128,7 +128,7 @@ export default function App() {
       <ModelMatrixModal />
       <ImageLightboxModal />
       <DiagramLightboxModal />
-      <BrowserInspector />
+      <BrowserInspectorHost />
       <PromptHost />
       <Toasts />
       <DataDirGate />

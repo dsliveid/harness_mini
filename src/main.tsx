@@ -2,6 +2,7 @@ import React, { Component, type ReactNode } from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import { FileViewerApp } from "./file-viewer/FileViewerApp";
+import { BrowserPanelApp } from "./browser-panel/BrowserPanelApp";
 import { AlertTriangle } from "./components/Icons";
 import "highlight.js/styles/github-dark.css";
 import "./index.css";
@@ -71,10 +72,20 @@ const isFileViewer =
   typeof window !== "undefined" &&
   new URLSearchParams(window.location.search).get("window") === "file_viewer";
 
+const isBrowserPanel =
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("window") === "browser_panel";
+
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <ErrorBoundary>
-      {isFileViewer ? <FileViewerApp /> : <App />}
+      {isFileViewer ? (
+        <FileViewerApp />
+      ) : isBrowserPanel ? (
+        <BrowserPanelApp />
+      ) : (
+        <App />
+      )}
     </ErrorBoundary>
   </React.StrictMode>
 );

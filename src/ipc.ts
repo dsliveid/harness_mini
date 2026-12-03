@@ -410,6 +410,14 @@ export const ipc = {
     invoke<void>("open_file_viewer", { payload: payload ?? null }),
   getFileViewerInitTab: () =>
     invoke<ViewerTabItem | null>("get_file_viewer_init_tab"),
+  /**
+   * 打开浏览器调试独立窗口（2026-12-03）。
+   * 后端为单例：窗口已存在则聚焦，不重复创建。
+   * 窗口内的 tab 白名单/激活会话由 localStorage + browser_panel:sync 事件同步。
+   */
+  openBrowserPanel: () => invoke<void>("open_browser_panel"),
+  /** 关闭浏览器调试独立窗口（幂等；窗口不存在也算成功） */
+  closeBrowserPanel: () => invoke<void>("close_browser_panel"),
   readTextFile: (path: string, maxBytes?: number) =>
     invoke<FileTextContent>("read_text_file", { path, maxBytes: maxBytes ?? null }),
   saveTextFile: (path: string, content: string, sessionId?: string | null) =>

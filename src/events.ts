@@ -58,6 +58,32 @@ export function useAppEvents() {
       listen<any>("sop:status", (e) => s.onSopStatus(e.payload)),
       listen<any>("tool:retry_guidance", (e) => s.onToolRetryGuidance(e.payload)),
       listen<any>("collaborators:changed", (e) => s.onCollaboratorsChanged(e.payload)),
+      // 【2026-12-03 独立窗口化】接收独立调试窗口回传的视图状态，保持主窗口 store 与之一致。
+      // 注意：主窗口浮窗打开时不会同时存在独立窗口（入口互斥），故无需担心回声互相覆盖；
+      // 即便两者都存在，这里也仅合并「白名单/激活/内容分页」，属于幂等操作。
+      listen<any>("browser_panel:sync", (e) => {
+        const p = e.payload;
+        if (!p || !Array.isArray(p.sessions)) return;
+        // 忽略主窗口自己发出的广播（emit 是全局广播，会收到自己的事件）
+        if (p.source === "main") return;
+        useStore.setState((st) => ({
+          browserInspectorSessions: p.sessions,
+          browserInspectorActive:
+            p.active && p.sessions.includes(p.active) ? p.active : p.sessions[0] ?? null,
+          browserInspectorContentTab: p.contentTab ?? st.browserInspectorContentTab,
+        }));
+        // 同步写回 localStorage，保证主窗口下次读取时与独立窗口一致
+        try {
+          const raw = localStorage.getItem("harness_browser_inspector_v1");
+          const base = raw ? JSON.parse(raw) : {};
+          localStorage.setItem(
+            "harness_browser_inspector_v1",
+            JSON.stringify({ ...base, sessions: p.sessions, active: p.active, contentTab: p.contentTab }),
+          );
+        } catch {
+          /* 持久化失败不影响运行 */
+        }
+      }),
       listen<Session>("collaborator:created", (e) => s.onCollaboratorCreated(e.payload as Session)),
       listen<any>("collaborator:update", (e) => s.onCollaboratorUpdate(e.payload)),
       listen<any>("collaborator:updated", (e) => s.onCollaboratorUpdate(e.payload)),

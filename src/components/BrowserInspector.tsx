@@ -1,6 +1,6 @@
 ﻿import { useEffect, useState, useRef } from "react";
 import { ipc } from "../ipc";
-import { useStore, currentSession } from "../store";
+import type { BrowserPanelApi } from "../browser-panel/types";
 import { BrowserJournalPanel } from "./BrowserJournalPanel";
 import type { BrowserDebugState, InteractiveElement, FocusedElementInfo } from "../types";
 import {
@@ -63,16 +63,43 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   });
 }
 
-export function BrowserInspector() {
-  const show = useStore((s) => s.showBrowserInspector);
-  const setShow = useStore((s) => s.setShowBrowserInspector);
-  const session = useStore((s) => currentSession(s));
-  const currentId = useStore((s) => s.currentId);
-  const pushToast = useStore((s) => s.pushToast);
+export function BrowserInspector({ api }: { api: BrowserPanelApi }) {
+  /**
+   * 【2026-12-03 独立窗口化改造】受控组件化。
+   *
+   * 改造前：本组件直接 `useStore(...)` 读取主窗口 zustand。
+   * 但独立 Tauri 窗口是另一个 JS 上下文，useStore 在那里取到的是空值，
+   * 因此把「面板需要的状态与动作」抽象为 BrowserPanelApi 由宿主注入：
+   *   · 主窗口浮窗 → App.tsx 从 useStore 构造
+   *   · 独立窗口   → browser-panel/store.ts 的 panelStore
+   *
+   * 显隐也交给宿主：宿主决定是否挂载本组件（浮窗由 showBrowserInspector 控制，
+   * 独立窗口则是窗口本身的生命周期），组件自身不再判断 show。
+   */
+  const embedded = api.embedded === true;
+  const allSessions = api.allSessions;
+  const notify = api.notify;
 
-  const sessionId = session?.id || currentId || "";
+  // ---------------- 多会话 tab ----------------
+  const tabSessions = api.tabSessions;
+  const activeSessionId = api.activeSessionId;
+  const closeSessionTab = api.closeTab;
+  const activateSessionTab = api.setActive;
+  const contentTab = api.contentTab;
+  const setContentTab = api.setContentTab;
+  const cacheSnapshot = api.cacheSnapshot;
+  const snapshotCache = api.snapshotCache;
+  // 浮窗几何：仅非嵌入模式使用，全部经 api 注入，组件不直接依赖主 store
+  const geometry = api.geometry ?? null;
+  const setGeometry = api.setGeometry ?? (() => {});
+  const pushToast = notify;
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>("view");
+  /**
+   * 【核心改造点】会话 id 由白名单的激活项决定，
+   * 不再是「当前对话会话」。下方所有 handler 均复用此变量，因此一处替换即全局生效。
+   */
+  const sessionId = activeSessionId || "";
+
   const [debugState, setDebugState] = useState<BrowserDebugState | null>(null);
   const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -93,16 +120,11 @@ export function BrowserInspector() {
   // 均已按需求整体取消。浏览器不保留任何登录态，每次启动均为全新临时 profile；
   // 视窗面板也不渲染「未登录态」提示横幅，登录与否由用户观察页面截图自行判断。
 
-  const storeTab = useStore((s) => s.browserInspectorTab);
-  useEffect(() => {
-    // 兼容历史遗留的 "auth"/"storage" 取值：统一回落到视窗 Tab
-    const legacy = storeTab as string | undefined;
-    if (legacy === "auth" || legacy === "storage") {
-      setActiveTab("view");
-      return;
-    }
-    if (storeTab) setActiveTab(storeTab as ActiveTab);
-  }, [storeTab]);
+  // 【2026-12-03 改造】内容分页 tab 改为持久化到 store（而非组件内 useState），
+  // 使浮窗关闭再打开、乃至应用重启后仍停留在同一分页；
+  // 同时统一由 store 校验取值（历史遗留的 "auth"/"storage" 已在 loadBrowserPanel 中回落为 "view"）。
+  const activeTab: ActiveTab = contentTab;
+  const setActiveTab = setContentTab;
 
   const [zoomMode, setZoomMode] = useState<"fit" | "original">("fit");
   const [scrolling, setScrolling] = useState(false);
@@ -120,7 +142,6 @@ export function BrowserInspector() {
 
   // 进入面板时同步一次开关与条数（后端可能因重启已归零）
   useEffect(() => {
-    if (!show) return;
     void (async () => {
       try {
         const st = await ipc.journalStats();
@@ -130,7 +151,7 @@ export function BrowserInspector() {
         // 忽略：日志未初始化时保持默认关闭
       }
     })();
-  }, [show]);
+  }, []);
 
   const toggleJournal = async () => {
     const next = !journalEnabled;
@@ -187,36 +208,156 @@ export function BrowserInspector() {
   //    补 success toast + 记录 lastRefreshAt（按钮 title 显示上次刷新时刻）。
   // ⑤ 手动刷新与静默轮询并发两次截图会互相拖慢 —— inFlightRef 去重：
   //    静默轮询见在飞直接跳过（顺带解决轮询请求堆积），手动刷新等前一次结束后再跑。
-  const inFlightRef = useRef<Promise<void> | null>(null);
+  // 【2026-12-03 多会话改造】inFlight 按 sessionId 分桶。
+  // 单槽 Ref 会导致 A 会话的在飞请求阻塞（或反之被阻塞）B 会话的刷新。
+  const inFlightRef = useRef<Record<string, Promise<void> | undefined>>({});
+  /**
+   * 【竞态守卫 · 必修】记录「当前激活会话」。
+   * A 的请求在飞时用户切到 B，A 的响应回来仍会 setDebugState/setScreenshotUrl，
+   * 表现为「B 的 tab 里显示 A 的页面」。故所有请求返回后必须校验目标是否仍是当前激活会话。
+   */
+  const targetRef = useRef<string>(sessionId);
+  targetRef.current = sessionId;
   const [lastRefreshAt, setLastRefreshAt] = useState<number | null>(null);
 
-  const doFetchState = async (silently: boolean) => {
+  // ---------------------------------------------------------------------------
+  // 【2026-12-03 新增】轮询健康度（按需唤醒的核心）
+  //
+  // 背景：一轮对话结束时若 CDP 侧尚有未收尾的请求，会有一个 Promise 永久
+  // 残留在 inFlightRef 里；此后每轮静默轮询都在 `if (silently) return` 处
+  // 空转 —— 定时器活着，但一次请求都不发，界面就此定格。
+  // 只有手动点「刷新快照」（非静默路径会 await pending）才能靠串行化恢复。
+  //
+  // 方案：Agent 调用 browser_* 时主 store 自增 wakeToken，本组件监听变化后
+  // **先判断健康度**：
+  //   · 健康 → 什么都不做（用户要求：状态正常时不打断，保持 2.5s 节奏）
+  //   · 不健康 → forceRevive：丢弃卡死的在飞请求 + 重置健康度 + 立即重拉
+  // ---------------------------------------------------------------------------
+  const POLL_INTERVAL_MS = 2500;
+  const pollHealthRef = useRef<{
+    lastSuccessAt: number;
+    consecutiveFailures: number;
+    inflightSince: number | null;
+  }>({ lastSuccessAt: 0, consecutiveFailures: 0, inflightSince: null });
+
+  /**
+   * 轮询是否健康。任一条件成立即判定为不健康：
+   *  ① 连续失败 ≥ 2 —— CDP 或链路出了问题
+   *  ② 在飞请求超过 3 个轮询周期 —— 典型卡死特征（含「从未成功过」的首拉卡死）
+   *  ③ 距上次成功超过 12s —— 正常应 2.5s 一次，长时间无成功即停滞
+   *
+   * 说明 lastSuccessAt 初值为 0 的语义：表示本次会话尚未成功拉取过。
+   * 此时不能仅凭 ③ 判定，而要看 ② —— 若首拉就卡死，inflightSince 会一直留着，
+   * 超过 7.5s 即判为不健康，从而能被唤醒机制救回。
+   */
+  const isPollingHealthy = (): boolean => {
+    const h = pollHealthRef.current;
+    const now = Date.now();
+    if (h.consecutiveFailures >= 2) return false;
+    if (h.inflightSince !== null && now - h.inflightSince > POLL_INTERVAL_MS * 3) return false;
+    if (h.lastSuccessAt > 0 && now - h.lastSuccessAt > 12000) return false;
+    return true;
+  };
+
+  /** 丢弃卡死的在飞占位并重置健康度（真正的「重新唤醒」） */
+  const forceRevivePolling = () => {
+    const reqSession = sessionId;
+    if (!reqSession) return;
+    // ① 丢弃可能永不结束的旧 Promise —— 这是解除 `if (silently) return` 空转的关键
+    delete inFlightRef.current[reqSession];
+    // ② 重置健康度，避免刚复活又被旧失败计数判死
+    pollHealthRef.current = { lastSuccessAt: Date.now(), consecutiveFailures: 0, inflightSince: null };
+    // ③ 立即拉一次，不等下一个 2.5s tick
+    void fetchState(true);
+  };
+
+  /**
+   * 消费宿主的唤醒令牌（2026-12-03）。
+   *
+   * 核心语义（用户明确要求）：**健康时不打断，只有不健康才重新唤醒**。
+   * 因此这里不做"收到信号就刷新"，而是先自检：
+   *   · 健康 → 直接 return，让常规 2.5s 轮询自然反映新页面，节奏不受干扰
+   *   · 不健康 → forceRevive，解除卡死状态并立即拉一次
+   */
+  const wakeToken = api.wakeToken ?? 0;
+  const lastWakeTokenRef = useRef(wakeToken);
+  useEffect(() => {
+    if (wakeToken === lastWakeTokenRef.current) return;
+    lastWakeTokenRef.current = wakeToken;
     if (!sessionId) return;
+    if (isPollingHealthy()) {
+      // 状态正常：什么都不做。下一轮 2.5s 轮询会自动反映浏览器的新状态。
+      return;
+    }
+    forceRevivePolling();
+    // 依赖仅 wakeToken：健康度与 sessionId 通过 ref/闭包实时取值，避免自循环
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wakeToken]);
+
+  const doFetchState = async (silently: boolean, reqSession: string) => {
+    if (!reqSession) return;
     if (!silently) setLoading(true);
+    // 健康度采样：仅在无在飞标记时记录起点。
+    // 不覆盖已有值的原因：失败路径故意保留旧时间戳作为「挂死证据」，
+    // 若每次新请求都刷新它，条件②「在飞超 3 个周期」就永远达不到，
+    // 卡死状态将无法被识别。
+    if (pollHealthRef.current.inflightSince === null) {
+      pollHealthRef.current.inflightSince = Date.now();
+    }
+    let stateRes: BrowserDebugState | null = null;
+    let shotRes: string | null = null;
     try {
       const state = await withTimeout(
-        ipc.getBrowserDebugState(sessionId),
+        ipc.getBrowserDebugState(reqSession),
         10000,
         "读取调试状态",
       );
-      setDebugState(state);
-      setLastRefreshAt(Date.now());
+      stateRes = state;
       // 同时获取截图
       try {
         const shot = await withTimeout(
-          ipc.browserCaptureScreenshot(sessionId),
+          ipc.browserCaptureScreenshot(reqSession),
           8000,
           "截取屏幕快照",
         );
-        const dataUrl = shot.startsWith("data:") ? shot : `data:image/jpeg;base64,${shot}`;
-        setScreenshotUrl(dataUrl);
+        shotRes = shot.startsWith("data:") ? shot : `data:image/jpeg;base64,${shot}`;
       } catch {
         // 截图失败不影响「已连接」状态展示，静默忽略（页面可能尚未首帧渲染）
       }
+      // 【竞态守卫】目标会话已切换 → 丢弃本次结果，但先存入该会话的冻结快照
+      if (targetRef.current !== reqSession) {
+        cacheSnapshot(reqSession, {
+          debugState: stateRes,
+          ...(shotRes ? { screenshotUrl: shotRes } : {}),
+        });
+        return;
+      }
+      setDebugState(stateRes);
+      if (shotRes) setScreenshotUrl(shotRes);
+      setLastRefreshAt(Date.now());
+      // 健康度：成功一次即清零失败计数
+      pollHealthRef.current.lastSuccessAt = Date.now();
+      pollHealthRef.current.consecutiveFailures = 0;
+      pollHealthRef.current.inflightSince = null;
       if (!silently) pushToast("已刷新调试状态与屏幕快照（页面未重新加载）", "success");
     } catch (e: any) {
       const msg = String(e?.message || e);
-      if (!silently) {
+      // 健康度：累计失败次数（供 isPollingHealthy 判定链路异常）
+      pollHealthRef.current.consecutiveFailures += 1;
+      /**
+       * 【关键】这里**不清空** inflightSince，而是记录超时发生点。
+       *
+       * 原因：withTimeout 只是让 await 提前 reject，**底层 IPC Promise 仍在飞**
+       * （无法取消）。若此处清空 inflightSince，健康判定条件②就永远失效，
+       * 我们就再也无法识别「请求已挂死」这一核心故障形态。
+       *
+       * 保留该时间戳后：连续超时会让 consecutiveFailures 累加；
+       * 同时 inflightSince 保持陈旧值，使条件②也能独立触发判定。
+       */
+      if (pollHealthRef.current.inflightSince === null) {
+        pollHealthRef.current.inflightSince = Date.now();
+      }
+      if (!silently && targetRef.current === reqSession) {
         // 只有后端明确回「无活跃实例」时才清空画面；
         // 超时/网络类错误保留上一次成功快照，避免一次抖动把面板清成空白。
         if (msg.includes("暂无活动的浏览器调试实例")) {
@@ -226,13 +367,21 @@ export function BrowserInspector() {
         pushToast(`刷新失败: ${msg}`, "error");
       }
     } finally {
-      if (!silently) setLoading(false);
+      // 只有目标仍是当前会话时才动 loading，否则会把新 tab 的按钮解锁/锁定错乱
+      if (!silently && targetRef.current === reqSession) setLoading(false);
+      /**
+       * 注意：这里**不再无条件清空 inflightSince**。
+       * 成功路径已在 try 内清空；失败路径故意保留时间戳作为「挂死证据」。
+       * 若在此无条件清空，isPollingHealthy 的条件②将永远失效，
+       * 面板一旦卡死就再也无法被唤醒机制识别出来。
+       */
     }
   };
 
   // 加载状态
   const fetchState = async (silently = false) => {
-    if (!sessionId) {
+    const reqSession = sessionId;
+    if (!reqSession) {
       if (!silently) {
         pushToast("当前会话没有活跃的浏览器实例，请先在地址栏输入网址并回车启动", "info");
       }
@@ -240,20 +389,21 @@ export function BrowserInspector() {
     }
     // 已有请求在飞：静默轮询直接跳过（避免 2.5s 一次而单次耗时更长时请求堆积）；
     // 手动刷新则先等它结束，保证不会两次截图并发互相拖慢。
-    if (inFlightRef.current) {
+    const pending = inFlightRef.current[reqSession];
+    if (pending) {
       if (silently) return;
       try {
-        await inFlightRef.current;
+        await pending;
       } catch {
         /* 上一次失败与本此无关，继续走自己的流程 */
       }
     }
-    const task = doFetchState(silently);
-    inFlightRef.current = task;
+    const task = doFetchState(silently, reqSession);
+    inFlightRef.current[reqSession] = task;
     try {
       await task;
     } finally {
-      if (inFlightRef.current === task) inFlightRef.current = null;
+      if (inFlightRef.current[reqSession] === task) delete inFlightRef.current[reqSession];
     }
   };
 
@@ -266,7 +416,8 @@ export function BrowserInspector() {
   //   · handleReloadPage  → Page.reload + 等就绪 + 重取快照（顶栏「刷新」，等价 F5）
   //   · fetchState        → 只重取状态与截图，不动页面（顶栏「快照」小按钮）
   const handleReloadPage = async () => {
-    if (!sessionId) {
+    const reqSession = sessionId;
+    if (!reqSession) {
       pushToast("当前会话没有活跃的浏览器实例，请先在地址栏输入网址并回车启动", "info");
       return;
     }
@@ -274,10 +425,12 @@ export function BrowserInspector() {
     setLoading(true);
     try {
       const state = await withTimeout(
-        ipc.browserReloadPage(sessionId),
+        ipc.browserReloadPage(reqSession),
         35000,
         "重新加载页面",
       );
+      // 竞态守卫：等待期间用户可能已切到别的会话 tab
+      if (targetRef.current !== reqSession) return;
       setDebugState(state);
       setLastRefreshAt(Date.now());
       // 重载后清空输入相关的临时 UI 态：页面 DOM 已换新，旧焦点目标必然失效
@@ -285,41 +438,115 @@ export function BrowserInspector() {
       setTypeInput("");
       try {
         const shot = await withTimeout(
-          ipc.browserCaptureScreenshot(sessionId),
+          ipc.browserCaptureScreenshot(reqSession),
           8000,
           "截取屏幕快照",
         );
+        if (targetRef.current !== reqSession) return;
         const dataUrl = shot.startsWith("data:") ? shot : `data:image/jpeg;base64,${shot}`;
         setScreenshotUrl(dataUrl);
       } catch {
         /* 重载后首帧可能尚未渲染，截图失败不影响「已重载」结论 */
       }
+      if (targetRef.current !== reqSession) return;
       pushToast("页面已重新加载", "success");
     } catch (e: any) {
-      pushToast(`重新加载页面失败: ${String(e?.message || e)}`, "error");
+      if (targetRef.current === reqSession) {
+        pushToast(`重新加载页面失败: ${String(e?.message || e)}`, "error");
+      }
     } finally {
-      setLoading(false);
+      if (targetRef.current === reqSession) setLoading(false);
     }
   };
 
+  // ---------------------------------------------------------------------------
+  // 【2026-12-03 多会话改造】会话切换时的「快照冻结 / 恢复」与「单活轮询」
+  //
+  // 语义（与用户确认）：
+  //   · 只有当前激活 tab 会刷新（截图 + 状态），非激活 tab 一律不发起任何 IPC；
+  //   · 非激活 tab 显示的是它被切走那一刻冻结的快照，切回时先渲染旧快照，
+  //     再由下面的轮询 effect 静默拉取最新状态，因此不会有白屏等待。
+  // ---------------------------------------------------------------------------
+  // 最新视图状态镜像：切换会话的 effect 需要「切走那一刻」的值，
+  // 直接闭包捕获会拿到旧值，故用 ref 镜像。
+  const liveStateRef = useRef<{
+    debugState: BrowserDebugState | null;
+    screenshotUrl: string | null;
+    manualUrl: string;
+  }>({ debugState: null, screenshotUrl: null, manualUrl: "" });
+  liveStateRef.current = { debugState, screenshotUrl, manualUrl };
+
+  const prevSessionRef = useRef<string>("");
+
   useEffect(() => {
-    if (!show || !sessionId) return;
-    // 面板打开时首次拉取用静默模式：避免每次打开面板都弹一条「已刷新」成功提示，
+    const prev = prevSessionRef.current;
+
+    if (prev && prev !== sessionId) {
+      // ① 冻结被切走的会话：保存视图快照 + Ctrl 平移的滚动位置
+      // 注意：必须确认 prev 仍在白名单内 —— 若是「关闭 tab」导致的切换，
+      // closeTab 已删除其缓存，这里再写回会造成缓存泄漏。
+      if (tabSessions.includes(prev)) {
+        const vp = viewportRef.current;
+        cacheSnapshot(prev, {
+          debugState: liveStateRef.current.debugState,
+          screenshotUrl: liveStateRef.current.screenshotUrl ?? undefined,
+          manualUrl: liveStateRef.current.manualUrl,
+          scrollPos: vp ? { x: vp.scrollLeft, y: vp.scrollTop } : { x: 0, y: 0 },
+        });
+      }
+    }
+
+    // ② 恢复目标会话的冻结快照（无快照则清空，由轮询重新填充）
+    // 【2026-12-03】同时重置健康度：健康度是「会话 × 链路」的运行时状态，
+    // 上一个会话的失败计数/在飞标记不应连坐到新会话，否则会误判为新会话不健康。
+    pollHealthRef.current = { lastSuccessAt: 0, consecutiveFailures: 0, inflightSince: null };
+    const cached = snapshotCache[sessionId];
+    setDebugState(cached?.debugState ?? null);
+    setScreenshotUrl(cached?.screenshotUrl ?? null);
+    setManualUrl(cached?.manualUrl ?? "");
+
+    // ③ 清空会话私有的瞬时态，避免 A 的涟漪/焦点/输入残留到 B 的截图上
+    setClickRipple(null);
+    setFocusedTarget(null);
+    setTypeInput("");
+    setElementSearch("");
+
+    prevSessionRef.current = sessionId;
+
+    // ④ 滚动位置需等 DOM 渲染出新的截图后再恢复
+    if (cached?.scrollPos && (cached.scrollPos.x || cached.scrollPos.y)) {
+      const pos = cached.scrollPos;
+      requestAnimationFrame(() => {
+        const el = viewportRef.current;
+        if (el) {
+          el.scrollLeft = pos.x;
+          el.scrollTop = pos.y;
+        }
+      });
+    }
+    // 依赖仅 sessionId：snapshotCache 通过 getState() 实时读取，避免写入缓存触发自循环
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!sessionId) return;
+    // 切换激活会话时首次拉取用静默模式：避免每次切换都弹一条「已刷新」成功提示，
     // 手动点顶栏「刷新」按钮才是非静默路径（有 toast 反馈 + 按钮转圈）。
     void fetchState(true);
 
-    // 弹窗开启时，每 2.5 秒静默轮询一次最新页面快照与状态
+    // 只有激活会话会走到这里 → 天然满足「单活刷新」，非激活 tab 无任何定时器。
     const timer = setInterval(() => {
       void fetchState(true);
     }, 2500);
 
     return () => clearInterval(timer);
-  }, [show, sessionId]);
+  }, [sessionId]);
 
   // 手动导航至 URL
   const handleManualNavigate = async (targetUrl?: string) => {
     const raw = (targetUrl || manualUrl).trim();
-    if (!raw || !sessionId || navigating) return;
+    const reqSession = sessionId;
+    if (!raw || !reqSession || navigating) return;
     const u = raw.startsWith("http://") || raw.startsWith("https://") ? raw : `http://${raw}`;
     setNavigating(true);
     // 超时兜底：后端启动链路若因环境原因（profile 锁、安全软件拦截、TEMP 不可写）
@@ -332,27 +559,33 @@ export function BrowserInspector() {
     try {
       pushToast(`正在启动受控浏览器并导航至: ${u}`, "info");
       const state = await Promise.race([
-        ipc.browserNavigateUrl(sessionId, u),
+        ipc.browserNavigateUrl(reqSession, u),
         timeoutPromise,
       ]);
+      // 竞态守卫：启动可能耗时数十秒，期间用户完全可能切走 tab
+      if (targetRef.current !== reqSession) return;
       setDebugState(state);
       setManualUrl("");
       try {
         // 同源隐患修复：导航成功后若截图 IPC 挂起，navigating 会永久为 true
         // 导致「跳转」按钮永久置灰，故同样加超时兜底。
         const shot = await withTimeout(
-          ipc.browserCaptureScreenshot(sessionId),
+          ipc.browserCaptureScreenshot(reqSession),
           8000,
           "截取屏幕快照",
         );
+        if (targetRef.current !== reqSession) return;
         const dataUrl = shot.startsWith("data:") ? shot : `data:image/jpeg;base64,${shot}`;
         setScreenshotUrl(dataUrl);
       } catch {}
+      if (targetRef.current !== reqSession) return;
       pushToast("网页调试会话已建立", "success");
     } catch (err: any) {
-      pushToast(`打开网页失败: ${err?.message || err}`, "error");
+      if (targetRef.current === reqSession) {
+        pushToast(`打开网页失败: ${err?.message || err}`, "error");
+      }
     } finally {
-      setNavigating(false);
+      if (targetRef.current === reqSession) setNavigating(false);
     }
   };
 
@@ -628,38 +861,225 @@ export function BrowserInspector() {
 
   // 截取完整长图
   const handleCaptureFullPage = async () => {
-    if (!sessionId || capturingFull) return;
+    const reqSession = sessionId;
+    if (!reqSession || capturingFull) return;
     setCapturingFull(true);
     try {
       pushToast("正在截取全页面长图 (Beyond Viewport)...", "info");
       // 长图比视口截图慢得多，超时给到 30s；同样是为了保证 finally 必达，
       // 否则 capturingFull 永久 true →「全页长图」按钮永久置灰。
       const shot = await withTimeout(
-        ipc.browserCaptureScreenshot(sessionId, true),
+        ipc.browserCaptureScreenshot(reqSession, true),
         30000,
         "截取全页面长图",
       );
       const dataUrl = shot.startsWith("data:") ? shot : `data:image/jpeg;base64,${shot}`;
+      // 竞态守卫：长图耗时可达 30s，期间切走 tab 就不该再改画面
+      if (targetRef.current !== reqSession) {
+        cacheSnapshot(reqSession, { screenshotUrl: dataUrl });
+        return;
+      }
       setScreenshotUrl(dataUrl);
       pushToast("全页面长图已捕获完成", "success");
     } catch (err: any) {
-      pushToast(`全页面截屏失败: ${err}`, "error");
+      if (targetRef.current === reqSession) {
+        pushToast(`全页面截屏失败: ${err}`, "error");
+      }
     } finally {
-      setCapturingFull(false);
+      if (targetRef.current === reqSession) setCapturingFull(false);
     }
   };
 
-  // 面板关闭时清理焦点相关状态，避免下次打开残留「正在输入 → xxx」徽章
+  // 组件卸载时清理焦点相关状态（浮窗关闭 = 宿主卸载本组件）
   useEffect(() => {
-    if (!show) {
+    return () => {
       setFocusedTarget(null);
       setTypeInput("");
-      setShowViewMenu(false);
-      setShowToolbarMenu(false);
-    }
-  }, [show]);
+    };
+  }, []);
 
-  if (!show) return null;
+  // ---------------------------------------------------------------------------
+  // 【2026-12-03 改造】浮窗拖拽 / 缩放 / 最大化（取代原模态遮罩居中卡片）
+  //
+  // 设计要点：
+  //   · 拖拽只绑定标题栏（内容区保持原有交互，Ctrl+拖动仍是平移截图，互不冲突）；
+  //   · 位置与尺寸 debounce 持久化到 store → localStorage，重启后保持；
+  //   · 窗口 resize 时 clamp 回可视区，避免浮窗跑到屏幕外找不回来。
+  // ---------------------------------------------------------------------------
+  const PANEL_MIN_W = 720;
+  const PANEL_MIN_H = 480;
+
+  const viewportSize = () => ({
+    w: typeof window !== "undefined" ? window.innerWidth : 1280,
+    h: typeof window !== "undefined" ? window.innerHeight : 800,
+  });
+
+  /** 收起模态后的默认几何：居中大窗（等价旧的 max-w-6xl / h-[90vh]） */
+  const defaultGeometry = () => {
+    const { w, h } = viewportSize();
+    const width = Math.min(1152, Math.max(PANEL_MIN_W, w - 48));
+    const height = Math.min(Math.round(h * 0.9), Math.max(PANEL_MIN_H, h - 48));
+    return {
+      left: Math.max(0, Math.round((w - width) / 2)),
+      top: Math.max(0, Math.round((h - height) / 2)),
+      width,
+      height,
+    };
+  };
+
+  const clampGeometry = (geo: { left: number; top: number; width: number; height: number }) => {
+    const { w, h } = viewportSize();
+    const width = Math.max(PANEL_MIN_W, Math.min(geo.width, w));
+    const height = Math.max(PANEL_MIN_H, Math.min(geo.height, h));
+    // 至少保留 80px 在可视区内，防止完全拖出屏幕后无法找回
+    const left = Math.min(Math.max(geo.left, 80 - width), w - 80);
+    const top = Math.min(Math.max(geo.top, 0), h - 40);
+    return { left, top, width, height };
+  };
+
+  /**
+   * 拖拽/缩放统一用「起始指针 + 起始几何」计算绝对值，避免累加式增量在
+   * setState 批处理下丢帧或重复累加（早期写成 dx += delta 时会出现拖拽漂移）。
+   */
+  const dragOriginRef = useRef<{
+    pointerX: number;
+    pointerY: number;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    mode: "move" | "resize";
+  } | null>(null);
+
+  const [liveGeometry, setLiveGeometry] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  /**
+   * liveGeometry 的 ref 镜像：onPointerUp 与最后一次 onPointerMove 可能落在
+   * 同一个 React 批处理里，此时闭包中的 liveGeometry 还是旧值，
+   * 直接用它落盘会丢掉最后一帧位移。用 ref 保证拿到最新几何。
+   */
+  const liveGeoRef = useRef<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  const applyLiveGeometry = (geo: { left: number; top: number; width: number; height: number } | null) => {
+    liveGeoRef.current = geo;
+    setLiveGeometry(geo);
+  };
+
+  const [maximized, setMaximized] = useState(false);
+  const [preMaxGeometry, setPreMaxGeometry] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  const baseGeometry = maximized
+    ? { left: 0, top: 0, width: viewportSize().w, height: viewportSize().h }
+    : clampGeometry(geometry ?? defaultGeometry());
+
+  const currentGeometry = liveGeometry ?? baseGeometry;
+
+  const beginDrag = (e: React.PointerEvent) => {
+    if (maximized) return;
+    // 只响应标题栏空白区域，按钮/输入框点击不触发拖拽
+    if ((e.target as HTMLElement).closest("button, input, a, select, [data-no-drag='true']")) return;
+    e.preventDefault();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    dragOriginRef.current = {
+      pointerX: e.clientX,
+      pointerY: e.clientY,
+      left: baseGeometry.left,
+      top: baseGeometry.top,
+      width: baseGeometry.width,
+      height: baseGeometry.height,
+      mode: "move",
+    };
+    setLiveGeometry(baseGeometry);
+    applyLiveGeometry(baseGeometry);
+  };
+
+  const beginResize = (e: React.PointerEvent) => {
+    if (maximized) return;
+    e.preventDefault();
+    e.stopPropagation();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    dragOriginRef.current = {
+      pointerX: e.clientX,
+      pointerY: e.clientY,
+      left: baseGeometry.left,
+      top: baseGeometry.top,
+      width: baseGeometry.width,
+      height: baseGeometry.height,
+      mode: "resize",
+    };
+    setLiveGeometry(baseGeometry);
+    applyLiveGeometry(baseGeometry);
+  };
+
+  const onDragMove = (e: React.PointerEvent) => {
+    const origin = dragOriginRef.current;
+    if (!origin) return;
+    const dx = e.clientX - origin.pointerX;
+    const dy = e.clientY - origin.pointerY;
+    if (origin.mode === "move") {
+      applyLiveGeometry(
+        clampGeometry({
+          left: origin.left + dx,
+          top: origin.top + dy,
+          width: origin.width,
+          height: origin.height,
+        }),
+      );
+    } else {
+      applyLiveGeometry(
+        clampGeometry({
+          left: origin.left,
+          top: origin.top,
+          width: origin.width + dx,
+          height: origin.height + dy,
+        }),
+      );
+    }
+  };
+
+  const endDrag = () => {
+    if (dragOriginRef.current && liveGeoRef.current) {
+      setGeometry(liveGeoRef.current);
+    }
+    dragOriginRef.current = null;
+    applyLiveGeometry(null);
+  };
+
+  const toggleMaximize = () => {
+    if (maximized) {
+      if (preMaxGeometry) setGeometry(preMaxGeometry);
+      setMaximized(false);
+    } else {
+      setPreMaxGeometry(clampGeometry(geometry ?? defaultGeometry()));
+      setMaximized(true);
+    }
+  };
+
+  // 窗口尺寸变化时把浮窗 clamp 回可视区（嵌入独立窗口时由 OS 管理，无需处理）
+  useEffect(() => {
+    if (embedded) return;
+    const onWinResize = () => {
+      if (geometry) setGeometry(clampGeometry(geometry));
+    };
+    window.addEventListener("resize", onWinResize);
+    return () => window.removeEventListener("resize", onWinResize);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [embedded, geometry]);
 
   const filteredElements = (debugState?.elements || []).filter((el) => {
     if (!elementSearch) return true;
@@ -674,30 +1094,63 @@ export function BrowserInspector() {
   });
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 animate-in fade-in duration-150">
-      <div
-        className="bg-panel border border-edge rounded-2xl shadow-2xl flex flex-col w-full max-w-6xl h-[90vh] overflow-hidden text-ink"
-        onMouseDown={(e) => {
-          // 【2026-12-02】点击面板空白区域时取消输入框焦点：
-          // 只要按下点不是输入框本身、也不是「输入」按钮，就解除焦点并清掉目标徽章。
-          // 用 onMouseDown 而非 onClick，是为了在焦点自然转移前就处理，避免闪烁。
-          const target = e.target as HTMLElement;
-          if (target.closest('input, textarea, [contenteditable="true"]')) return;
-          // 「输入」按钮需要保持焦点（发送后还会把焦点还给输入框），故排除
-          if (target.closest('[data-keep-type-focus="true"]')) return;
-          // 网页截图点击由 handleViewportClick 自行决定聚焦/失焦，这里不插手，
-          // 否则会先失焦再重聚焦，出现一次可见的闪烁。
-          if (target.closest('[data-viewport-shot="true"]')) return;
-          if (typeInputRef.current && document.activeElement === typeInputRef.current) {
-            typeInputRef.current.blur();
-            setFocusedTarget(null);
-          }
-        }}
-      >
+    <div
+      className={
+        embedded
+          ? "flex-1 min-h-0 bg-panel flex flex-col overflow-hidden text-ink relative"
+          : "fixed z-50 bg-panel border border-edge rounded-2xl shadow-2xl flex flex-col overflow-hidden text-ink relative"
+      }
+      style={
+        embedded
+          ? undefined
+          : {
+              left: currentGeometry.left,
+              top: currentGeometry.top,
+              width: currentGeometry.width,
+              height: currentGeometry.height,
+              boxShadow: "0 24px 64px -12px rgba(0,0,0,.55), 0 0 0 1px rgba(0,0,0,.25)",
+            }
+      }
+      onMouseDown={(e) => {
+        // 【2026-12-02】点击面板空白区域时取消输入框焦点：
+        // 只要按下点不是输入框本身、也不是「输入」按钮，就解除焦点并清掉目标徽章。
+        // 用 onMouseDown 而非 onClick，是为了在焦点自然转移前就处理，避免闪烁。
+        const target = e.target as HTMLElement;
+        if (target.closest('input, textarea, [contenteditable="true"]')) return;
+        // 「输入」按钮需要保持焦点（发送后还会把焦点还给输入框），故排除
+        if (target.closest('[data-keep-type-focus="true"]')) return;
+        // 网页截图点击由 handleViewportClick 自行决定聚焦/失焦，这里不插手，
+        // 否则会先失焦再重聚焦，出现一次可见的闪烁。
+        if (target.closest('[data-viewport-shot="true"]')) return;
+        if (typeInputRef.current && document.activeElement === typeInputRef.current) {
+          typeInputRef.current.blur();
+          setFocusedTarget(null);
+        }
+      }}
+    >
         {/* 顶栏 Header：单行 —— Globe 标识 + 连接状态 + 页面标题 + 地址栏 + 操作按钮 */}
         {/* 【2026-12-02 精简】移除原「原生 Chromium 网页调试工作台 / CDP 驱动 · 人工接管」品牌文案、
             会话 ID、提炼模型三块展示性冗余信息，并把原第二层「地址与状态条」合并进来。 */}
-        <div className="min-h-13 px-4 py-1.5 border-b border-edge flex items-center gap-2.5 flex-wrap shrink-0 bg-panel2/50">
+        {/* 【2026-12-03】标题栏同时是浮窗拖拽手柄（空白处按下拖动可移动整个面板）。
+            嵌入独立窗口时不挂拖拽事件 —— 窗口移动由 WindowHeader 的 data-tauri-drag-region 负责。 */}
+        <div
+          className={`min-h-13 px-4 py-1.5 border-b border-edge flex items-center gap-2.5 flex-wrap shrink-0 bg-panel2/50 ${
+            embedded || maximized ? "" : "cursor-grab active:cursor-grabbing"
+          }`}
+          onPointerDown={embedded ? undefined : beginDrag}
+          onPointerMove={embedded ? undefined : onDragMove}
+          onPointerUp={embedded ? undefined : endDrag}
+          onPointerCancel={embedded ? undefined : endDrag}
+        >
+          {/* 拖拽握把（仅浮窗模式显示；独立窗口由系统标题栏承担移动） */}
+          {!embedded && (
+            <div className="flex flex-col gap-[3px] shrink-0 py-1" title="按住标题栏空白处可拖动窗口">
+              <span className="w-3 h-[2px] rounded bg-inkdim/60" />
+              <span className="w-3 h-[2px] rounded bg-inkdim/60" />
+              <span className="w-3 h-[2px] rounded bg-inkdim/60" />
+            </div>
+          )}
+
           <div className="w-8 h-8 rounded-lg bg-accent/15 border border-accent/30 flex items-center justify-center text-accent shrink-0">
             <Globe size={18} />
           </div>
@@ -834,6 +1287,23 @@ export function BrowserInspector() {
                       ) : null}
                     </button>
 
+                    {/* 【2026-12-03】独立窗口打开：仅浮窗模式提供（嵌入模式不能再开自己）。
+                        打开后会收起浮窗，确保同一时刻只有一处轮询 CDP。 */}
+                    {!embedded && api.onOpenDetached && (
+                      <>
+                        <div className="my-1 border-t border-edge/60" />
+                        <button
+                          onClick={() => { api.onOpenDetached?.(); setShowToolbarMenu(false); }}
+                          className="w-full px-3 py-1.5 text-left text-ink hover:bg-panel3 transition-colors cursor-pointer flex items-center gap-2"
+                          title="在独立系统窗口中打开（可拖到第二块屏幕、与对话并排查看）"
+                        >
+                          <Maximize2 size={12} className="text-inkdim shrink-0" />
+                          <span>独立窗口打开</span>
+                          <span className="ml-auto text-[10px] text-inkdim">可并排</span>
+                        </button>
+                      </>
+                    )}
+
                     {debugState && (
                       <>
                         <div className="my-1 border-t border-edge/60" />
@@ -852,14 +1322,80 @@ export function BrowserInspector() {
               )}
             </div>
 
-            <button
-              onClick={() => setShow(false)}
-              className="p-1.5 rounded-lg text-inkdim hover:text-ink hover:bg-panel3 transition-colors cursor-pointer"
-              title="关闭面板"
-            >
-              <X size={18} />
-            </button>
+            {/* 【2026-12-03】浮窗最大化 / 还原（嵌入独立窗口时由 OS 承担，不显示） */}
+            {!embedded && (
+              <button
+                onClick={toggleMaximize}
+                className="p-1.5 rounded-lg text-inkdim hover:text-ink hover:bg-panel3 transition-colors cursor-pointer"
+                title={maximized ? "还原窗口大小" : "最大化面板"}
+              >
+                <Maximize2 size={16} />
+              </button>
+            )}
+
+            {/* 关闭：浮窗模式收起浮窗；嵌入模式由 WindowHeader 的关闭按钮处理窗口 */}
+            {!embedded && (
+              <button
+                onClick={() => api.onClose?.()}
+                className="p-1.5 rounded-lg text-inkdim hover:text-ink hover:bg-panel3 transition-colors cursor-pointer"
+                title="关闭面板"
+              >
+                <X size={18} />
+              </button>
+            )}
           </div>
+        </div>
+
+        {/* ------------------------------------------------------------------
+            【2026-12-03 新增】会话 tab 条
+            语义：只包含用户主动点过「浏览器调试」的会话（白名单），
+            Agent 在别的会话用浏览器不会自动出现。× 仅移出面板，不关浏览器进程。
+            样式刻意与下方内容分页区分：本行是「实心圆角标签 + 运行绿点」。
+        ------------------------------------------------------------------ */}
+        <div className="px-3 py-1.5 bg-panel2/70 border-b border-edge/60 flex items-center gap-1.5 overflow-x-auto shrink-0">
+          {tabSessions.map((sid) => {
+            const s = allSessions.find((x) => x.id === sid);
+            const isActive = sid === sessionId;
+            const cached = snapshotCache[sid];
+            return (
+              <div
+                key={sid}
+                onClick={() => activateSessionTab(sid)}
+                className={`group flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg border text-[11.5px] cursor-pointer shrink-0 transition-colors ${
+                  isActive
+                    ? "bg-accent/15 border-accent/50 text-accent"
+                    : "bg-panel border-edge/60 text-inkdim hover:text-ink hover:bg-panel3"
+                }`}
+                title={`会话：${s?.title || sid}\n点击切换（仅激活会话会刷新）`}
+              >
+                <Globe size={11} className="shrink-0" />
+                <span className="max-w-[150px] truncate">{s?.title || "未知会话"}</span>
+                {cached?.capturedAt && !isActive && (
+                  <span className="text-[9.5px] text-inkdim/70 font-mono shrink-0">
+                    {new Date(cached.capturedAt).toLocaleTimeString().slice(0, 5)}
+                  </span>
+                )}
+                <button
+                  onClick={(e) => {
+                    // 阻止冒泡：点 × 不应触发切换
+                    e.stopPropagation();
+                    closeSessionTab(sid);
+                  }}
+                  className="w-4 h-4 rounded flex items-center justify-center hover:bg-red-500/25 hover:text-red-400 transition-colors cursor-pointer shrink-0"
+                  title="仅从面板移出该会话（不会关闭浏览器进程）"
+                >
+                  <X size={10} />
+                </button>
+              </div>
+            );
+          })}
+          {tabSessions.length === 0 && (
+            <span className="text-[11px] text-inkdim px-1">
+              {embedded
+                ? "尚无会话 —— 回到主窗口，在目标对话中点「网页调试」即可加入"
+                : "尚无会话 —— 在任意对话中点「浏览器调试」即可加入这里"}
+            </span>
+          )}
         </div>
 
         {/* 标签页切换行（独立成行，不再与地址栏横向争抢空间）
@@ -1467,7 +2003,22 @@ export function BrowserInspector() {
             </>
           ) : null}
         </div>
+
+        {/* 右下角缩放手柄（仅浮窗模式；独立窗口由 OS 边框缩放） */}
+        {!embedded && !maximized && (
+          <div
+            onPointerDown={beginResize}
+            onPointerMove={onDragMove}
+            onPointerUp={endDrag}
+            onPointerCancel={endDrag}
+            className="absolute right-0 bottom-0 w-4 h-4 cursor-nwse-resize"
+            title="拖动调整窗口大小"
+            style={{
+              background:
+                "linear-gradient(135deg, transparent 45%, rgba(148,163,184,.55) 45%, rgba(148,163,184,.55) 55%, transparent 55%, transparent 70%, rgba(148,163,184,.55) 70%, rgba(148,163,184,.55) 80%, transparent 80%)",
+            }}
+          />
+        )}
       </div>
-    </div>
   );
 }

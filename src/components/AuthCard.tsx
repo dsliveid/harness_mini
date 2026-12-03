@@ -19,11 +19,14 @@ interface AuthCardProps {
  * 只要登录未过期，下次进入浏览器即自动保持登录（与普通浏览器一致），
  * 全程没有任何自动注入/自动登录动作。
  */
-export function AuthCard({ targetUrl, reason }: AuthCardProps) {
-  const setBrowserInspectorTab = useStore((s) => s.setBrowserInspectorTab);
+export function AuthCard({ sessionId, targetUrl, reason }: AuthCardProps) {
+  const openBrowserDetachedFor = useStore((s) => s.openBrowserDetachedFor);
 
-  const handleOpenInspector = (tab: "view") => {
-    setBrowserInspectorTab(tab);
+  // 【2026-12-03 需求纠偏】主入口改为直接打开独立窗口：
+  // 用户在对话里遇到「需要人工登录」时，最不希望的就是弹窗把对话盖住，
+  // 独立窗口可以并排放在旁边边看对话边操作。
+  const handleOpenInspector = () => {
+    void openBrowserDetachedFor(sessionId, "view");
   };
 
   return (
@@ -52,7 +55,7 @@ export function AuthCard({ targetUrl, reason }: AuthCardProps) {
 
       <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-edge/40">
         <button
-          onClick={() => handleOpenInspector("view")}
+          onClick={() => handleOpenInspector()}
           className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium text-[11.5px] flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
         >
           <Monitor size={13} />

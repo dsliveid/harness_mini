@@ -3280,6 +3280,59 @@ pub fn get_file_viewer_init_tab(
     Ok(val)
 }
 
+/// 打开「浏览器调试」独立窗口（2026-12-03）。
+///
+/// 单例语义：窗口已存在则仅唤起并聚焦，不重复创建。
+/// 窗口内展示哪些会话 tab、当前激活哪个会话，**不通过本命令传递** ——
+/// 由前端共享的 localStorage（同一 index.html 源）与 `browser_panel:sync`
+/// Tauri 事件在两窗口之间同步，后端无需参与状态管理。
+///
+/// 注意：本命令不校验 sessionId，因为面板可同时展示多个会话；
+/// 浏览器的启动与否完全由窗口内用户的「地址栏启动」或 Agent 已启动实例决定。
+#[tauri::command]
+pub async fn open_browser_panel(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("browser_panel") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+
+    let win = tauri::WebviewWindowBuilder::new(
+        &app,
+        "browser_panel",
+        tauri::WebviewUrl::App("index.html?window=browser_panel".into()),
+    )
+    .title("网页调试工作台")
+    .inner_size(1280.0, 860.0)
+    .min_inner_size(900.0, 600.0)
+    .center()
+    .decorations(false)
+    .transparent(true)
+    .shadow(true)
+    .build()
+    .map_err(|e| format!("创建浏览器调试窗口失败: {e}"))?;
+
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(())
+}
+
+/// 关闭「浏览器调试」独立窗口（2026-12-03）。
+///
+/// 用途：主窗口要重新以浮窗形态打开面板时，先关掉独立窗口，
+/// 保证同一时刻只有一个宿主在轮询同一 CDP target
+/// （两处同时轮询会对同一页面重复截图，每次几百 KB base64，既浪费又互相拖慢）。
+///
+/// 窗口不存在时视为成功（幂等），避免前端需要额外判断。
+#[tauri::command]
+pub async fn close_browser_panel(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("browser_panel") {
+        win.close().map_err(|e| format!("关闭浏览器调试窗口失败: {e}"))?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn read_text_file(
     path: String,

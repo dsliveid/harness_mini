@@ -2061,6 +2061,27 @@ export interface BrowserDebugState {
   page_state?: PageHealthState;
 }
 
+/**
+ * 浏览器调试面板「非激活会话」的冻结快照。
+ *
+ * 设计背景（2026-12-03 多会话 tab 改造）：
+ * 面板采用「单活刷新」策略 —— 只有当前激活 tab 会跑 2.5s 轮询，
+ * 非激活 tab 一律不发起任何 IPC。为了让切回时无需白屏等待，
+ * 在被切走的那一刻把当时的视图状态冻结进本结构，切回先渲染旧快照再静默拉新。
+ *
+ * 注意：本结构**不持久化**（screenshotUrl 是 base64 大字符串，写 localStorage 会撑爆配额）。
+ */
+export interface BrowserPanelSnapshot {
+  debugState: BrowserDebugState | null;
+  screenshotUrl: string | null;
+  /** Ctrl+拖动平移截图的滚动位置，切回时恢复 */
+  scrollPos: { x: number; y: number };
+  /** 地址栏里未提交的 URL 草稿 */
+  manualUrl: string;
+  /** 冻结时刻，用于展示「快照时间」提示 */
+  capturedAt: number;
+}
+
 export interface McpServerConfig {
   id: string;
   name: string;

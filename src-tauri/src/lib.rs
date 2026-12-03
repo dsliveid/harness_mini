@@ -857,6 +857,8 @@ pub fn run() {
             commands::switch_plan,
             commands::open_file_viewer,
             commands::get_file_viewer_init_tab,
+            commands::open_browser_panel,
+            commands::close_browser_panel,
             commands::read_text_file,
             commands::save_text_file,
             commands::get_file_diff,

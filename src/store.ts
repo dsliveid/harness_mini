@@ -111,6 +111,154 @@ function persistSessionDraftsImmediate(drafts: Record<string, string>) {
   } catch {}
 }
 
+// ============================================================================
+// 浏览器调试面板持久化（2026-12-03 多会话 tab 改造）
+// ============================================================================
+const BROWSER_PANEL_KEY = "harness_browser_inspector_v1";
+
+export type BrowserContentTab = "view" | "elements" | "data" | "console" | "network" | "journal";
+
+interface BrowserPanelPersisted {
+  /** 显式白名单：用户手动点过「浏览器调试」的会话 id 列表（顺序即 tab 顺序） */
+  sessions: string[];
+  /** 当前激活的会话 id */
+  active: string | null;
+  /** 浮窗是否打开 */
+  open: boolean;
+  /** 内容分页 tab */
+  contentTab: BrowserContentTab;
+  /** 浮窗几何（拖动/resize 后的位置与尺寸） */
+  geometry: { left: number; top: number; width: number; height: number } | null;
+}
+
+const BROWSER_PANEL_DEFAULT: BrowserPanelPersisted = {
+  sessions: [],
+  active: null,
+  open: false,
+  contentTab: "view",
+  geometry: null,
+};
+
+function loadBrowserPanel(): BrowserPanelPersisted {
+  try {
+    const raw = localStorage.getItem(BROWSER_PANEL_KEY);
+    if (!raw) return { ...BROWSER_PANEL_DEFAULT };
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return { ...BROWSER_PANEL_DEFAULT };
+    const sessions: string[] = Array.isArray(parsed.sessions)
+      ? Array.from(new Set<string>(parsed.sessions.filter((x: any) => typeof x === "string" && x.length > 0)))
+      : [];
+    const contentTab: BrowserContentTab =
+      typeof parsed.contentTab === "string" &&
+      ["view", "elements", "data", "console", "network", "journal"].includes(parsed.contentTab)
+        ? parsed.contentTab
+        : "view";
+    const geometry =
+      parsed.geometry &&
+      typeof parsed.geometry.left === "number" &&
+      typeof parsed.geometry.top === "number" &&
+      typeof parsed.geometry.width === "number" &&
+      typeof parsed.geometry.height === "number"
+        ? {
+            left: parsed.geometry.left,
+            top: parsed.geometry.top,
+            width: parsed.geometry.width,
+            height: parsed.geometry.height,
+          }
+        : null;
+    return {
+      sessions,
+      active: typeof parsed.active === "string" && sessions.includes(parsed.active) ? parsed.active : null,
+      open: parsed.open === true,
+      contentTab,
+      geometry,
+    };
+  } catch {
+    return { ...BROWSER_PANEL_DEFAULT };
+  }
+}
+
+let saveBrowserPanelTimer: any = null;
+function persistBrowserPanel(payload: BrowserPanelPersisted) {
+  if (saveBrowserPanelTimer) clearTimeout(saveBrowserPanelTimer);
+  saveBrowserPanelTimer = setTimeout(() => {
+    writeBrowserPanelNow(payload);
+  }, 300);
+  // 【2026-12-03 独立窗口化】把主窗口的视图状态广播给可能存在的独立调试窗口。
+  // 放在这里而不是各个 action 里的原因：所有面板状态变更最终都会汇聚到本函数，
+  // 一处广播即可覆盖全部入口，避免遗漏。
+  // emit 失败（非 Tauri 环境 / 无独立窗口）静默忽略，不影响主窗口功能。
+  void broadcastBrowserPanel(payload);
+}
+
+/**
+ * 向独立窗口广播面板视图状态。
+ * 动态 import 是为了避免把 Tauri event API 拉进 store 的静态依赖链
+ * （store 在纯浏览器调试环境下也会被加载）。
+ */
+async function broadcastBrowserPanel(payload: BrowserPanelPersisted, wakeToken?: number) {
+  try {
+    const { emit } = await import("@tauri-apps/api/event");
+    await emit("browser_panel:sync", {
+      sessions: payload.sessions,
+      active: payload.active,
+      contentTab: payload.contentTab,
+      // 唤醒令牌：独立窗口据此感知 browser_* 活动并自检健康度。
+      // 未显式传入时按 0 处理（独立窗口不会因此误唤醒）。
+      wakeToken: wakeToken ?? 0,
+      source: "main",
+    });
+  } catch {
+    /* 非 Tauri 环境或没有独立窗口时忽略 */
+  }
+}
+
+/**
+ * 立即落盘 + 立即广播（不走 300ms debounce）。
+ *
+ * 使用场景（2026-12-03）：打开独立窗口前必须同步完成，因为
+ *   ① 新窗口一加载就从 localStorage 读初值，debounce 内的写入它还看不到；
+ *   ② 事件只发给「已存在」的 webview，窗口刚建好时可能还没挂上监听。
+ * 因此这里同步写盘，并在窗口创建完成后再调用一次 broadcastBrowserPanel 补发。
+ */
+function flushBrowserPanelNow(payload: BrowserPanelPersisted) {
+  writeBrowserPanelNow(payload);
+  void broadcastBrowserPanel(payload);
+}
+
+function writeBrowserPanelNow(payload: BrowserPanelPersisted) {
+  if (saveBrowserPanelTimer) {
+    clearTimeout(saveBrowserPanelTimer);
+    saveBrowserPanelTimer = null;
+  }
+  try {
+    localStorage.setItem(BROWSER_PANEL_KEY, JSON.stringify(payload));
+  } catch {}
+}
+
+/** 模块加载时读取一次持久化面板状态（作为 store 初值） */
+const startedBrowserPanel: BrowserPanelPersisted = loadBrowserPanel();
+
+/** 唤醒节流定时器表（按会话隔离，避免互相合并） */
+const wakeThrottleRef: Record<string, number> = {};
+
+/** 从当前 store 快照中抽取可持久化的面板状态片段 */
+function readBrowserPanelState(st: {
+  browserInspectorSessions: string[];
+  browserInspectorActive: string | null;
+  showBrowserInspector: boolean;
+  browserInspectorContentTab: BrowserContentTab;
+  browserInspectorGeometry: { left: number; top: number; width: number; height: number } | null;
+}): BrowserPanelPersisted {
+  return {
+    sessions: st.browserInspectorSessions,
+    active: st.browserInspectorActive,
+    open: st.showBrowserInspector,
+    contentTab: st.browserInspectorContentTab,
+    geometry: st.browserInspectorGeometry,
+  };
+}
+
 interface Store {
   ready: boolean;
   settings: Settings;
@@ -237,11 +385,71 @@ interface Store {
   /** 外部（如对话卡片）请求聚焦右侧浮窗的特定任务或方案标识 */
   focusFloatingTaskId: string | FocusFloatingTarget | null;
   setFocusFloatingTaskId: (target: string | FocusFloatingTarget | null) => void;
-  /** 网页调试检查器弹窗 */
+  /** 网页调试检查器浮窗显隐（多会话 tab 模型，2026-12-03 改造） */
   showBrowserInspector: boolean;
   setShowBrowserInspector: (open: boolean) => void;
-  browserInspectorTab?: "view" | "elements" | "data" | "console" | "network";
-  setBrowserInspectorTab: (tab: "view" | "elements" | "data" | "console" | "network") => void;
+  /**
+   * 面板内会话 tab 白名单（顺序即 tab 顺序）。
+   * ⚠️ 唯一写入路径是 openBrowserInspectorFor —— 即用户主动点击「浏览器调试」。
+   * Agent 在任意会话调用 browser_* 都不会让会话自动出现在这里。
+   */
+  browserInspectorSessions: string[];
+  /** 当前激活的会话 id：只有它会跑 2.5s 轮询刷新截图与状态 */
+  browserInspectorActive: string | null;
+  /** 面板内内容分页 tab */
+  browserInspectorContentTab: BrowserContentTab;
+  /** 非激活会话的冻结快照（不持久化） */
+  browserSnapshotCache: Record<string, import("./types").BrowserPanelSnapshot>;
+  /** 未加入白名单的会话发生浏览器活动的时间戳（TopBar 红点提示，不自动加 tab） */
+  browserActivityHint: Record<string, number>;
+  /**
+   * 面板轮询唤醒令牌（2026-12-03 新增）。
+   *
+   * 语义：Agent 调用 browser_* 工具时自增，面板监听该值变化后
+   * **先检查自身轮询健康度，只有不健康时才 forceRevive**。
+   * 健康时不做任何干预 —— 保持常规 2.5s 轮询节奏不被工具事件打乱。
+   *
+   * 为什么用令牌而不直接调函数：面板可能运行在独立窗口（另一个 JS 上下文），
+   * 主窗口 store 无法直接调用它的函数，只能通过状态 + 事件传递信号。
+   */
+  browserPanelWakeToken: Record<string, number>;
+  /** 记录一次「浏览器工具活动」唤醒信号（内部 400ms 节流合并） */
+  wakeBrowserPanel: (sessionId: string) => void;
+  /** 浮窗几何（拖动/resize 结果，持久化） */
+  browserInspectorGeometry: { left: number; top: number; width: number; height: number } | null;
+  setBrowserInspectorGeometry: (geo: { left: number; top: number; width: number; height: number } | null) => void;
+  /** 【唯一入口】在指定会话打开浏览器调试面板：写入白名单 + 设为激活 + 打开浮窗 */
+  openBrowserInspectorFor: (sessionId: string, contentTab?: BrowserContentTab) => void;
+  /**
+   * 【主入口】在指定会话打开浏览器调试**独立窗口**（2026-12-03 需求纠偏）。
+   *
+   * 为什么不复用 openBrowserInspectorFor：
+   * 独立窗口有额外步骤 —— 必须先确保状态落盘（新窗口从 localStorage 读初值），
+   * 再 await 窗口创建，最后补发同步事件（窗口加载完成可能晚于 emit，会漏收）。
+   * 这套时序无法塞进同步 action，故单列一个 action。
+   */
+  openBrowserDetachedFor: (sessionId: string, contentTab?: BrowserContentTab) => Promise<void>;
+  /** 关闭某个会话 tab（仅移出面板，不关闭浏览器进程） */
+  closeBrowserInspectorSession: (sessionId: string) => void;
+  /** 切换激活的会话 tab */
+  setBrowserInspectorActive: (sessionId: string) => void;
+  /** 纯内容分页切换（不影响白名单与浮窗显隐） */
+  setBrowserInspectorContentTab: (tab: BrowserContentTab) => void;
+  /** 写入/更新某会话的冻结快照 */
+  cacheBrowserSnapshot: (
+    sessionId: string,
+    patch: Partial<import("./types").BrowserPanelSnapshot>,
+  ) => void;
+  /** 标记某会话发生了后台浏览器活动（仅在未加入白名单时置红点） */
+  markBrowserActivity: (sessionId: string) => void;
+  clearBrowserActivity: (sessionId: string) => void;
+  /** 与当前会话列表求交集，剔除已删除会话的 tab（启动/会话变动时调用） */
+  reconcileBrowserInspectorSessions: (validIds: string[]) => void;
+  /**
+   * @deprecated 兼容别名：等价于 openBrowserInspectorFor + setBrowserInspectorContentTab。
+   * 新代码请改用 openBrowserInspectorFor。
+   */
+  setBrowserInspectorTab: (tab: BrowserContentTab) => void;
 
   bootstrap: () => Promise<void>;
   /** 拉取全局运行中的会话，恢复各会话的“运行中”状态显示（启动/界面刷新后调用） */
@@ -822,10 +1030,246 @@ export const useStore = create<Store>((set, get) => ({
   activeTasks: {},
   taskCheckpoints: {},
   subagentsWaitHeartbeat: {},
-  showBrowserInspector: false,
-  setShowBrowserInspector: (v) => set({ showBrowserInspector: v }),
-  browserInspectorTab: "view",
-  setBrowserInspectorTab: (tab) => set({ browserInspectorTab: tab, showBrowserInspector: true }),
+  showBrowserInspector: startedBrowserPanel.open,
+  setShowBrowserInspector: (v) => {
+    set({ showBrowserInspector: v });
+    persistBrowserPanel({ ...readBrowserPanelState(get()), open: v });
+  },
+
+  // ---------------- 浏览器调试面板：多会话 tab（2026-12-03 改造） ----------------
+  browserInspectorSessions: startedBrowserPanel.sessions,
+  browserInspectorActive: startedBrowserPanel.active,
+  browserInspectorContentTab: startedBrowserPanel.contentTab,
+  browserSnapshotCache: {},
+  browserActivityHint: {},
+  browserPanelWakeToken: {},
+  /**
+   * 唤醒信号（400ms 节流合并）。
+   *
+   * 防唤醒风暴：一轮对话里可能连续调用多个 browser_*，逐个唤醒没有意义
+   * （面板健康时本来就不该被打断），只需保证「最后若干次调用后有一次唤醒检查」。
+   * 节流窗口内只保留最后一次，窗口结束后自增一次令牌。
+   */
+  wakeBrowserPanel: (sessionId) => {
+    if (!sessionId) return;
+    const pending = wakeThrottleRef[sessionId];
+    if (pending) window.clearTimeout(pending);
+    wakeThrottleRef[sessionId] = window.setTimeout(() => {
+      delete wakeThrottleRef[sessionId];
+      const nextToken = (get().browserPanelWakeToken[sessionId] ?? 0) + 1;
+      set((st) => ({
+        browserPanelWakeToken: {
+          ...st.browserPanelWakeToken,
+          [sessionId]: nextToken,
+        },
+      }));
+      // 【2026-12-03】同步广播一次，让独立窗口也能收到唤醒信号。
+      // 独立窗口是另一个 JS 上下文，读不到主窗口的 store 变化，只能靠事件。
+      const st2 = get();
+      void broadcastBrowserPanel(
+        {
+          ...readBrowserPanelState(st2),
+          sessions: st2.browserInspectorSessions,
+          active: st2.browserInspectorActive,
+          open: st2.showBrowserInspector,
+          contentTab: st2.browserInspectorContentTab,
+        },
+        st2.browserInspectorActive === sessionId ? nextToken : 0,
+      );
+    }, 400);
+  },
+  browserInspectorGeometry: startedBrowserPanel.geometry,
+  setBrowserInspectorGeometry: (geo) => {
+    set({ browserInspectorGeometry: geo });
+    persistBrowserPanel({ ...readBrowserPanelState(get()), geometry: geo });
+  },
+
+  openBrowserInspectorFor: (sessionId, contentTab) => {
+    if (!sessionId) return;
+    const st = get();
+    const sessions = st.browserInspectorSessions.includes(sessionId)
+      ? st.browserInspectorSessions
+      : [...st.browserInspectorSessions, sessionId];
+    const nextTab = contentTab ?? st.browserInspectorContentTab;
+    set({
+      browserInspectorSessions: sessions,
+      browserInspectorActive: sessionId,
+      showBrowserInspector: true,
+      browserInspectorContentTab: nextTab,
+    });
+    // 【2026-12-03 独立窗口化】浮窗与独立窗口互斥：
+    // 若独立窗口还开着，先关掉它，避免两处同时对同一 CDP 轮询截图。
+    // 幂等调用，窗口不存在时后端直接返回 Ok。
+    void ipc.closeBrowserPanel().catch(() => {});
+    // 用户已经看到该会话，红点使命结束
+    if (st.browserActivityHint[sessionId] !== undefined) {
+      const hint = { ...st.browserActivityHint };
+      delete hint[sessionId];
+      set({ browserActivityHint: hint });
+    }
+    persistBrowserPanel({
+      ...readBrowserPanelState(get()),
+      sessions,
+      active: sessionId,
+      open: true,
+      contentTab: nextTab,
+    });
+  },
+
+  /**
+   * 【主入口】打开独立窗口（2026-12-03 需求纠偏）。
+   *
+   * 执行顺序不可调换，每一步都有明确理由：
+   *   ① 先把白名单/激活会话写进 state 并**同步落盘**
+   *      —— 新窗口一加载就从 localStorage 读初值，debounce 里的写入它读不到；
+   *   ② 立即关掉主窗口浮窗（showBrowserInspector=false）
+   *      —— 避免两个宿主同时轮询同一 CDP；注意**不清白名单**，独立窗口要用；
+   *   ③ await 后端创建/聚焦窗口；
+   *   ④ 窗口就绪后再补发一次同步事件
+   *      —— webview 加载完成可能晚于事件发出，只靠 ① 的 emit 会漏收。
+   */
+  openBrowserDetachedFor: async (sessionId, contentTab) => {
+    if (!sessionId) return;
+    const st = get();
+    const sessions = st.browserInspectorSessions.includes(sessionId)
+      ? st.browserInspectorSessions
+      : [...st.browserInspectorSessions, sessionId];
+    const nextTab = contentTab ?? st.browserInspectorContentTab;
+
+    set({
+      browserInspectorSessions: sessions,
+      browserInspectorActive: sessionId,
+      showBrowserInspector: false, // ② 主窗口浮窗收起，防止双轮询
+      browserInspectorContentTab: nextTab,
+    });
+
+    // 清除该会话的红点（用户即将看到它）
+    if (st.browserActivityHint[sessionId] !== undefined) {
+      const hint = { ...st.browserActivityHint };
+      delete hint[sessionId];
+      set({ browserActivityHint: hint });
+    }
+
+    // ① 同步落盘 + 广播（不 debounce）
+    const snapshot = {
+      ...readBrowserPanelState(get()),
+      sessions,
+      active: sessionId,
+      open: false,
+      contentTab: nextTab,
+    };
+    flushBrowserPanelNow(snapshot);
+
+    // ③ 创建/聚焦独立窗口
+    try {
+      await ipc.openBrowserPanel();
+    } catch (e: any) {
+      get().pushToast(`打开独立窗口失败：${String(e?.message ?? e)}`, "error");
+      return;
+    }
+
+    // ④ 窗口就绪后补发一次，兜住「webview 加载晚于首次 emit」的时序缺口
+    await broadcastBrowserPanel(snapshot);
+  },
+
+  closeBrowserInspectorSession: (sessionId) => {
+    const st = get();
+    const idx = st.browserInspectorSessions.indexOf(sessionId);
+    if (idx < 0) return;
+    const sessions = st.browserInspectorSessions.filter((s) => s !== sessionId);
+    let active = st.browserInspectorActive;
+    if (active === sessionId) {
+      // 优先激活右邻，否则左邻，否则空
+      active = sessions[idx] ?? sessions[idx - 1] ?? null;
+    }
+    // 一并清掉该会话的冻结快照，避免内存堆积
+    const cache = { ...st.browserSnapshotCache };
+    delete cache[sessionId];
+    set({
+      browserInspectorSessions: sessions,
+      browserInspectorActive: active,
+      browserSnapshotCache: cache,
+    });
+    persistBrowserPanel({ ...readBrowserPanelState(get()), sessions, active });
+  },
+
+  setBrowserInspectorActive: (sessionId) => {
+    if (!sessionId) return;
+    const st = get();
+    if (!st.browserInspectorSessions.includes(sessionId)) return;
+    set({ browserInspectorActive: sessionId });
+    persistBrowserPanel({ ...readBrowserPanelState(get()), active: sessionId });
+  },
+
+  setBrowserInspectorContentTab: (tab) => {
+    set({ browserInspectorContentTab: tab });
+    persistBrowserPanel({ ...readBrowserPanelState(get()), contentTab: tab });
+  },
+
+  cacheBrowserSnapshot: (sessionId, patch) => {
+    if (!sessionId) return;
+    set((st) => {
+      const prev = st.browserSnapshotCache[sessionId];
+      return {
+        browserSnapshotCache: {
+          ...st.browserSnapshotCache,
+          [sessionId]: {
+            debugState: patch.debugState !== undefined ? patch.debugState : prev?.debugState ?? null,
+            screenshotUrl:
+              patch.screenshotUrl !== undefined ? patch.screenshotUrl : prev?.screenshotUrl ?? null,
+            scrollPos: patch.scrollPos !== undefined ? patch.scrollPos : prev?.scrollPos ?? { x: 0, y: 0 },
+            manualUrl: patch.manualUrl !== undefined ? patch.manualUrl : prev?.manualUrl ?? "",
+            capturedAt: Date.now(),
+          },
+        },
+      };
+    });
+  },
+
+  markBrowserActivity: (sessionId) => {
+    if (!sessionId) return;
+    const st = get();
+    // 已在白名单里的会话无需红点（用户已经能看到它）
+    if (st.browserInspectorSessions.includes(sessionId)) return;
+    set({ browserActivityHint: { ...st.browserActivityHint, [sessionId]: Date.now() } });
+  },
+
+  clearBrowserActivity: (sessionId) => {
+    const st = get();
+    if (st.browserActivityHint[sessionId] === undefined) return;
+    const hint = { ...st.browserActivityHint };
+    delete hint[sessionId];
+    set({ browserActivityHint: hint });
+  },
+
+  reconcileBrowserInspectorSessions: (validIds) => {
+    const st = get();
+    const valid = new Set(validIds);
+    const sessions = st.browserInspectorSessions.filter((s) => valid.has(s));
+    if (sessions.length === st.browserInspectorSessions.length) return; // 无变化
+    const active =
+      st.browserInspectorActive && sessions.includes(st.browserInspectorActive)
+        ? st.browserInspectorActive
+        : sessions[0] ?? null;
+    set({ browserInspectorSessions: sessions, browserInspectorActive: active });
+    persistBrowserPanel({ ...readBrowserPanelState(get()), sessions, active });
+  },
+
+  /**
+   * @deprecated 兼容别名。旧语义 = 「设置内容分页 + 强制打开面板」，
+   * 现拆为「打开指定会话面板（需 sessionId）」与「纯分页切换」。
+   * 为不破坏既有调用点，这里退化为：打开当前会话的面板并切到指定分页。
+   */
+  setBrowserInspectorTab: (tab) => {
+    const st = get();
+    const target = st.browserInspectorActive || st.currentId || "";
+    if (target && target !== DRAFT_ID) {
+      st.openBrowserInspectorFor(target, tab);
+    } else {
+      st.setBrowserInspectorContentTab(tab);
+      set({ showBrowserInspector: true });
+    }
+  },
 
 
   async bootstrap() {
@@ -858,6 +1302,9 @@ export const useStore = create<Store>((set, get) => ({
       }));
       // 恢复各会话的运行状态（运行状态不持久化在前端，以数据库为准）
       void get().refreshRunStatus();
+      // 【2026-12-03】清洗持久化的浏览器调试 tab：剔除已删除/归档会话，
+      // 避免重启后点开一个指向不存在会话的 tab。
+      get().reconcileBrowserInspectorSessions(sessions.map((s) => s.id));
       // 恢复上次查看的会话；已被删除/归档则回落到列表第一个
       const lastId = localStorage.getItem(LAST_SESSION_KEY);
       const last = lastId ? sessions.find((s) => s.id === lastId) : null;
@@ -1132,7 +1579,10 @@ export const useStore = create<Store>((set, get) => ({
 
   async refreshSessions() {
     try {
-      set({ sessions: await ipc.listSessions() });
+      const sessions = await ipc.listSessions();
+      set({ sessions });
+      // 剔除已删除会话的浏览器调试 tab（防止 tab 指向已消失会话）
+      get().reconcileBrowserInspectorSessions(sessions.map((s) => s.id));
     } catch (e) {
       get().pushToast(String(e));
     }
@@ -1699,6 +2149,18 @@ export const useStore = create<Store>((set, get) => ({
 
   onToolPreparing(p) {
     const { sessionId, callId, toolName, messageId } = p;
+    // 【2026-12-03】浏览器后台活动红点：
+    // 复用既有 tool:preparing 事件判定，而不是后端新增 emit —— 该事件本就携带
+    // sessionId 与 toolName，条件完全够用，且避免动 Rust 侧事件契约。
+    // markBrowserActivity 内部会跳过已加入白名单的会话（用户已能看到它）。
+    if (typeof toolName === "string" && toolName.startsWith("browser_")) {
+      get().markBrowserActivity(sessionId);
+      // 【2026-12-03 新增】向面板发出「浏览器有新活动」的唤醒信号。
+      // 面板收到后**先自检轮询健康度**：健康则完全不动（保持 2.5s 节奏），
+      // 只有判定为停滞/卡死时才丢弃卡死的在飞请求并立即重拉。
+      // 这样既解决了「新一轮对话后界面不动」的问题，又不会干扰正常轮询。
+      get().wakeBrowserPanel(sessionId);
+    }
     set((st) => {
       const cur = st.activeStepMap[sessionId];
       return {
