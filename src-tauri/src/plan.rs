@@ -161,7 +161,7 @@ pub fn parse_frontmatter(content: &str) -> (PlanMeta, String) {
         return (meta, content.to_string());
     }
 
-    let rest = &trimmed[3..];
+    let rest = &trimmed[3..]; // ascii-safe: 已由 starts_with("---") 前缀判定,3 字节 == 3 字符
     if let Some(end_idx) = rest.find("\n---") {
         let yaml_str = &rest[..end_idx];
         let body = rest[end_idx + 4..].trim_start_matches('\r').trim_start_matches('\n');
@@ -1503,7 +1503,7 @@ fn read_plan_files(dir: &Path) -> Vec<(PathBuf, PlanMeta, String)> {
 fn file_name_slug(stem: &str) -> &str {
     let b = stem.as_bytes();
     if b.len() > 9 && b[..8].iter().all(|c| c.is_ascii_digit()) && b[8] == b'-' {
-        &stem[9..]
+        &stem[9..] // ascii-safe: 已字节校验前 8 位为数字且第 9 字节为 '-'
     } else {
         stem
     }
@@ -1516,7 +1516,9 @@ fn event_date8(created_at: &str) -> Option<String> {
         return Some(dt.with_timezone(&Utc).format("%Y%m%d").to_string());
     }
     if s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
-        let digits = s[..10].replace('-', "");
+        // 注意：字节校验通过不代表 10 落在字符边界上（如 "2026年12月" 之类混入多字节字符）。
+        // 用 clip_head 保证安全；对合法日期输入返回结果与原 &s[..10] 完全一致。
+        let digits = crate::text::clip_head(s, 10).0.replace('-', "");
         if digits.len() == 8 && digits.bytes().all(|c| c.is_ascii_digit()) {
             return Some(digits);
         }

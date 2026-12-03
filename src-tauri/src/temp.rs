@@ -386,7 +386,7 @@ pub fn alloc(data_dir: &Path, project: &Project, links: &[ProjectLink]) -> Resul
     let base = data_dir.join("temp-project");
     let code = loop {
         let u = uuid::Uuid::new_v4().simple().to_string();
-        let c = u[..12].to_string();
+        let c = u[..12].to_string(); // ascii-safe: uuid simple 形式，恒 ASCII
         if !base.join(&c).exists() {
             break c;
         }

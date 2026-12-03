@@ -4967,14 +4967,14 @@ fn get_token_stats_from_daily(
     if let Some(sd) = start_date {
         let trimmed = sd.trim();
         if !trimmed.is_empty() {
-            let d = if trimmed.len() >= 10 { &trimmed[..10] } else { trimmed };
+            let d = crate::text::clip_head(trimmed, 10).0;
             date_conditions.push(format!("d.date >= '{d}'"));
         }
     }
     if let Some(ed) = end_date {
         let trimmed = ed.trim();
         if !trimmed.is_empty() {
-            let d = if trimmed.len() >= 10 { &trimmed[..10] } else { trimmed };
+            let d = crate::text::clip_head(trimmed, 10).0;
             date_conditions.push(format!("d.date <= '{d}'"));
         }
     }
@@ -5298,14 +5298,14 @@ fn get_token_stats_from_messages(
     if let Some(sd) = start_date {
         let trimmed = sd.trim();
         if !trimmed.is_empty() {
-            let d = if trimmed.len() >= 10 { &trimmed[..10] } else { trimmed };
+            let d = crate::text::clip_head(trimmed, 10).0;
             date_conditions.push(format!("substr(m.created_at, 1, 10) >= '{d}'"));
         }
     }
     if let Some(ed) = end_date {
         let trimmed = ed.trim();
         if !trimmed.is_empty() {
-            let d = if trimmed.len() >= 10 { &trimmed[..10] } else { trimmed };
+            let d = crate::text::clip_head(trimmed, 10).0;
             date_conditions.push(format!("substr(m.created_at, 1, 10) <= '{d}'"));
         }
     }
@@ -6912,7 +6912,7 @@ pub fn query_tool_logs(conn: &Connection, filter: &ToolLogFilter) -> Result<Tool
     if let Some(ref start_date) = filter.start_date {
         let trimmed = start_date.trim();
         if !trimmed.is_empty() {
-            let date_part = if trimmed.len() >= 10 { &trimmed[..10] } else { trimmed };
+            let date_part = crate::text::clip_head(trimmed, 10).0;
             params.push(rusqlite::types::Value::Text(date_part.to_string()));
             where_clauses.push(format!("substr(u.created_at, 1, 10) >= ?{}", params.len()));
         }
@@ -6921,7 +6921,7 @@ pub fn query_tool_logs(conn: &Connection, filter: &ToolLogFilter) -> Result<Tool
     if let Some(ref end_date) = filter.end_date {
         let trimmed = end_date.trim();
         if !trimmed.is_empty() {
-            let date_part = if trimmed.len() >= 10 { &trimmed[..10] } else { trimmed };
+            let date_part = crate::text::clip_head(trimmed, 10).0;
             params.push(rusqlite::types::Value::Text(date_part.to_string()));
             where_clauses.push(format!("substr(u.created_at, 1, 10) <= ?{}", params.len()));
         }
@@ -7022,7 +7022,7 @@ pub fn query_tool_logs(conn: &Connection, filter: &ToolLogFilter) -> Result<Tool
     if let Some(ref start_date) = filter.start_date {
         let trimmed = start_date.trim();
         if !trimmed.is_empty() {
-            let date_part = if trimmed.len() >= 10 { &trimmed[..10] } else { trimmed };
+            let date_part = crate::text::clip_head(trimmed, 10).0;
             top_params.push(rusqlite::types::Value::Text(date_part.to_string()));
             top_where.push(format!("substr(te.created_at, 1, 10) >= ?{}", top_params.len()));
         }
@@ -7030,7 +7030,7 @@ pub fn query_tool_logs(conn: &Connection, filter: &ToolLogFilter) -> Result<Tool
     if let Some(ref end_date) = filter.end_date {
         let trimmed = end_date.trim();
         if !trimmed.is_empty() {
-            let date_part = if trimmed.len() >= 10 { &trimmed[..10] } else { trimmed };
+            let date_part = crate::text::clip_head(trimmed, 10).0;
             top_params.push(rusqlite::types::Value::Text(date_part.to_string()));
             top_where.push(format!("substr(te.created_at, 1, 10) <= ?{}", top_params.len()));
         }
@@ -7276,9 +7276,10 @@ pub fn save_llm_request_trace(
                     *msgs = kept;
                 }
             }
-            serde_json::to_string(&val).unwrap_or_else(|_| payload_json[..8192].to_string())
+            let clipped = crate::text::clip_head_bytes(payload_json, 8192).0;
+            serde_json::to_string(&val).unwrap_or_else(|_| clipped.to_string())
         } else {
-            payload_json[..8192].to_string()
+            crate::text::clip_head_bytes(payload_json, 8192).0.to_string()
         }
     } else {
         payload_json.to_string()

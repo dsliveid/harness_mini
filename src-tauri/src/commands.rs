@@ -1103,7 +1103,7 @@ pub async fn save_attachment(
 
     let id = uuid::Uuid::new_v4().to_string();
     let safe_base_name = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-    let target_filename = format!("{}_{}", &id[..8], safe_base_name);
+    let target_filename = format!("{}_{}", &id[..8], safe_base_name); // ascii-safe: id 为 uuid，恒 ASCII
     let target_path = attach_dir.join(&target_filename);
 
     let size = if let Some(b64) = base64_data {
@@ -2986,7 +2986,7 @@ pub async fn read_file_base64_inner(state: Option<&crate::AppState>, path: &str)
 
     // 3. 针对 Windows 驱动器路径前有多余斜杠的处理，如 /D:/xxx -> D:/xxx
     if clean.starts_with('/') && clean.len() >= 3 && clean.chars().nth(2) == Some(':') {
-        clean = clean[1..].to_string();
+        clean = clean[1..].to_string(); // ascii-safe: 上面已用 chars().nth(2)==Some(':') 判定,首字符 '/' 占 1 字节
     }
 
     let file_path = PathBuf::from(&clean);
@@ -4627,7 +4627,7 @@ pub async fn query_tool_logs(
         if let Some(ref sd) = filter.start_date {
             let trimmed = sd.trim();
             if !trimmed.is_empty() {
-                let d = if trimmed.len() >= 10 { &trimmed[..10] } else { trimmed };
+                let d = crate::text::clip_head(trimmed, 10).0;
                 sql.push_str(&format!(" AND substr(COALESCE(last_message_at, created_at), 1, 10) >= '{d}'"));
             }
         }

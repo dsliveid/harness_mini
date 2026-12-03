@@ -13,7 +13,7 @@ impl ZoneResolver {
         if norm.len() >= 3 && norm.starts_with('/') && norm.chars().nth(2) == Some('/') {
             let drive = norm.chars().nth(1).unwrap();
             if drive.is_ascii_alphabetic() {
-                return format!("{}:/{}", drive.to_ascii_uppercase(), &norm[3..]);
+                return format!("{}:/{}", drive.to_ascii_uppercase(), &norm[3..]); // ascii-safe: norm 已规范化为盘符形式,前 3 字节为 "X:\"
             }
         }
         norm

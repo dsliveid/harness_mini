@@ -76,4 +76,144 @@ mod tests {
             }
         }
     }
+
+    /// 结构性守卫（2026-12-03 事故后补强）：全库禁止「字面量数字的字节切片」。
+    ///
+    /// 这是本项目**第三次**踩同一个根因：
+    /// - 2026-11-06 `memory.rs:180` `&trimmed[byte_start..]`（字符序号当字节偏移）
+    /// - 2026-12-02 `ingress_normalizer.rs:103` `&raw[..11000]`
+    /// - 2026-12-03 `browser/batch.rs:1843` `&sample[..60]` ← 前两次修复时的扫描盲区
+    ///
+    /// 前两次的守卫只检查单个文件、且只匹配 `char_indices()` 写法，
+    /// 因此漏掉了 `&s[..60]` 这种直接字面量切片。本条改为**递归扫描整个 src 目录**。
+    ///
+    /// 允许的例外（不产生 panic）：
+    /// - 字节数组切片（`&buf[..n]` / `&bytes[..4]`），它们不是 `str`；
+    /// - `find()` / `regex` 返回值作边界（天然落在字符边界）；
+    /// - 经过 `is_char_boundary` 校准后的变量边界。
+    ///
+    /// 因此本测试只针对**字面量数字**（`[..60]`、`[..80]`、`[..10]`）报警。
+    #[test]
+    fn no_literal_byte_slicing_on_str_across_crate() {
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders: Vec<String> = Vec::new();
+        collect_literal_slice_offenders(&src_root, &mut offenders);
+
+        assert!(
+            offenders.is_empty(),
+            "检测到潜在的字面量字节切片（应用 crate::text::clip_head 替代，否则中文/emoji 会 panic）:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// 递归扫描，收集 `&<expr>[..<数字>]` / `&<expr>[<数字>..]` 形式的行。
+    ///
+    /// 用 `str::find` 而非正则，避免引入依赖；规则刻意收窄以减少误报。
+    fn collect_literal_slice_offenders(dir: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_literal_slice_offenders(&path, out);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            // 跳过本文件自身（其中含用于说明的反面示例字符串）
+            if path.file_name().and_then(|n| n.to_str()) == Some("mod.rs")
+                && path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("text")
+            {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else { continue };
+
+            for (lineno, line) in content.lines().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with("//") || code.starts_with("*") || code.starts_with("/*") {
+                    continue;
+                }
+                // 只看字符串切片形式：`[..数字]` 或 `[数字..]`
+                if !(code.contains("[..") || code.contains("..]")) {
+                    continue;
+                }
+                if !has_literal_slice(code) {
+                    continue;
+                }
+                // 排除字节数组：`buf` / `bytes` / `check_buf` 等已知非 str 变量；
+                // 以及 `.as_bytes()` 派生的单字母变量（如 `let b = stem.as_bytes();` 后的 `b[..8]`）。
+                if code.contains("buf[") || code.contains("bytes[") || code.contains("_buf[") {
+                    continue;
+                }
+                if is_as_bytes_derived(code, &content, lineno) {
+                    continue;
+                }
+                // 显式豁免：行内标注 `// ascii-safe:` 可跳过。
+                // 仅用于**已证明**为纯 ASCII 的不变式（hash_hex / uuid / 日期数字 / 驱动器盘符），
+                // 这类字符串字节数恒等于字符数，字面量切片不可能落在字符中间。
+                // ⚠️ 豁免必须写理由；对用户可控内容一律不许豁免。
+                if line.contains("ascii-safe:") {
+                    continue;
+                }
+                out.push(format!("{}:{}: {}", path.display(), lineno + 1, code));
+            }
+        }
+    }
+
+    /// 判断该行的切片目标是否来自 `.as_bytes()` 派生的局部变量。
+    ///
+    /// 形如：
+    /// ```ignore
+    /// let b = stem.as_bytes();
+    /// if b.len() > 9 && b[..8].iter().all(...) { ... }
+    /// ```
+    /// 这里 `b[..8]` 是字节数组切片，不存在字符边界问题。
+    /// 扫描范围限定在本行及前 5 行内出现的 `let <ident> = ....as_bytes()`。
+    fn is_as_bytes_derived(code: &str, whole: &str, lineno: usize) -> bool {
+        let lines: Vec<&str> = whole.lines().collect();
+        let start = lineno.saturating_sub(5);
+        let window = &lines[start..=lineno.min(lines.len() - 1)];
+        for wline in window {
+            let w = wline.trim();
+            let Some(rest) = w.strip_prefix("let ") else { continue };
+            let Some(eq) = rest.find('=') else { continue };
+            let lhs = rest[..eq].trim();
+            // 只处理形如 `let b` / `let mut b` 的简单标识符
+            let ident = lhs.strip_prefix("mut ").unwrap_or(lhs);
+            if ident.is_empty() || !ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            if !rest[eq + 1..].contains(".as_bytes()") {
+                continue;
+            }
+            // 本行是否真的对该变量做切片
+            if code.contains(&format!("{ident}[")) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 判断一行里是否出现 `[..数字]` 或 `[数字..]`。
+    fn has_literal_slice(code: &str) -> bool {
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'[' {
+                let rest = &code[i + 1..];
+                // 形态一：[..数字]
+                if let Some(after) = rest.strip_prefix("..") {
+                    if after.starts_with(|c: char| c.is_ascii_digit()) {
+                        return true;
+                    }
+                }
+                // 形态二：[数字..]
+                if rest.starts_with(|c: char| c.is_ascii_digit()) && rest.contains("..]") {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
 }

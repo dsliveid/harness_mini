@@ -79,7 +79,7 @@ pub fn parse_frontmatter(content: &str) -> (DigestMeta, String) {
         return (meta, content.to_string());
     }
 
-    let rest = &trimmed[3..];
+    let rest = &trimmed[3..]; // ascii-safe: 已由 starts_with("---") 前缀判定,3 字节 == 3 字符
     if let Some(end_idx) = rest.find("\n---") {
         let yaml_str = &rest[..end_idx];
         let body = rest[end_idx + 4..].trim_start_matches('\r').trim_start_matches('\n');

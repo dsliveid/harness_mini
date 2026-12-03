@@ -25,11 +25,11 @@ impl ArtifactManager {
 
         // 1. 计算 SHA-256 内容寻址哈希
         let hash_hex = format!("{:x}", Sha256::digest(bytes));
-        let short_hash = if hash_hex.len() >= 12 { &hash_hex[..12] } else { &hash_hex };
+        let short_hash = if hash_hex.len() >= 12 { &hash_hex[..12] } else { &hash_hex }; // ascii-safe: sha256 hex，恒 ASCII
 
         // 2. 规范物理存储拓扑 (会话隔离域，不污染工作区)
         let artifacts_root = data_dir.join("sessions").join(session_id).join("artifacts");
-        let sub_dir_name = if hash_hex.len() >= 2 { &hash_hex[..2] } else { "00" };
+        let sub_dir_name = if hash_hex.len() >= 2 { &hash_hex[..2] } else { "00" }; // ascii-safe: sha256 hex，恒 ASCII
         let blob_dir = artifacts_root.join("blobs").join(sub_dir_name);
         let thumb_dir = artifacts_root.join("thumbs").join(sub_dir_name);
 
@@ -129,7 +129,7 @@ impl ArtifactManager {
                 let _ = tokio::fs::remove_file(&old_blob).await;
                 if let Some(stem) = old_blob.file_stem().and_then(|s| s.to_str()) {
                     if stem.len() >= 2 {
-                        let thumb_dir = artifacts_root.join("thumbs").join(&stem[..2]);
+                        let thumb_dir = artifacts_root.join("thumbs").join(&stem[..2]); // ascii-safe: stem 来自 sha256 hash
                         for thumb_ext in ["png", "jpg"] {
                             let _ = tokio::fs::remove_file(thumb_dir.join(format!("{stem}.{thumb_ext}"))).await;
                         }

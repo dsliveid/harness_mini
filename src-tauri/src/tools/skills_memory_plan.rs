@@ -372,7 +372,7 @@ pub(crate) async fn generate_image_tool(args: &Value, ctx: &ToolCtx) -> Result<S
         let folder = data_dir.join("generated_images").join(session_id);
         let ext = "png";
         let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-        let rand_id = &uuid::Uuid::new_v4().to_string()[..6];
+        let rand_id = &uuid::Uuid::new_v4().to_string()[..6]; // ascii-safe: uuid 字符串，恒 ASCII
         folder.join(format!("img_{timestamp}_{rand_id}.{ext}"))
     };
 

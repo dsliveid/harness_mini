@@ -1840,7 +1840,9 @@ async fn diagnose_selector_timeout(session: &BrowserSession, target: &str) -> St
                              ▸ 这些元素本身不可见（可能用 transform/虚拟滚动渲染），但其父容器可见。\n\
                              ▸ 建议：① 用 `probe_options` 读取该下拉（宽松模式可读到选项文本）；\n\
                              ▸      ② 或直接 `click` 包含目标文本的父容器内元素，不要用宽泛类名选择器",
-                            if sample.len() > 60 { &sample[..60] } else { sample }
+                            // DOM sample_text 含中文/emoji，必须按字符边界截断，
+                            // 禁止 &sample[..60]（2026-12-03 事故：'）' 占 3 字节，切 60 落在字符内部 panic）
+                            crate::text::clip_head(sample, 60).0
                         ))
                     })
                     .unwrap_or_default();

@@ -419,7 +419,7 @@ impl CdpClient {
             .values()
             .take(sample)
             .map(|(url, method)| {
-                let short = if url.len() > 80 { &url[..80] } else { url.as_str() };
+                let short = crate::text::clip_head(url, 80).0;
                 format!("{method} {short}")
             })
             .collect();
