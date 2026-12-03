@@ -232,7 +232,7 @@ flowchart TD
 | `ELEMENT_NOT_FOUND` | 选择器无匹配 | 依据 `candidates` 修正 target |
 | `ELEMENT_NOT_VISIBLE` | 存在但不可见/尺寸为零 | 先 `scroll` 或 `wait_for_selector` |
 | `TIMEOUT` | 等待类 op 超时 | 加长 `timeout_ms` 或改断言条件 |
-| `AUTH_REQUIRED` | 页面处于未登录态 | 读取 `.harness/login_sop.md` 编排登录 batch |
+| `AUTH_REQUIRED` | 页面处于未登录态 | 先 `load_browser_flow(flow="login")` 回放已固化登录流程；未命中再正常探查 |
 | `ASSERT_FAILED` | 断言不成立 | 检查实际操作是否生效 |
 | `SECRET_MISSING` | `${secret:KEY}` 解析失败 | 提示用户录入凭据 |
 | `CIRCUIT_BREAKER` | 连续失败达阈值熔断 | 停止重试，转人工 |
@@ -450,14 +450,24 @@ el.dispatchEvent(new Event('blur',   { bubbles: true, composed: true })); // 触
   "code": "AUTH_REQUIRED",
   "reason": "login_form_detected",
   "current_url": "http://localhost:8080/#/login",
-  "sop_path": ".harness/login_sop.md",
-  "hint": "请读取 sop_path 获取本系统登录流程，然后用 browser_batch 一次性完成登录。"
+  "sop_path": null,
+  "hint": "请先调 load_browser_flow(flow=\"login\") 回放已固化登录流程；未命中再正常探查控件。"
 }
 ```
 
 例外：当批次自身的 `steps` 明确包含登录动作（首个 op 为 `fill`/`wait_for_selector` 且目标位于登录表单）时，不触发门禁，避免自锁。
 
-### 9.2 `.harness/login_sop.md` 格式
+### 9.2 ~~`.harness/login_sop.md` 格式~~（已废弃，2026-12-03 删除）
+
+> 🚫 **本节已作废，请勿据此实现或验收。**
+> `.harness/login_sop.md` 与 `login_sop.rs` 已于 2026-12-03 整体删除，原因：
+> `auth_required_message` 在生产链路上零调用（死代码）、模板内容错误（教 `wait_for_url` 断言，
+> 而 SPA 登录后 URL 恒定不变，断言永远超时）。
+> 登录流程知识现由流程库的 `login.md`（app 维度，真实跑通验证）承载，
+> 凭据由 `browser_set_secret` + `${secret:KEY}` 闭环。
+> **现行权威规范见** `docs/BROWSER_FLOW_RECORDING_SPEC.md` §4.4 / §6。
+
+<!-- 以下为历史内容，仅作背景保留 -->
 
 首次触发 `AUTH_REQUIRED` 时自动落模板（若不存在）：
 

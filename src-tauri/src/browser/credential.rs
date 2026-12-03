@@ -65,15 +65,41 @@ fn ensure_gitignore(workspace: &Path) {
 }
 
 /// 按 key 读取明文密码（仅在内存中使用，调用方严禁回显）
+///
+/// **回退链（多 app 共存时的向后兼容）**：
+/// 1. 原样精确命中（如 `harness_go.ADMIN_PWD`）
+/// 2. 若 key 不含 `.`，再尝试「任意 app 前缀匹配」——即找唯一一个以
+///    `.<key>` 结尾的条目（如裸 `ADMIN_PWD` → 命中 `harness_go.ADMIN_PWD`）。
+///    仅当**恰好一个**候选时采用，多个候选则视为歧义拒绝，避免把 A 系统
+///    的口令填到 B 系统上。
 pub fn load_secret(workspace: &Path, master_key: &[u8; 32], key: &str) -> Result<Option<String>, String> {
     let store = load_store(workspace)?;
-    match store.entries.get(key) {
-        Some(cipher) => {
-            let plain = secrets::decrypt(master_key, cipher)?;
-            Ok(Some(plain))
-        }
-        None => Ok(None),
+    let k = key.trim();
+    if let Some(cipher) = store.entries.get(k) {
+        let plain = secrets::decrypt(master_key, cipher)?;
+        return Ok(Some(plain));
     }
+    if !k.contains('.') {
+        let suffix = format!(".{k}");
+        let hits: Vec<&String> = store
+            .entries
+            .keys()
+            .filter(|existing| existing.ends_with(&suffix))
+            .collect();
+        if hits.len() == 1 {
+            if let Some(cipher) = store.entries.get(hits[0]) {
+                let plain = secrets::decrypt(master_key, cipher)?;
+                return Ok(Some(plain));
+            }
+        }
+        if hits.len() > 1 {
+            return Err(format!(
+                "凭据 key `{k}` 存在多个 app 前缀候选（{}），请显式写成 `<app>.{k}` 以消歧",
+                hits.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("、")
+            ));
+        }
+    }
+    Ok(None)
 }
 
 /// 写入或更新一个凭据（加密后落盘）
@@ -151,6 +177,38 @@ mod tests {
         let ws = temp_ws("missing");
         let key = [1u8; 32];
         assert_eq!(load_secret(&ws, &key, "nope").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// 多 app 共存：裸 KEY 能唯一回退到 <app>.<KEY>，多候选时必须报歧义
+    #[test]
+    fn test_bare_key_falls_back_to_app_prefixed() {
+        let ws = temp_ws("appprefix");
+        let mk = [9u8; 32];
+
+        // 只有一个 app 前缀 → 裸 KEY 可唯一命中
+        save_secret(&ws, &mk, "harness_go.ADMIN_PWD", "pw1").unwrap();
+        assert_eq!(
+            load_secret(&ws, &mk, "ADMIN_PWD").unwrap(),
+            Some("pw1".to_string()),
+            "裸 KEY 应唯一回退到 harness_go.ADMIN_PWD"
+        );
+        // 精确命中优先
+        assert_eq!(
+            load_secret(&ws, &mk, "harness_go.ADMIN_PWD").unwrap(),
+            Some("pw1".to_string())
+        );
+
+        // 再加入第二个 app 的同一 KEY → 裸 KEY 变歧义，必须报错而不是乱填
+        save_secret(&ws, &mk, "clientA.ADMIN_PWD", "pw2").unwrap();
+        let err = load_secret(&ws, &mk, "ADMIN_PWD").unwrap_err();
+        assert!(err.contains("请显式写成"), "实际错误: {err}");
+        // 显式指定仍然正常
+        assert_eq!(
+            load_secret(&ws, &mk, "clientA.ADMIN_PWD").unwrap(),
+            Some("pw2".to_string())
+        );
+
         let _ = std::fs::remove_dir_all(&ws);
     }
 

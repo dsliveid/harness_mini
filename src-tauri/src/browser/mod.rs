@@ -8,7 +8,6 @@ pub mod flows;
 pub mod focus;
 pub mod fs_probe;
 pub mod journal;
-pub mod login_sop;
 pub mod perceive;
 pub mod session;
 pub mod snapshot;
@@ -582,13 +581,13 @@ pub async fn browser_close(ctx: &ToolCtx) -> Result<String, String> {
 
 // ---------------- 调试流程固化工具（flows） ----------------
 
-/// 解析 host：显式入参 > 当前活动会话的页面 URL。
+/// 解析当前 host（origin）：显式入参 > 当前活动会话的页面 URL。
 ///
-/// 之所以允许从会话自动派生：Agent 绝大多数时候只记得「我现在在这个站点上」，
-/// 让它每次手填 `127.0.0.1:8080` 既啰嗦又易错。
-async fn resolve_flow_host(ctx: &ToolCtx, explicit: Option<&str>) -> Result<String, String> {
+/// host **不再是一级维度**，只作为该 app 已验证的访问地址记录进 `origins`，
+/// 并在回放前做反向校验。因此这里取不到 host 也不再是致命错误（记为未知）。
+async fn resolve_flow_origin(ctx: &ToolCtx, explicit: Option<&str>) -> Option<String> {
     if let Some(h) = explicit.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        return flows::sanitize_host(h);
+        return flows::sanitize_host(h).ok();
     }
     let session_key = get_session_key(ctx);
     let session = global_browser_manager().get(&session_key).await;
@@ -596,11 +595,106 @@ async fn resolve_flow_host(ctx: &ToolCtx, explicit: Option<&str>) -> Result<Stri
         if let Ok(url) = session.current_url().await {
             let host = flows::host_from_url(&url);
             if !host.is_empty() {
-                return Ok(host);
+                return Some(host);
             }
         }
     }
-    Err("无法确定目标站点：当前没有活动的浏览器会话，请显式传参 `host`（如 \"127.0.0.1:8080\"）".into())
+    None
+}
+
+/// app 解析结果
+struct FlowApp {
+    /// app 目录名（slug）
+    name: String,
+    /// 项目绝对路径（唯一键，可为空）
+    path: String,
+    /// 可供 Agent 指定的候选（当前项目 + 关联项目）
+    candidates: Vec<String>,
+}
+
+/// 解析目标 app。
+///
+/// 规则（用户 2026-12-03 明确）：
+/// 1. **默认 app = 当前主对话所属项目的 app**（取项目目录名）；
+/// 2. 用户/Agent 显式指定其他 app 或关联项目时，落到该 app；
+/// 3. 不同 app 的 host 允许重复，**不做任何跨 app 反查**，因此这里不读 host。
+fn resolve_flow_app(ctx: &ToolCtx, explicit: Option<&str>) -> Result<FlowApp, String> {
+    // 默认 app 候选：当前会话项目的 name/path
+    let mut default_name: Option<String> = None;
+    let mut default_path = String::new();
+    let mut candidates: Vec<String> = Vec::new();
+
+    if let Some(host) = ctx.host.as_ref() {
+        let state = host.app.state::<crate::AppState>();
+        let db = state.db.lock();
+        if let Ok(Some(session)) = crate::store::get_session(&db, &host.session_id) {
+            if let Some(pid) = session.project_id.as_deref() {
+                if let Ok(Some(project)) = crate::store::get_project(&db, pid) {
+                    // 项目路径优先：app 的唯一键与目录名都从它派生
+                    let p = project.path.clone().unwrap_or_default();
+                    if !p.trim().is_empty() {
+                        if let Some(name) = flows::app_name_from_path(std::path::Path::new(&p)) {
+                            default_name = Some(name);
+                        }
+                        default_path = p.clone();
+                    } else if !project.name.trim().is_empty() {
+                        default_name = flows::sanitize_app_name(&project.name).ok();
+                    }
+                    if let Some(n) = default_name.clone() {
+                        candidates.push(n);
+                    }
+                }
+                // 关联项目同样可作为显式 app 目标（用户要求支持）
+                if let Ok(links) = crate::store::list_project_links(&db, pid) {
+                    for l in links {
+                        if let Some(name) = flows::app_name_from_path(std::path::Path::new(&l.path)) {
+                            if !candidates.contains(&name) {
+                                candidates.push(name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 显式指定：先尝试在候选（项目 + 关联项目）中匹配，未命中则按名字直接用
+    if let Some(raw) = explicit.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let clean = flows::sanitize_app_name(raw)?;
+        // 若指定的是当前项目名或关联项目名，沿用其项目路径作为唯一键
+        let path = if default_name.as_deref() == Some(clean.as_str()) {
+            default_path.clone()
+        } else {
+            String::new()
+        };
+        return Ok(FlowApp {
+            name: clean,
+            path,
+            candidates,
+        });
+    }
+
+    // 默认：当前项目
+    if let Some(name) = default_name {
+        return Ok(FlowApp {
+            name,
+            path: default_path,
+            candidates,
+        });
+    }
+
+    // 会话未绑定项目：退化为工作区目录名
+    let name = flows::app_name_from_path(&ctx.workspace).ok_or_else(|| {
+        "无法确定目标 app：当前会话未绑定项目，且工作区目录名无法派生出合法 app 名。请显式传 `app`（如 \"harness_go-web\"）".to_string()
+    })?;
+    if !candidates.contains(&name) {
+        candidates.push(name.clone());
+    }
+    Ok(FlowApp {
+        name,
+        path: ctx.workspace.to_string_lossy().to_string(),
+        candidates,
+    })
 }
 
 pub async fn save_browser_flow(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
@@ -620,7 +714,10 @@ pub async fn save_browser_flow(args: &Value, ctx: &ToolCtx) -> Result<String, St
         return Err("`steps` 不能为空数组".into());
     }
 
-    let host = resolve_flow_host(ctx, args.get("host").and_then(|v| v.as_str())).await?;
+    let app = resolve_flow_app(ctx, args.get("app").and_then(|v| v.as_str()))?;
+    let origin = resolve_flow_origin(ctx, args.get("host").and_then(|v| v.as_str()))
+        .await
+        .unwrap_or_default();
 
     let pitfalls: Vec<String> = args
         .get("pitfalls")
@@ -634,8 +731,10 @@ pub async fn save_browser_flow(args: &Value, ctx: &ToolCtx) -> Result<String, St
 
     let info = flows::save_flow(
         &ctx.workspace,
-        &host,
+        &app.name,
+        &app.path,
         flow,
+        &origin,
         args.get("goal").and_then(|v| v.as_str()).unwrap_or(""),
         args.get("url").and_then(|v| v.as_str()).unwrap_or(""),
         steps_val,
@@ -646,15 +745,24 @@ pub async fn save_browser_flow(args: &Value, ctx: &ToolCtx) -> Result<String, St
     .await?;
 
     let mut out = format!(
-        "### 调试流程已{}：`{}` @ `{}`\n\
+        "### 调试流程已{}：`{}` @ app `{}`\n\
          - **落盘路径**: `{}`\n\
+         - **本次访问地址**: {}\n\
+         - **已登记地址**: {}\n\
          - **步骤数**: {}\n\
          - **累计成功次数**: {}\n\
-         > 下次调试同一模块，先调 `load_browser_flow(flow=\"{}\")` 取回步骤直接回放，无需再探查控件类型。",
+         > 下次调试同一模块，先调 `load_browser_flow(flow=\"{}\")` 取回步骤直接回放，无需再探查控件类型。\n\
+         > 同一 app 无论用哪个地址访问，都只有这一份流程文件（地址只记入 origins，不参与存储）。",
         if info.created { "创建" } else { "更新" },
         info.flow,
-        info.host,
+        info.app,
         info.rel_path,
+        if info.origin.is_empty() { "-（未取到，未记录）" } else { &info.origin },
+        if info.origins.is_empty() {
+            "-".to_string()
+        } else {
+            info.origins.join("、")
+        },
         info.steps_count,
         info.success_count,
         info.flow
@@ -670,55 +778,105 @@ pub async fn save_browser_flow(args: &Value, ctx: &ToolCtx) -> Result<String, St
 
 pub async fn load_browser_flow(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
     let flow = args.get("flow").and_then(|v| v.as_str());
-    let host = resolve_flow_host(ctx, args.get("host").and_then(|v| v.as_str())).await?;
+    let app = resolve_flow_app(ctx, args.get("app").and_then(|v| v.as_str()))?;
 
     let Some(flow) = flow.filter(|s| !s.trim().is_empty()) else {
         // 未指定 flow 时降级为索引，避免 Agent 靠猜名字
-        let index = flows::list_flows(&ctx.workspace, Some(&host)).await?;
-        return Ok(format!("（未指定 flow，返回站点 `{host}` 的流程索引）\n\n{index}"));
+        let index = flows::list_flows(&ctx.workspace, Some(&app.name)).await?;
+        return Ok(format!(
+            "（未指定 flow，返回当前 app `{}` 的流程索引）\n\n{index}",
+            app.name
+        ));
     };
 
-    let (meta, content) = flows::read_flow(&ctx.workspace, &host, flow).await?;
-    let replay = flows::extract_steps_json(&content).unwrap_or_else(|| "{}".to_string());
+    let (meta, content) = flows::read_flow(&ctx.workspace, &app.name, flow).await?;
 
-    Ok(format!(
-        "### 已载入调试流程：`{}` @ `{}`\n\
-         - **目标**: {}\n\
-         - **入口 URL**: {}\n\
-         - **步骤数**: {} · **累计成功**: {} 次 · **更新于**: {}\n\n\
-         ⚠️ 下方 `steps` 为**已验证跑通过的历史序列**，请先按原样用 `browser_batch` 回放；\
-         若站点已改版导致某步失效，再针对失败步局部修正，**不要整体推倒重探**。\n\n\
-         ```json\n{replay}\n```\n\n\
-         ### 关键避坑\n{}\n\n\
-         ---\n以下是完整流程文档（含选择器备忘）：\n\n{}",
-        meta.flow,
-        meta.host,
-        if meta.goal.is_empty() { "-" } else { &meta.goal },
-        if meta.url.is_empty() { "-" } else { &meta.url },
-        meta.steps_count,
-        meta.success_count,
-        if meta.updated_at.is_empty() { "-" } else { &meta.updated_at },
-        if meta.pitfalls.is_empty() {
-            "（暂无记录）".to_string()
-        } else {
-            meta.pitfalls
-                .iter()
-                .map(|p| format!("- {}", p))
-                .collect::<Vec<_>>()
-                .join("\n")
-        },
-        content
+    // 反向校验：当前页面 host 不在该 flow 已验证的 origins 内时，提示风险但不阻断
+    // （同 app 换地址访问是合法场景，只需让 Agent 知道可能因选择器差异而失败）
+    let current_origin = resolve_flow_origin(ctx, args.get("host").and_then(|v| v.as_str())).await;
+    let origin_warning = match current_origin.as_deref() {
+        Some(h) if !meta.origins.is_empty() && !flows::origin_is_known(&meta.origins, h) => {
+            format!(
+                "\n> ⚠️ **地址未登记**：该流程来自 app `{}`，但当前页面地址 `{h}` 不在已验证列表（{}）内。\n\
+                 > 同 app 换地址时选择器通常一致，但仍建议先用少量步骤试跑，失败再局部修正。\n",
+                meta.app,
+                meta.origins.join("、")
+            )
+        }
+        _ => String::new(),
+    };
+
+    // 返回体组装交给纯函数 render_load_response（体积契约由单测守护）
+    Ok(flows::render_load_response(
+        &meta,
+        &content,
+        &app.name,
+        &origin_warning,
     ))
 }
 
 pub async fn list_browser_flows(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
-    let explicit = args.get("host").and_then(|v| v.as_str());
-    // 列表工具不强制要求活动会话：无会话时降级为「列出全部站点」
-    let host = match resolve_flow_host(ctx, explicit).await {
-        Ok(h) => Some(h),
-        Err(_) => None,
+    // 默认只看当前 app（用户明确：只在当前项目对应 app 内读写，无需在意其他 app）
+    // 显式传 all=true 时才列全部（供人工总览）
+    let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+    if all {
+        return flows::list_flows(&ctx.workspace, None).await;
+    }
+    let app = resolve_flow_app(ctx, args.get("app").and_then(|v| v.as_str()))?;
+    flows::list_flows(&ctx.workspace, Some(&app.name)).await
+}
+
+/// 加密写入浏览器凭据（`${secret:KEY}` 背后的值）
+///
+/// 缺口背景：`credential::save_secret` 此前无任何生产调用点，`${secret:}` 链路是断的
+/// ——文档与告警都推荐使用占位符，但 Agent 无处写入实际口令。
+pub async fn browser_set_secret(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
+    let key = args
+        .get("key")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少必需参数 `key`（如 ADMIN_PWD 或 harness_go.ADMIN_PWD）".to_string())?;
+    let value = args
+        .get("value")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "缺少必需参数 `value`（明文只在内存中短暂存在，加密后立即落盘）".to_string())?;
+    if value.is_empty() {
+        return Err("`value` 不能为空字符串".to_string());
+    }
+
+    // 推荐 <app>.<KEY> 命名以避免多 app 撞车；未带前缀时按 app 自动补全
+    let app = resolve_flow_app(ctx, args.get("app").and_then(|v| v.as_str()))?;
+    let final_key = if key.contains('.') {
+        key.to_string()
+    } else {
+        format!("{}.{key}", app.name)
     };
-    flows::list_flows(&ctx.workspace, host.as_deref()).await
+
+    let master_key: [u8; 32] = match ctx.host.as_ref() {
+        Some(h) => {
+            let state = h.app.state::<crate::AppState>();
+            // 锁序统一为 db → master；此处 db 已释放，只取 master
+            let k = *state.master_key.lock();
+            k
+        }
+        None => {
+            return Err(
+                "缺少宿主上下文，无法取得主密钥（只能在 run 期间调用）".to_string(),
+            )
+        }
+    };
+
+    credential::save_secret(&ctx.workspace, &master_key, &final_key, value)?;
+
+    Ok(format!(
+        "### 凭据已加密保存\n\
+         - **KEY**: `{final_key}`\n\
+         - **明文长度**: {} 字符（已 AES-256-GCM 加密，落盘为密文，不会进入对话上下文）\n\
+         > 在 `browser_batch` 的 steps 里用 `${{secret:{final_key}}}` 引用；\
+         回执与日志中一律显示 `***`。",
+        value.chars().count()
+    ))
 }
 
 #[cfg(test)]

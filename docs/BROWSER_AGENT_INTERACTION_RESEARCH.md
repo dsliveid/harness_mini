@@ -122,7 +122,7 @@ browser-use 在 1.0/V4 做了架构级重写，官方 README 原文：
 | 元素定位漂移 | 改版后选择器全失效 | `getByRole/getByLabel` 语义定位 | 免疫 | 注入脚本 | 多级回退 + 候选打分 |
 | iframe / Shadow DOM | 选择器穿不透 | frameLocator / 自动穿透 | 免疫 | 可穿透 | DOM 脚本递归穿透 |
 | 虚拟列表 | 滚动后元素被回收 | 手动滚动 + 重查 | 免疫 | 同左 | snapshot diff + 光标 |
-| 登录 / 2FA / SSO | 无法自动输入 | storageState / persistent context | 不可控 | **最强（真人已登录）** | credential + login_sop 固化 |
+| 登录 / 2FA / SSO | 无法自动输入 | storageState / persistent context | 不可控 | **最强（真人已登录）** | credential + flows 的 `login` 固化 |
 | 反自动化检测 | `navigator.webdriver`、CDP 指纹 | 需 stealth | 免疫 | 免疫 | 启动参数伪造 + 真实输入事件 |
 | **上下文爆炸** | 全量 DOM 塞模型 | AX 树裁剪（`snapshot --depth=N`） | 单图固定成本 | DOM 抽样 | **snapshot 增量 + 语义层窄化提取** |
 | 版本漂移破坏 API | 升级后代码崩 | 语义化版本稳定 | — | — | **browser-use 官方要求 `==1.0.8` 精确锁死**；本项目应对 CDP 域做兼容探测 |
@@ -171,7 +171,7 @@ browser-use 在 1.0/V4 做了架构级重写，官方 README 原文：
 
 ## 7. 对本项目的三条最高杠杆改进（按 ROI 排序）
 
-> 对标事实：本项目 `browser/session.rs` 已有 `real_click_by_selector`（真实鼠标）、`user_click`（坐标）、`start_screencast`、`snapshot`、`evaluator`；`daemon.rs` 已有 context 隔离与僵尸清理；`credential`+`login_sop` 固化登录。架构方向与业界收敛形态一致。
+> 对标事实：本项目 `browser/session.rs` 已有 `real_click_by_selector`（真实鼠标）、`user_click`（坐标）、`start_screencast`、`snapshot`、`evaluator`；`daemon.rs` 已有 context 隔离与僵尸清理；`credential` + flows 的 `login` 固化登录。架构方向与业界收敛形态一致。
 >
 > 📌 **视觉/token 专项延伸**：本文的「语义优先 + 视觉兜底」结论，其**成本量化、四路线对标与落地优先级**已由
 > `VISION_REALTIME_DYNAMIC_PERCEPTION_AND_TOKEN_GOVERNANCE_SPEC.md` 承接。其中 §6 实测确认：`start_screencast` 虽已实现，

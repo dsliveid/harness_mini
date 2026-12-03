@@ -285,7 +285,7 @@ pub struct NormalizedArgs {
 ///
 /// 由于 `batch_looks_like_login()` / `batch_is_readonly_only()` 都读 `op`，
 /// 字段名写错导致两个登录豁免判定都返回 false → 被登录门禁误报成 AUTH_REQUIRED。
-/// 模型看到「需要登录」而非「参数错误」，只能去读 login_sop 后重发，白白浪费多步。
+/// 模型看到「需要登录」而非「参数错误」，只能去读登录文档后重发，白白浪费多步。
 ///
 /// 本函数职责：
 /// 1. **前移参数校验**：格式错误立即返回 INVALID_ARGUMENT，绝不再伪装成 AUTH_REQUIRED

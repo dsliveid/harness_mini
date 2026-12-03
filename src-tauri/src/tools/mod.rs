@@ -62,6 +62,7 @@ pub(crate) async fn dispatch_static(
         "save_browser_flow" => crate::browser::save_browser_flow(args, ctx).await,
         "load_browser_flow" => crate::browser::load_browser_flow(args, ctx).await,
         "list_browser_flows" => crate::browser::list_browser_flows(args, ctx).await,
+        "browser_set_secret" => crate::browser::browser_set_secret(args, ctx).await,
         "todo" => Ok("ok".to_string()),
         "list_skills" => skills_memory_plan::list_skills_tool(ctx).await,
         "save_skill" => skills_memory_plan::save_skill_tool(args, ctx).await,

@@ -225,19 +225,20 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "save_browser_flow",
-            description: "【调试流程固化·主动写入】把本次**已验证跑通**的 browser_batch steps 序列固化到工作区流程库，下次调试同一站点同一模块可直接回放，彻底免除「每次都要重新 probe 控件类型、反复试错」的痛苦。\n\n存储维度 = `host` × `flow`（`.harness/browser_flows/<host>/<flow>.md`），host 缺省从当前活动会话 URL 自动派生，也可显式传参。**特别注意**：本工具绝不会被系统自动调用——只有你判断「这条流程以后还会复用」时主动调用才会落盘，避免半成品污染库。\n\n更新语义（同名同 host 再次保存）：steps 按最新跑通的序列整体覆盖、pitfalls 合并去重（历史踩坑不丢）、success_count 递增。\n\n使用时机：browser_batch 已确认跑通（结尾有 assert/wait_for_url 断言成功）后立刻调用；**不要**在流程还失败时就保存。",
+            description: "【调试流程固化·主动写入】把本次**已验证跑通**的 browser_batch steps 序列固化到工作区流程库，下次调试同一 app 同一模块可直接回放，彻底免除「每次都要重新 probe 控件类型、反复试错」的痛苦。\n\n存储维度 = `app` × `flow`（`.harness/browser_flows/<app>/<flow>.md`）。**app 默认就是当前主对话所属项目的目录名**，无需手填；只有当你需要把流程存到「另一个项目 / 关联项目」时才显式传 `app`。\n\n**host 不参与存储**：同一 app 用 `127.0.0.1:5611` 或 `192.168.200.97:5611` 访问，永远只有一份流程文件，访问过的地址只累积进 frontmatter 的 `origins` 别名列表。因此**不要**因为换了 IP/端口就重新保存一遍。\n\n**特别注意**：本工具绝不会被系统自动调用——只有你判断「这条流程以后还会复用」时主动调用才会落盘，避免半成品污染库。\n\n更新语义（同名同 app 再次保存）：steps 按最新跑通的序列整体覆盖、pitfalls 合并去重（历史踩坑不丢）、origins 幂等追加、success_count 递增。\n\n使用时机：browser_batch 已确认跑通（结尾有 assert/wait_for_selector 断言成功）后立刻调用；**不要**在流程还失败时就保存。",
             risk: Risk::Write,
             scope: ToolScope::MainOnly,
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "flow": {"type": "string", "description": "流程名，支持中文（如 login / 新增机构 / 导出报表）。同名同 host 再次保存即为更新"},
+                    "flow": {"type": "string", "description": "流程名，支持中文（如 login / 新增机构 / 导出报表）。同名同 app 再次保存即为更新"},
                     "steps": {
                         "type": "array",
                         "minItems": 1,
                         "description": "**已验证跑通**的 browser_batch steps 数组，结构与 browser_batch 完全一致，原样传入即可（下次可零转换回放）"
                     },
-                    "host": {"type": "string", "description": "可选：站点标识（如 \"127.0.0.1:8080\"）。缺省时自动从当前活动浏览器会话的页面 URL 派生"},
+                    "app": {"type": "string", "description": "可选：目标 app 名。省略时默认 = 当前主对话所属项目的目录名（绝大多数情况都不需要传）。仅当要把流程存到「另一个关联项目」时才显式指定，如 \"harness_go-admin\""},
+                    "host": {"type": "string", "description": "可选：本次访问的地址（如 \"127.0.0.1:8080\"）。缺省时自动从当前活动浏览器会话的页面 URL 派生。**该值只作为 origins 别名记录，不参与存储路径**"},
                     "goal": {"type": "string", "description": "该流程要达成的业务目标（如「在机构管理页新增一个机构」）"},
                     "url": {"type": "string", "description": "流程入口 URL（下次回放时先 navigate 到这里）"},
                     "pitfalls": {
@@ -253,27 +254,44 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "load_browser_flow",
-            description: "【调试流程固化·读取入口】调试**任何模块之前**先调用它：若该站点已有固化流程，直接返回可零转换回放的 steps JSON + 关键避坑清单，据此用 browser_batch 一次跑通，无需再探查控件类型。\n\n未指定 flow 时降级返回该站点的流程索引。\n\n若返回「该站点暂无流程」，说明是首次调试——此时正常探查控件、跑通后用 save_browser_flow 固化即可。**严禁**把 A 站点的选择器套用到 B 站点（跨 host 不会自动兜底）。",
+            description: "【调试流程固化·读取入口】调试**任何模块之前**先调用它：若当前 app 已有固化流程，直接返回可零转换回放的 steps JSON + 关键避坑清单，据此用 browser_batch 一次跑通，无需再探查控件类型。\n\n**作用域 = 当前 app（= 当前主对话所属项目）**。省略 flow 时返回该 app 的流程索引。\n\n若返回「该 app 暂无流程」，说明是首次调试——正常探查控件、跑通后用 save_browser_flow 固化即可。**严禁**把其他 app 的选择器套用过来（跨 app 不会自动兜底，不同 app 甚至可能用相同 host）。",
             risk: Risk::ReadOnly,
             scope: ToolScope::MainOnly,
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "flow": {"type": "string", "description": "流程名（如 login / 新增机构）。省略时返回该站点的流程索引"},
-                    "host": {"type": "string", "description": "可选：站点标识（如 \"127.0.0.1:8080\"）。缺省时自动从当前活动浏览器会话的页面 URL 派生"}
+                    "flow": {"type": "string", "description": "流程名（如 login / 新增机构）。省略时返回当前 app 的流程索引"},
+                    "app": {"type": "string", "description": "可选：目标 app 名。省略时默认 = 当前主对话所属项目的目录名"},
+                    "host": {"type": "string", "description": "可选：当前访问地址（如 \"127.0.0.1:8080\"）。仅用于「地址是否已在已验证 origins 内」的风险提示，不影响在哪个 app 里查找"}
                 }
             }),
         },
         ToolSpec {
             name: "list_browser_flows",
-            description: "列出工作区已固化的全部浏览器调试流程（按站点分组，含步骤数、累计成功次数、更新时间与目标）。首次进入陌生站点或不确定流程叫什么名字时先调它。",
+            description: "列出**当前 app** 已固化的浏览器调试流程（含步骤数、累计成功次数、已验证地址、更新时间与目标）。首次进入陌生模块或不确定流程叫什么名字时先调它。\n\n默认只列当前 app（= 当前主对话所属项目）的流程，并会用一行提示告知「流程库中还存在其他 app」；其他 app 的流程属于别的项目，**严禁跨 app 套用选择器**。确需总览全部 app 时才传 `all=true`。",
             risk: Risk::ReadOnly,
             scope: ToolScope::MainOnly,
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "host": {"type": "string", "description": "可选：只列出该站点（如 \"127.0.0.1:8080\"）。省略时列出全部站点；无活动会话时自动降级为全部站点"}
+                    "app": {"type": "string", "description": "可选：只列该 app。省略时默认 = 当前主对话所属项目的目录名"},
+                    "all": {"type": "boolean", "description": "可选：true = 列出全部 app 的流程（仅用于人工总览，不要在调试时为省事而用它跨 app 找流程）"}
                 }
+            }),
+        },
+        ToolSpec {
+            name: "browser_set_secret",
+            description: "【凭据加密写入】把登录口令等敏感值加密存入 `.harness/browser_secrets.json`（AES-256-GCM），之后在 `browser_batch` 的 steps 里用 `${secret:KEY}` 占位符引用，回执与日志一律脱敏为 `***`。\n\n**这是使用 `${secret:}` 的唯一正当途径**：不要追问用户明文密码后写进 steps（明文会进入对话上下文与数据库，save_browser_flow 也会告警），也不要凭空编一个 KEY（查不到会按空值填充导致登录静默失败）。\n\nKEY 命名建议 `<app>.<KEY>`（如 `harness_go.ADMIN_PWD`）以避免多 app 撞车；不带前缀时系统会自动补上当前 app 前缀。",
+            risk: Risk::Write,
+            scope: ToolScope::MainOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "凭据键名，如 ADMIN_PWD 或 harness_go.ADMIN_PWD（带点号视为已含 app 前缀）"},
+                    "value": {"type": "string", "description": "明文值。只在内存中短暂存在，加密后立即落盘，绝不回显"},
+                    "app": {"type": "string", "description": "可选：目标 app 名，用于给未带前缀的 KEY 自动补前缀。省略时默认 = 当前主对话所属项目"}
+                },
+                "required": ["key", "value"]
             }),
         },
         ToolSpec {
