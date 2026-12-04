@@ -14,6 +14,7 @@ import {
   Search,
   Zap,
 } from "./Icons";
+import { resolveSessionStatus } from "../utils/subagentStatus";
 
 const EMPTY_SUBAGENTS: Session[] = [];
 
@@ -76,6 +77,8 @@ export function SubagentBar() {
           const isRunning = runStatus[sub.id] === "running";
           const isActive = activeSubagentId === sub.id;
           const roleInfo = getRoleBadge(sub.subagentRole);
+          // 状态单一事实源：后端下发，前端零判断
+          const view = resolveSessionStatus(sub, isRunning);
 
           return (
             <button
@@ -86,18 +89,21 @@ export function SubagentBar() {
                   ? "bg-accent/15 border-accent/60 text-ink shadow-sm ring-1 ring-accent/30"
                   : "bg-panel2/70 hover:bg-panel2 border-edge text-inkdim hover:text-ink"
               }`}
-              title={`${sub.title}\n角色: ${roleInfo.label}\n状态: ${isRunning ? "运行中" : sub.status}`}
+              title={`${sub.title}\n角色: ${roleInfo.label}\n状态: ${view.label}${view.detail ? `\n${view.detail}` : ""}`}
             >
               <span className="shrink-0 text-accent/80 group-hover:text-accent">
                 <roleInfo.Icon size={12} />
               </span>
               <span className="truncate font-medium flex-1 text-[11.5px]">{sub.title}</span>
-              {isRunning ? (
+              {view.icon === "spinner" ? (
                 <Loader2 size={11} className="shrink-0 animate-spin text-accent" />
-              ) : sub.status === "completed" ? (
+              ) : view.icon === "check" ? (
                 <CheckCircle2 size={11} className="shrink-0 text-emerald-400" />
-              ) : sub.status === "failed" ? (
-                <AlertCircle size={11} className="shrink-0 text-rose-400" />
+              ) : view.icon === "alert" ? (
+                <AlertCircle
+                  size={11}
+                  className={`shrink-0 ${view.tone === "failed" ? "text-rose-400" : "text-amber-400"}`}
+                />
               ) : (
                 <span className="w-1.5 h-1.5 rounded-full bg-inkdim/40 shrink-0" />
               )}

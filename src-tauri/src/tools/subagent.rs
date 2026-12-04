@@ -347,32 +347,148 @@ pub(crate) async fn spawn_subagent_tool(args: &Value, ctx: &ToolCtx) -> Result<S
     ))
 }
 
-pub(crate) fn determine_subagent_status(
-    is_running: bool,
-    session_status: &str,
-    has_terminal_reply: bool,
-    has_max_steps_msg: bool,
-    has_pending_approval: bool,
-) -> (&'static str, &'static str) {
-    if has_pending_approval {
-        ("pending_approval", "🟡 等待用户审批中 (pending_approval - 等待用户在界面确认放行)")
-    } else if is_running {
-        ("running", "🟡 仍在运行 (running)")
-    } else if session_status == "completed" {
-        ("completed", "🟢 已完成交付 (completed)")
-    } else if session_status == "cancelled" {
-        ("cancelled", "⚪ 已取消/停止 (cancelled)")
-    } else if session_status == "failed" {
-        ("failed", "🔴 运行失败出错 (failed - 可调用 resume_subprocess 恢复)")
-    } else if session_status == "interrupted" {
-        ("interrupted", "🟠 执行中断未完成 (interrupted - 可调用 resume_subprocess 恢复)")
-    } else if has_max_steps_msg {
-        ("interrupted", "🟠 已达最大步数上限中止 (max_steps_reached - 可调用 resume_subprocess 继续推进)")
-    } else if !has_terminal_reply {
-        ("interrupted", "🟠 执行中断未完全收敛 (interrupted - 可调用 resume_subprocess 恢复)")
-    } else {
-        ("completed", "🟢 已完成交付 (completed)")
+/// 查询某会话挂起的审批是否为「步数追加审批」。
+/// 返回 Some(is_step) 表示存在挂起审批；None 表示无挂起审批。
+pub(crate) fn pending_approval_is_step(state: &crate::AppState, session_id: &str) -> Option<bool> {
+    let approvals = state.approvals.lock();
+    approvals
+        .values()
+        .find(|p| p.session_id == session_id)
+        .map(|p| p.req.kind.as_deref() == Some("step_extension"))
+}
+
+/// 判定工作区内是否已落地有效交付报告 .harness/subtasks/{id}_report.md
+pub(crate) fn has_valid_report_on_disk(workspace: &std::path::Path, session_id: &str) -> bool {
+    if workspace.as_os_str().is_empty() {
+        return false;
     }
+    let p = workspace
+        .join(".harness")
+        .join("subtasks")
+        .join(format!("{session_id}_report.md"));
+    p.exists() && std::fs::metadata(&p).map(|m| m.len() > 10).unwrap_or(false)
+}
+
+/// 子 Agent 状态判定所需事实（纯数据，可单测）
+#[derive(Debug, Clone, Default)]
+pub struct SubagentStatusFacts {
+    pub is_running: bool,
+    pub session_status: String,
+    pub has_terminal_reply: bool,
+    pub has_max_steps_msg: bool,
+    pub has_pending_approval: bool,
+    /// 是否已生成有效交付报告（.harness/subtasks/{id}_report.md）
+    pub has_valid_report: bool,
+    /// 终止归因（agent::termination_cause）：None = 非终止性结束
+    pub termination_cause: Option<String>,
+    /// 挂起中的审批是否为「步数追加审批」（否则为工具审批），仅 has_pending_approval 时有意义
+    pub approval_is_step: bool,
+}
+
+/// 判定结果
+#[derive(Debug, Clone)]
+pub struct SubagentVerdict {
+    /// 机器判定码
+    pub code: &'static str,
+    /// 面向模型的展示文案
+    pub display: String,
+    /// 是否可计入「成功交付」——唯一口径，禁止在别处重复定义
+    pub delivered: bool,
+}
+
+/// 唯一权威的子 Agent 状态判定入口。
+///
+/// 判定优先级（顺序本身即是本次修复的核心，勿随意调整）：
+/// 审批 > 运行中 > 步数耗尽 > 取消 > 失败 > 完成 > 中断
+///
+/// 历史 bug：`has_max_steps_msg` 曾排在 `cancelled` 之后，且 cancelled 文案硬编码
+/// 「任务因步数耗尽或外部取消终结」，导致用户手动停止被主模型一律误读为「步数耗尽」。
+pub fn determine_subagent_status(f: &SubagentStatusFacts) -> SubagentVerdict {
+    let cause = f.termination_cause.as_deref();
+    let mk = |code: &'static str, display: String, delivered: bool| SubagentVerdict { code, display, delivered };
+
+    // 1. 审批挂起（工具审批 / 步数追加审批必须区分，历史上统一写成「等待用户步数审批中」造成语义污染）
+    if f.has_pending_approval {
+        let display = if f.approval_is_step {
+            "🟡 等待用户步数审批放行 (pending_approval - 协程已原地挂起，等待用户追加步数)".to_string()
+        } else {
+            "🟡 等待用户工具审批放行 (pending_approval - 协程已原地挂起，等待用户放行工具调用)".to_string()
+        };
+        return mk("pending_approval", display, false);
+    }
+
+    // 2. 仍在运行
+    if f.is_running {
+        return mk("running", "🟡 仍在运行 (running)".to_string(), false);
+    }
+
+    // 3. 步数预算耗尽——必须先于「取消」判定，否则 cancelled 会抢先命中而丢失步数归因
+    if cause == Some(crate::agent::TERMINATION_CAUSE_STEP_LIMIT) || f.has_max_steps_msg {
+        return mk(
+            "max_steps_reached",
+            "🟠 已达运行步数上限中止，未生成交付报告 (max_steps_reached - 与用户停止无关，可调整「运行步数」后 resume_subprocess 继续)".to_string(),
+            false,
+        );
+    }
+
+    // 4. 外部停止（用户手动停止 / 随父会话级联停止）——显式声明「非步数耗尽」
+    if cause == Some(crate::agent::TERMINATION_CAUSE_USER_STOP) {
+        return mk(
+            "cancelled",
+            "⚪ 已被用户手动停止，未生成交付报告 (cancelled_by_user - 非步数耗尽)".to_string(),
+            false,
+        );
+    }
+    if cause == Some(crate::agent::TERMINATION_CAUSE_PARENT_STOPPED) {
+        return mk(
+            "cancelled",
+            "⚪ 随父会话级联停止，未生成交付报告 (cancelled_by_parent - 非步数耗尽)".to_string(),
+            false,
+        );
+    }
+    if f.session_status == "cancelled" {
+        return mk(
+            "cancelled",
+            "⚪ 已被停止/取消，未生成交付报告 (cancelled - 非步数耗尽)".to_string(),
+            false,
+        );
+    }
+
+    // 5. 失败
+    if f.session_status == "failed" {
+        return mk(
+            "failed",
+            "🔴 运行失败出错 (failed - 可由主架构师调用 reject_subagent 打回重试)".to_string(),
+            false,
+        );
+    }
+
+    // 6. 成功交付（有报告，或会话已显式置为 completed 且无上述任何缺口）
+    if f.has_valid_report || f.session_status == "completed" {
+        return mk("completed", "🟢 已完成交付 (completed)".to_string(), true);
+    }
+
+    // 7. 其余一律视为未收敛中断
+    if f.session_status == "interrupted" {
+        return mk(
+            "interrupted",
+            "🟠 执行中断未交付报告 (interrupted - 可调用 resume_subprocess 恢复)".to_string(),
+            false,
+        );
+    }
+    if !f.has_terminal_reply {
+        return mk(
+            "interrupted",
+            "🟠 执行中断未完全收敛 (interrupted - 可调用 resume_subprocess 恢复)".to_string(),
+            false,
+        );
+    }
+    // 有终态回复但无报告文件：按未交付中断处理（不再乐观地判为 completed）
+    mk(
+        "interrupted",
+        "🟠 已停止但未生成交付报告 (interrupted - 如需成果请 resume_subprocess 继续推进)".to_string(),
+        false,
+    )
 }
 
 pub(crate) async fn get_subagent_status_tool(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
@@ -403,6 +519,14 @@ pub(crate) async fn get_subagent_status_tool(args: &Value, ctx: &ToolCtx) -> Res
     }
 
     let mut out = format!("共查询到 {} 个子 Agent 状态：\n\n", filtered.len());
+    // 终止归因预取：必须在获取 state.db 锁之前读取（with_session_db 在 MODE_SINGLE 下会二次加锁死锁）
+    let causes: std::collections::HashMap<String, Option<String>> = filtered
+        .iter()
+        .map(|s| {
+            let c = crate::agent::termination_cause(&state, &s.id);
+            (s.id.clone(), c)
+        })
+        .collect();
     let db = state.db.lock();
     for s in filtered {
         let is_running = crate::agent::is_run_active(&state, &s.id);
@@ -420,19 +544,20 @@ pub(crate) async fn get_subagent_status_tool(args: &Value, ctx: &ToolCtx) -> Res
         }).unwrap_or(false);
         let has_max_steps_msg = msgs.iter().rev().any(|m| m.role == "system" && m.content.as_deref().unwrap_or("").contains("已达到最大步数"));
 
-        let has_pending_approval = state
-            .approvals
-            .lock()
-            .values()
-            .any(|p| p.session_id == s.id);
+        let approval_is_step = pending_approval_is_step(&state, &s.id);
+        let has_pending_approval = approval_is_step.is_some();
 
-        let (_code, status_display) = determine_subagent_status(
+        let verdict = determine_subagent_status(&SubagentStatusFacts {
             is_running,
-            &s.status,
+            session_status: s.status.clone(),
             has_terminal_reply,
             has_max_steps_msg,
             has_pending_approval,
-        );
+            has_valid_report: has_valid_report_on_disk(&ctx.workspace, &s.id),
+            termination_cause: causes.get(&s.id).cloned().flatten(),
+            approval_is_step: approval_is_step.unwrap_or(false),
+        });
+        let status_display = verdict.display;
 
         let preview = crate::text::clip_preview(last_reply, 300, false);
 
@@ -557,10 +682,17 @@ pub(crate) async fn wait_subagents_tool(args: &Value, ctx: &ToolCtx) -> Result<S
     let mut out = String::new();
     let is_timed_out = start_wait.elapsed() >= max_wait;
 
-    let (sub_results, any_still_running, any_interrupted_or_failed, memory_effects) = {
+    // 终止归因预取：必须在获取 state.db 锁之前读取（with_session_db 在 MODE_SINGLE 下会二次加锁死锁）
+    let causes: std::collections::HashMap<String, Option<String>> = target_ids
+        .iter()
+        .map(|id| (id.clone(), crate::agent::termination_cause(&state, id)))
+        .collect();
+
+    let (sub_results, any_still_running, any_not_delivered, cancelled_only, memory_effects) = {
         let db = state.db.lock();
-        let mut any_interrupted_or_failed = false;
+        let mut any_not_delivered = false;
         let mut any_still_running = false;
+        let mut cancelled_cnt = 0usize;
         let mut sub_results = Vec::new();
         let mut memory_effects = Vec::new();
 
@@ -588,11 +720,8 @@ pub(crate) async fn wait_subagents_tool(args: &Value, ctx: &ToolCtx) -> Result<S
 
             let has_max_steps_msg = msgs.iter().rev().any(|m| m.role == "system" && m.content.as_deref().unwrap_or("").contains("已达到最大步数"));
 
-            let has_pending_approval = state
-                .approvals
-                .lock()
-                .values()
-                .any(|p| p.session_id == *id);
+            let approval_is_step = pending_approval_is_step(&state, id);
+            let has_pending_approval = approval_is_step.is_some();
 
             let report_filename = format!("{}_report.md", id);
             let report_rel_path = format!(".harness/subtasks/{}", report_filename);
@@ -604,31 +733,29 @@ pub(crate) async fn wait_subagents_tool(args: &Value, ctx: &ToolCtx) -> Result<S
             };
             let has_valid_report = report_content_opt.is_some();
 
-            let is_completed = has_valid_report
-                && s.status != "cancelled"
-                && s.status != "failed"
-                && !is_running
-                && !has_pending_approval;
-
-            let (status_code, status_display) = if has_pending_approval {
-                ("pending_approval", "🟡 等待用户步数审批中 (pending_approval - 协程已原地挂起，等待用户放行)")
-            } else if is_running {
-                ("running", "🟡 仍在运行 (running)")
-            } else if is_completed {
-                ("completed", "🟢 已完成交付 (completed)")
-            } else if s.status == "cancelled" {
-                ("cancelled", "⚪ 已取消/中断 (cancelled - 注意：任务因步数耗尽或外部取消终结，未正常交付)")
-            } else if s.status == "failed" {
-                ("failed", "🔴 运行失败出错 (failed - 可由主架构师调用 reject_subagent 打回重试)")
-            } else {
-                ("interrupted", "🟠 执行中断未交付报告 (interrupted)")
-            };
+            // 统一走唯一权威判定函数（禁止在此内联重复逻辑，历史 bug 正源于两处判定漂移）
+            let verdict = determine_subagent_status(&SubagentStatusFacts {
+                is_running,
+                session_status: s.status.clone(),
+                has_terminal_reply: true, // 下方按 verdict 判定，此处无终态回复语义不参与
+                has_max_steps_msg,
+                has_pending_approval,
+                has_valid_report,
+                termination_cause: causes.get(id).cloned().flatten(),
+                approval_is_step: approval_is_step.unwrap_or(false),
+            });
+            let status_code = verdict.code;
+            let status_display = verdict.display;
 
             if is_running || has_pending_approval {
                 any_still_running = true;
             }
-            if status_code == "interrupted" || status_code == "failed" {
-                any_interrupted_or_failed = true;
+            // 「成功交付」唯一口径：仅 completed 计入；cancelled / max_steps_reached / failed / interrupted 全部视为未交付
+            if !verdict.delivered {
+                any_not_delivered = true;
+                if status_code == "cancelled" {
+                    cancelled_cnt += 1;
+                }
             }
 
             let mut touched_files = std::collections::BTreeSet::new();
@@ -693,12 +820,16 @@ pub(crate) async fn wait_subagents_tool(args: &Value, ctx: &ToolCtx) -> Result<S
                 (art_line, title, summary)
             } else {
                 let art_line = String::new();
-                let diag = if has_max_steps_msg {
-                    "达到执行步数预算上限中止，未生成交付报告"
-                } else if s.status == "failed" {
-                    "运行过程发生错误失败，未生成交付报告"
-                } else {
-                    "子任务已停止，但未调用 write_file 生成交付报告文件"
+                // 诊断原因：优先按终止归因给出准确叙述，避免一律写成「步数耗尽」
+                let diag = match verdict.code {
+                    "max_steps_reached" => "已达运行步数上限中止，未生成交付报告",
+                    "cancelled" => match causes.get(id).cloned().flatten().as_deref() {
+                        Some(crate::agent::TERMINATION_CAUSE_USER_STOP) => "已被用户手动停止（非步数耗尽），未生成交付报告",
+                        Some(crate::agent::TERMINATION_CAUSE_PARENT_STOPPED) => "随父会话级联停止（非步数耗尽），未生成交付报告",
+                        _ => "已被停止/取消，未生成交付报告",
+                    },
+                    "failed" => "运行过程发生错误失败，未生成交付报告",
+                    _ => "子任务已停止，但未调用 write_file 生成交付报告文件",
                 };
                 let title = format!("- 阶段状态（⚠️ 未完成交付 - {diag}）：\n  * 子任务末尾输出：");
                 let summary = extract_compact_summary(last_reply, 350);
@@ -732,7 +863,8 @@ pub(crate) async fn wait_subagents_tool(args: &Value, ctx: &ToolCtx) -> Result<S
                 compact_summary
             ));
         }
-        (sub_results, any_still_running, any_interrupted_or_failed, memory_effects)
+        let cancelled_only = cancelled_cnt > 0 && cancelled_cnt == target_ids.len();
+        (sub_results, any_still_running, any_not_delivered, cancelled_only, memory_effects)
     };
 
     for effect in memory_effects {
@@ -745,12 +877,24 @@ pub(crate) async fn wait_subagents_tool(args: &Value, ctx: &ToolCtx) -> Result<S
             目标子 Agent 当前已生成阶段报告或在后台等待用户在界面放行审批。\n\
             【主任务决策指引】：你可查阅下方已交付的报告内容；若发现缺陷或任务未达成，请调用 `reject_subagent(subagent_id: \"...\", feedback: \"...\")` 指示返工，非必要情况禁止私自编码。\n\n"
         ));
-    } else if any_interrupted_or_failed {
+    } else if cancelled_only {
+        // 专属分支：全部子任务都是「被停止/取消」。绝不可写成 ✅ 全量完成，也不可暗示「步数耗尽」。
+        out.push_str(
+            "⛔【目标子 Agent 已被停止/取消，未交付任何报告】\n\
+            检测到全部目标子 Agent 均处于「已停止/取消」状态，**这不是步数预算耗尽**，而是外部停止：\n\
+            - `cancelled_by_user` = 用户手动停止了会话（或停止了其所属父会话）；\n\
+            - `cancelled_by_parent` = 随父会话停止被级联终止。\n\
+            【主任务决策指引】：\n\
+            1. 如实向用户说明「子任务被停止」这一事实，**严禁**表述为「步数耗尽」「已达最大步数」等；\n\
+            2. 若仍需该子任务成果，可向用户确认后重新调用 `spawn_subagent` 派发；\n\
+            3. 若事实已明晰，可由主会话直接采纳已有事实继续向下推进。\n\n"
+        );
+    } else if any_not_delivered {
         out.push_str(
             "⚠️【诊断提示：部分子 Agent 未生成交付报告已中止】\n\
             检测到有子任务在未完成报告交付的情况下停止。\n\
             【主任务决策指引】：\n\
-            1. 查阅上方诊断与子任务最后输出，分析中断原因；\n\
+            1. 查阅上方每条子任务的「状态」与「阶段状态」，其中已按终止归因区分「用户手动停止 / 父级联停止 / 步数上限中止 / 运行失败」，请勿混为一谈；\n\
             2. 若存在实现缺口或遗漏写报告，可调用 `reject_subagent(subagent_id: \"...\", feedback: \"...\")` 指明缺口要求其返工继续推进；\n\
             3. 若遇到关键外部阻碍或缺少条件，可向用户汇报确认；\n\
             4. 若事实已明晰，可由主会话直接采纳已有事实继续向下推进。\n\n"
@@ -981,6 +1125,11 @@ pub(crate) async fn wait_collaborators_tool(args: &Value, ctx: &ToolCtx) -> Resu
         out.push_str("✅ 目标协作者本轮执行完毕！汇总增量成果如下：\n\n");
     }
 
+    // 终止归因预取：必须在获取 state.db 锁之前读取（with_session_db 在 MODE_SINGLE 下会二次加锁死锁）
+    let causes: std::collections::HashMap<String, Option<String>> = target_ids
+        .iter()
+        .map(|id| (id.clone(), crate::agent::termination_cause(&state, id)))
+        .collect();
     let db = state.db.lock();
     for id in &target_ids {
         let is_running = crate::agent::is_run_active(&state, id);
@@ -1072,19 +1221,21 @@ pub(crate) async fn wait_collaborators_tool(args: &Value, ctx: &ToolCtx) -> Resu
                 || m.tool_calls.as_ref().map(|t| t.is_null() || t.as_array().map(|a| a.is_empty()).unwrap_or(false)).unwrap_or(false)
         }).unwrap_or(false);
         let has_max_steps_msg = msgs.iter().rev().any(|m| m.role == "system" && m.content.as_deref().unwrap_or("").contains("已达到最大步数"));
-        let has_pending_approval = state
-            .approvals
-            .lock()
-            .values()
-            .any(|p| p.session_id == s.id);
+        let approval_is_step = pending_approval_is_step(&state, id);
+        let has_pending_approval = approval_is_step.is_some();
 
-        let (_code, status_display) = determine_subagent_status(
+        // 统一走唯一权威判定函数（与 wait_subagents / get_subagent_status 同一口径）
+        let verdict = determine_subagent_status(&SubagentStatusFacts {
             is_running,
-            &s.status,
+            session_status: s.status.clone(),
             has_terminal_reply,
             has_max_steps_msg,
             has_pending_approval,
-        );
+            has_valid_report: has_valid_report_on_disk(&ctx.workspace, id),
+            termination_cause: causes.get(id).cloned().flatten(),
+            approval_is_step: approval_is_step.unwrap_or(false),
+        });
+        let status_display = verdict.display;
 
         if let Some(m) = last_assistant {
             let _ = crate::store::update_collaborator_watermark(&db, id, &m.id);
@@ -1145,4 +1296,197 @@ pub(crate) async fn get_collaborators_tool(ctx: &ToolCtx) -> Result<String, Stri
     }
 
     Ok(out)
+}
+
+/// 为一批 Session 填充子 Agent 派生状态字段（`subagent_status_code/label/delivered`）。
+///
+/// **单一事实源**：本函数与 `wait_subagents` / `get_subagent_status` 共用同一个
+/// `determine_subagent_status`，前端只需消费结果，禁止自行 if-else 推导。
+///
+/// **死锁铁律**：内部会调 `termination_cause`（走 `with_session_db`）。
+/// 调用方**必须先释放 `state.db` 锁**再把 Vec 传进来，不得在持锁块内调用本函数。
+pub fn enrich_session_subagent_status(
+    state: &crate::AppState,
+    workspace: &std::path::Path,
+    sessions: &mut [crate::models::Session],
+) {
+    // 父会话工作区兜底：子会话通常自带，缺失时用传入的父工作区
+    let ws_fallback = workspace.to_path_buf();
+    for s in sessions.iter_mut() {
+        // 仅子进程 / 子 Agent / 协作者需要该信息；主会话保持 None
+        let is_sub = s.parent_session_id.is_some()
+            || matches!(s.session_type.as_str(), "subagent" | "subprocess" | "collaborator");
+        if !is_sub {
+            continue;
+        }
+        // 逐会话用自身工作区（前端项目子任务可能落在项目外目录，报告文件也在那里）
+        let ws_owned = if s.workspace_path.trim().is_empty() {
+            ws_fallback.clone()
+        } else {
+            std::path::PathBuf::from(&s.workspace_path)
+        };
+        let ws = ws_owned.as_path();
+
+        let is_running = crate::agent::is_run_active(state, &s.id);
+        let approval_is_step = pending_approval_is_step(state, &s.id);
+        let has_pending_approval = approval_is_step.is_some();
+
+        // has_terminal_reply / has_max_steps_msg 需要读消息表：此处用轻量查询避免整表拉取
+        let (has_terminal_reply, has_max_steps_msg) = {
+            let msgs = state
+                .with_session_db(&s.id, |conn| crate::store::get_messages(conn, &s.id, None, 20))
+                .unwrap_or_default();
+            let last_asst = msgs.iter().rev().find(|m| m.role == "assistant");
+            let terminal = last_asst
+                .map(|m| {
+                    m.tool_calls.is_none()
+                        || m
+                            .tool_calls
+                            .as_ref()
+                            .map(|t| t.is_null() || t.as_array().map(|a| a.is_empty()).unwrap_or(false))
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            let max_steps = msgs
+                .iter()
+                .rev()
+                .any(|m| m.role == "system" && m.content.as_deref().unwrap_or("").contains("已达到最大步数"));
+            (terminal, max_steps)
+        };
+
+        let verdict = determine_subagent_status(&SubagentStatusFacts {
+            is_running,
+            session_status: s.status.clone(),
+            has_terminal_reply,
+            has_max_steps_msg,
+            has_pending_approval,
+            has_valid_report: has_valid_report_on_disk(ws, &s.id),
+            termination_cause: crate::agent::termination_cause(state, &s.id),
+            approval_is_step: approval_is_step.unwrap_or(false),
+        });
+
+        s.subagent_status_code = Some(verdict.code.to_string());
+        s.subagent_status_label = Some(verdict.display);
+        s.subagent_delivered = Some(verdict.delivered);
+    }
+}
+
+#[cfg(test)]
+mod termination_status_tests {
+    use super::{determine_subagent_status, SubagentStatusFacts};
+    use crate::agent::{
+        TERMINATION_CAUSE_PARENT_STOPPED, TERMINATION_CAUSE_STEP_LIMIT, TERMINATION_CAUSE_USER_STOP,
+    };
+
+    fn facts(session_status: &str) -> SubagentStatusFacts {
+        SubagentStatusFacts {
+            is_running: false,
+            session_status: session_status.to_string(),
+            has_terminal_reply: true,
+            has_max_steps_msg: false,
+            has_pending_approval: false,
+            has_valid_report: false,
+            termination_cause: None,
+            approval_is_step: false,
+        }
+    }
+
+    /// 回归用例（本次事故核心）：用户手动停止 + 无步数耗尽痕迹，绝不可被判为「步数耗尽」。
+    #[test]
+    fn cancelled_without_max_steps_is_not_step_limit() {
+        let v = determine_subagent_status(&facts("cancelled"));
+        assert_eq!(v.code, "cancelled");
+        assert!(!v.delivered, "cancelled 不得计入成功交付");
+        // 不得出现肯定性表述（历史上是「任务因步数耗尽或外部取消终结」）
+        assert!(
+            !v.display.contains("因步数耗尽") && !v.display.contains("步数耗尽而"),
+            "文案不得把停止归因为步数耗尽: {}",
+            v.display
+        );
+        // 必须显式否定，避免模型自行脑补成步数耗尽
+        assert!(v.display.contains("非步数耗尽"), "应显式声明非步数耗尽: {}", v.display);
+    }
+
+    /// 用户手动停止：文案须明确「已被用户手动停止」且声明非步数耗尽
+    #[test]
+    fn user_stop_cause_is_explicit() {
+        let mut f = facts("cancelled");
+        f.termination_cause = Some(TERMINATION_CAUSE_USER_STOP.to_string());
+        let v = determine_subagent_status(&f);
+        assert_eq!(v.code, "cancelled");
+        assert!(v.display.contains("已被用户手动停止"), "{}", v.display);
+        assert!(v.display.contains("非步数耗尽"), "{}", v.display);
+        assert!(!v.delivered);
+    }
+
+    /// 父级联停止：与用户停止区分
+    #[test]
+    fn parent_stopped_cause_is_explicit() {
+        let mut f = facts("cancelled");
+        f.termination_cause = Some(TERMINATION_CAUSE_PARENT_STOPPED.to_string());
+        let v = determine_subagent_status(&f);
+        assert_eq!(v.code, "cancelled");
+        assert!(v.display.contains("随父会话级联停止"), "{}", v.display);
+        assert!(!v.delivered);
+    }
+
+    /// 步数耗尽优先级须高于 cancelled（否则归因被吞掉）
+    #[test]
+    fn step_limit_takes_priority_over_cancelled() {
+        let mut f = facts("cancelled");
+        f.termination_cause = Some(TERMINATION_CAUSE_STEP_LIMIT.to_string());
+        let v = determine_subagent_status(&f);
+        assert_eq!(v.code, "max_steps_reached");
+        assert!(!v.delivered);
+        assert!(v.display.contains("已达运行步数上限"), "{}", v.display);
+    }
+
+    /// 历史 system 消息兜底路径同样识别步数耗尽
+    #[test]
+    fn max_steps_message_detected_without_cause() {
+        let mut f = facts("interrupted");
+        f.has_max_steps_msg = true;
+        let v = determine_subagent_status(&f);
+        assert_eq!(v.code, "max_steps_reached");
+        assert!(!v.delivered);
+    }
+
+    /// 成功交付：有报告才算 delivered
+    #[test]
+    fn valid_report_counts_as_delivered() {
+        let mut f = facts("active");
+        f.has_valid_report = true;
+        let v = determine_subagent_status(&f);
+        assert_eq!(v.code, "completed");
+        assert!(v.delivered);
+    }
+
+    /// 审批文案须区分工具审批与步数审批（历史语义污染源）
+    #[test]
+    fn pending_approval_wording_is_split_by_kind() {
+        let mut tool_f = facts("active");
+        tool_f.has_pending_approval = true;
+        tool_f.approval_is_step = false;
+        let tool_v = determine_subagent_status(&tool_f);
+        assert_eq!(tool_v.code, "pending_approval");
+        assert!(tool_v.display.contains("工具审批"), "{}", tool_v.display);
+        assert!(!tool_v.display.contains("步数"), "工具审批文案不得出现「步数」: {}", tool_v.display);
+
+        let mut step_f = facts("active");
+        step_f.has_pending_approval = true;
+        step_f.approval_is_step = true;
+        let step_v = determine_subagent_status(&step_f);
+        assert_eq!(step_v.code, "pending_approval");
+        assert!(step_v.display.contains("步数审批"), "{}", step_v.display);
+    }
+
+    /// 运行中优先于其它终态
+    #[test]
+    fn running_takes_priority() {
+        let mut f = facts("cancelled");
+        f.is_running = true;
+        let v = determine_subagent_status(&f);
+        assert_eq!(v.code, "running");
+        assert!(!v.delivered);
+    }
 }

@@ -224,6 +224,8 @@ pub fn stop_session_ext(app: &AppHandle, session_id: &str, cascade_subagents: bo
                 let db = state.db.lock();
                 let _ = store::set_session_status(&db, &sub.id, "cancelled");
             }
+            // 终止归因：先于递归落库（此处未持有 state.db 锁），后续 run_loop 收尾不得覆盖
+            set_termination_cause(app, &sub.id, TERMINATION_CAUSE_PARENT_STOPPED);
             stop_session_ext(app, &sub.id, true);
             let _ = app.emit("subagent:update", json!({
                 "parentId": session_id,
@@ -410,6 +412,43 @@ pub fn stop_session_ext(app: &AppHandle, session_id: &str, cascade_subagents: bo
     if parent_id.is_none() && cascade_subagents {
         spawn_session_task(app.clone(), session_id.to_string(), None);
     }
+}
+
+// ---------- 终止归因（termination cause）----------
+// 目的：把「外部停止」与「步数预算耗尽」在数据层彻底分开，避免 wait_subagents / get_subagent_status
+// 把 cancelled 一律叙述成「步数耗尽」，进而让主模型做出错误的归因判断。
+// 契约详见 docs/SUBAGENT_TERMINATION_STATUS_SPEC.md
+
+/// session_kv 中的终止原因键；键不存在 = 非终止性结束（completed / failed / interrupted 等原有语义）
+pub const TERMINATION_CAUSE_KEY: &str = "termination_cause";
+/// 达到运行步数预算且未追加步数（唯一出口：run_loop 循环末尾的 max_steps 收尾分支）
+pub const TERMINATION_CAUSE_STEP_LIMIT: &str = "step_limit";
+/// 用户直接停止该会话（唯一出口：commands::stop_run）
+pub const TERMINATION_CAUSE_USER_STOP: &str = "user_stop";
+/// 随父会话级联停止所致（唯一出口：stop_session_ext 的 cascade 子会话分支）
+pub const TERMINATION_CAUSE_PARENT_STOPPED: &str = "parent_stopped";
+
+/// 持久化终止原因（幂等覆盖）。
+/// 铁律①：必须走 `with_session_db` —— session_kv 物理落在 `sessions/<id>/session.db`，
+///          用 catalog 句柄写入会落到另一个库、后续读不到（既有 `delivered_outcome` 即有此偏差，勿照抄）。
+/// 铁律②：调用方**不得持有 state.db 锁**，否则 MODE_SINGLE 下 with_session_db 二次加锁会死锁。
+pub fn set_termination_cause(app: &AppHandle, session_id: &str, cause: &str) {
+    let state = app.state::<crate::AppState>();
+    let _ = state.with_session_db(session_id, |conn| {
+        store::set_kv(conn, session_id, TERMINATION_CAUSE_KEY, cause)
+    });
+}
+
+/// 读取终止原因；返回 None 表示该会话属于非终止性结束（未发生外部停止与步数耗尽）。
+/// 与 `set_termination_cause` 严格同源，同样禁止在持有 state.db 锁的代码块内调用。
+pub fn termination_cause(state: &crate::AppState, session_id: &str) -> Option<String> {
+    state
+        .with_session_db(session_id, |conn| {
+            store::get_kv(conn, session_id, TERMINATION_CAUSE_KEY)
+        })
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// 重启指定子 Agent 进程
@@ -1011,12 +1050,20 @@ async fn run_loop(app: AppHandle, session_id: String, mut trigger: Option<String
 
     // 若当前会话属于子进程或协作者，将其执行结论持久化并广播给主会话和前端界面
     let mut auto_report_task: Option<(String, bool)> = None;
+    // 终止归因预取：必须在进入下方 state.db 锁块之前读取（闭包内二次加锁会死锁）
+    let cause_opt = termination_cause(&state, &session_id);
     {
         let db = state.db.lock();
         if let Ok(Some(s)) = store::get_session(&db, &session_id) {
             if s.session_type == "collaborator" || s.session_type == "subprocess" || s.session_type == "subagent" || s.parent_session_id.is_some() {
                 // 若该会话已被显式取消、终止或中断，严禁反向冲刷为 completed！
                 if s.status == "cancelled" || s.status == "stopped" || s.status == "interrupted" {
+                    return;
+                }
+                // 终止归因护栏：步数预算耗尽虽使 outcome=Done，但属于「未正常交付」的终止，
+                // 严禁冲刷为 completed（否则 wait_subagents 会把它当成成功交付）。
+                if cause_opt.as_deref() == Some(TERMINATION_CAUSE_STEP_LIMIT) {
+                    let _ = store::set_session_status(&db, &session_id, "interrupted");
                     return;
                 }
                 let last_run_status = store::get_last_run_status(&db, &session_id);
@@ -2560,6 +2607,8 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
     }
 
     let err_msg = format!("已达到最大步数（{reached_max_steps}）且未追加步数，任务以当前进度结案。可在会话设置或下方操作栏中调整「运行步数」并继续推进。");
+    // 终止归因：这是「步数预算耗尽」的唯一出口（未持有 state.db 锁）
+    set_termination_cause(app, session_id, TERMINATION_CAUSE_STEP_LIMIT);
     emit_error(
         app,
         session_id,

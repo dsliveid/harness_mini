@@ -1,5 +1,6 @@
 import { useRef, useMemo, useState, useEffect } from "react";
 import { useStore, currentSession } from "../store";
+import { resolveSessionStatus } from "../utils/subagentStatus";
 import { DRAFT_ID, type Session } from "../types";
 import {
   Users,
@@ -317,6 +318,10 @@ export function CollaboratorBar() {
           const isExiting = sub.status === "completed" && exitingSubtaskIds.has(sub.id);
           const isPaused = sub.status === "paused";
           const roleInfo = getSubtaskBadge(sub.subagentRole);
+          // 状态单一事实源：后端下发判定；暂停态为本地即时反馈，优先展示
+          const subView = isPaused
+            ? { label: "已暂停", tone: "pending" as const, icon: "alert" as const, isSuccess: false, isTerminated: false, detail: undefined }
+            : resolveSessionStatus(sub, isRunning);
 
           return (
             <button
@@ -334,36 +339,20 @@ export function CollaboratorBar() {
                   ? "bg-amber-500/10 hover:bg-amber-500/20 border-amber-500/30 text-amber-400"
                   : "bg-panel2/70 hover:bg-panel2 border-edge text-inkdim hover:text-ink"
               }`}
-              title={`[长任务阶段 / 子任务]\n名称: ${sub.title}\n角色: ${roleInfo.label}\n状态: ${
-                isRunning
-                  ? "运行中"
-                  : isPaused
-                  ? "已暂停"
-                  : sub.status === "completed"
-                  ? isExiting
-                    ? "已完成 (即将退出)"
-                    : "已完成"
-                  : sub.status === "failed"
-                  ? "执行异常"
-                  : sub.status === "cancelled" || sub.status === "interrupted"
-                  ? "已终止"
-                  : "待推进"
-              }`}
+              title={`[长任务阶段 / 子任务]\n名称: ${sub.title}\n角色: ${roleInfo.label}\n状态: ${subView.label}${subView.detail ? `\n${subView.detail}` : ""}`}
             >
               <span className={`shrink-0 ${isExiting ? "text-emerald-400" : isPaused ? "text-amber-400" : "text-accent/80 group-hover:text-accent"}`}>
                 <roleInfo.Icon size={12} />
               </span>
               <span className="truncate font-medium flex-1 text-[11.5px] max-w-[65px]">{sub.title}</span>
-              {isRunning ? (
+              {subView.icon === "spinner" ? (
                 <Loader2 size={11} className="shrink-0 animate-spin text-accent" />
-              ) : isPaused ? (
+              ) : subView.tone === "pending" ? (
                 <Pause size={11} className="shrink-0 text-amber-400" />
-              ) : sub.status === "completed" ? (
+              ) : subView.icon === "check" ? (
                 <CheckCircle2 size={11} className="shrink-0 text-emerald-400 animate-in zoom-in-75 duration-200" />
-              ) : sub.status === "failed" ? (
-                <AlertCircle size={11} className="shrink-0 text-rose-400" />
-              ) : sub.status === "cancelled" || sub.status === "interrupted" ? (
-                <AlertCircle size={11} className="shrink-0 text-amber-400" />
+              ) : subView.icon === "alert" ? (
+                <AlertCircle size={11} className={`shrink-0 ${subView.tone === "failed" ? "text-rose-400" : "text-amber-400"}`} />
               ) : (
                 <span className="w-1.5 h-1.5 rounded-full bg-inkdim/40 shrink-0" />
               )}

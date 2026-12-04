@@ -1138,6 +1138,19 @@ pub struct Session {
     /// 最近一次 Run 的执行终态（'done' | 'failed' | 'interrupted' | 'cancelled' | 'running'）
     #[serde(default)]
     pub last_run_status: Option<String>,
+
+    // ---- 子 Agent 状态单一事实源（统一审批/终止归因，读取时计算，不落库）----
+    // 由 `enrich_session_subagent_status` 在 IPC 出口填充；DB 读写不感知这三个字段。
+    // 前端必须直接消费它们，禁止再用 status 自行做 if-else 推导（历史 bug：else 兜底把 cancelled 显示成「已完成」）。
+    /// 机器判定码：pending_approval | running | max_steps_reached | cancelled | failed | completed | interrupted
+    #[serde(default)]
+    pub subagent_status_code: Option<String>,
+    /// 已本地化的展示文案（与 wait_subagents / get_subagent_status 完全同源）
+    #[serde(default)]
+    pub subagent_status_label: Option<String>,
+    /// 是否计入「成功交付」——前端渲染成功态的唯一依据
+    #[serde(default)]
+    pub subagent_delivered: Option<bool>,
     /// 会话专属单次运行最大步数上限（为空则跟随全局默认）
     #[serde(default)]
     pub max_steps: Option<u32>,
@@ -1219,6 +1232,9 @@ impl Default for Session {
             forked_from_message_id: None,
             reasoning_effort: None,
             last_run_status: None,
+            subagent_status_code: None,
+            subagent_status_label: None,
+            subagent_delivered: None,
             max_steps: None,
             msg_count: 0,
             tool_event_count: 0,

@@ -1276,6 +1276,11 @@ pub fn delete_queued_message(state: State<'_, crate::AppState>, app: AppHandle, 
 #[tauri::command]
 pub fn stop_run(app: AppHandle, session_id: String) -> Result<(), String> {
     let state = app.state::<crate::AppState>();
+    // 终止归因：这是「用户手动停止该会话」的唯一入口。
+    // 必须在 stop_session 之前落库（级联分支可能给子会话写 parent_stopped，二者键空间独立不冲突）。
+    // 注意：stop_session_ext 还被 retry_turn / continue_turn / task_pause 复用，
+    // 那些场景不是「用户停止」，故归因只能写在这里，不能写进 stop_session_ext 入口。
+    agent::set_termination_cause(&app, &session_id, agent::TERMINATION_CAUSE_USER_STOP);
     // 步骤11：长任务路由会话库
     let active_task = state
         .with_session_db(&session_id, |conn| store::get_active_long_task(conn, &session_id))
@@ -1302,8 +1307,23 @@ pub fn continue_turn(app: AppHandle, session_id: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn list_subagents(state: State<'_, crate::AppState>, parent_session_id: String) -> Result<Vec<Session>, String> {
-    let db = state.db.lock();
-    store::list_subagents(&db, &parent_session_id)
+    // 先在锁内取纯数据，再出块 enrich（enrich 内含 with_session_db，持锁调用会死锁）
+    let (mut list, parent_ws) = {
+        let db = state.db.lock();
+        let l = store::list_subagents(&db, &parent_session_id)?;
+        let ws = store::get_session(&db, &parent_session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.workspace_path)
+            .unwrap_or_default();
+        (l, ws)
+    };
+    crate::tools::subagent::enrich_session_subagent_status(
+        &state,
+        std::path::Path::new(&parent_ws),
+        &mut list,
+    );
+    Ok(list)
 }
 
 #[tauri::command]
@@ -1435,14 +1455,42 @@ pub fn delete_subagent(app: AppHandle, state: State<'_, crate::AppState>, subage
 
 #[tauri::command]
 pub fn list_collaborators(state: State<'_, crate::AppState>, parent_session_id: String) -> Result<Vec<Session>, String> {
-    let db = state.db.lock();
-    store::list_collaborators(&db, &parent_session_id)
+    let (mut list, parent_ws) = {
+        let db = state.db.lock();
+        let l = store::list_collaborators(&db, &parent_session_id)?;
+        let ws = store::get_session(&db, &parent_session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.workspace_path)
+            .unwrap_or_default();
+        (l, ws)
+    };
+    crate::tools::subagent::enrich_session_subagent_status(
+        &state,
+        std::path::Path::new(&parent_ws),
+        &mut list,
+    );
+    Ok(list)
 }
 
 #[tauri::command]
 pub fn list_subprocesses(state: State<'_, crate::AppState>, parent_session_id: String) -> Result<Vec<Session>, String> {
-    let db = state.db.lock();
-    store::list_subprocesses(&db, &parent_session_id)
+    let (mut list, parent_ws) = {
+        let db = state.db.lock();
+        let l = store::list_subprocesses(&db, &parent_session_id)?;
+        let ws = store::get_session(&db, &parent_session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.workspace_path)
+            .unwrap_or_default();
+        (l, ws)
+    };
+    crate::tools::subagent::enrich_session_subagent_status(
+        &state,
+        std::path::Path::new(&parent_ws),
+        &mut list,
+    );
+    Ok(list)
 }
 
 #[tauri::command]

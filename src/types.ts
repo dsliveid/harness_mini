@@ -453,6 +453,16 @@ export interface Session {
   reasoning_effort?: string | null;
   /** 会话专属最大工具步数上限（为空则跟随全局默认） */
   maxSteps?: number | null;
+  /**
+   * 子 Agent 状态单一事实源（后端下发，读取时计算，不落库）。
+   * 机器判定码：pending_approval | running | max_steps_reached | cancelled | failed | completed | interrupted
+   * ⚠️ 禁止再用 status / lastRunStatus 自行推导展示态，必须走 src/utils/subagentStatus.ts 的统一映射。
+   */
+  subagentStatusCode?: string | null;
+  /** 已本地化的展示文案（与 wait_subagents / get_subagent_status 完全同源） */
+  subagentStatusLabel?: string | null;
+  /** 是否计入「成功交付」——前端渲染成功态的唯一依据 */
+  subagentDelivered?: boolean | null;
   /** 三库分离·分库元数据：消息数（后端增量维护，列表直读，替代消息表聚合） */
   msgCount?: number | null;
   toolEventCount?: number | null;

@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useMemo } from "react";
 import { useStore } from "../store";
 import { computeTurnMetrics, type Session, type Message } from "../types";
 import { ipc } from "../ipc";
+import { resolveSessionStatus } from "../utils/subagentStatus";
 import { MessageItem } from "./MessageItem";
 import { ExecutionProcessBlock, groupTimelineItems } from "./ExecutionProcessBlock";
 import { ContextUsageGauge } from "./ContextUsageGauge";
@@ -264,31 +265,56 @@ export function SubagentView({ subagentId }: { subagentId: string }) {
               <span className="truncate">{subagent.workspacePath.split(/[\\/]/).filter(Boolean).pop() || subagent.workspacePath}</span>
             </span>
           )}
-          {isRunning ? (
-            <div
-              className="flex items-center gap-1.5 h-8 px-2 sm:px-2.5 rounded-lg text-[12px] shrink-0 select-none bg-emerald-500/10 text-emerald-400 font-medium border border-emerald-500/20"
-              title="任务执行中"
-            >
-              <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-emerald-400 animate-pulse shadow-[0_0_6px_rgba(52,211,153,0.8)]" />
-              {!isCompact && <span>运行中</span>}
-            </div>
-          ) : subagent.status === "completed" ? (
-            <div
-              className="flex items-center gap-1.5 h-8 px-2 rounded-lg text-[12px] shrink-0 select-none text-inkdim/60"
-              title="任务已完成"
-            >
-              <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-emerald-400/70" />
-              {!isCompact && <span>已完成</span>}
-            </div>
-          ) : subagent.status === "failed" ? (
-            <div
-              className="flex items-center gap-1.5 h-8 px-2 sm:px-2.5 rounded-lg text-[12px] shrink-0 select-none bg-rose-500/10 text-rose-400 font-medium border border-rose-500/20"
-              title="执行异常"
-            >
-              <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-rose-400" />
-              {!isCompact && <span>异常</span>}
-            </div>
-          ) : null}
+          {(() => {
+            // 状态单一事实源：后端下发判定，前端只做颜色/图标映射
+            const view = resolveSessionStatus(subagent, isRunning);
+            if (view.tone === "running") {
+              return (
+                <div
+                  className="flex items-center gap-1.5 h-8 px-2 sm:px-2.5 rounded-lg text-[12px] shrink-0 select-none bg-emerald-500/10 text-emerald-400 font-medium border border-emerald-500/20"
+                  title={view.detail || "任务执行中"}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-emerald-400 animate-pulse shadow-[0_0_6px_rgba(52,211,153,0.8)]" />
+                  {!isCompact && <span>{view.label}</span>}
+                </div>
+              );
+            }
+            if (view.isSuccess) {
+              return (
+                <div
+                  className="flex items-center gap-1.5 h-8 px-2 rounded-lg text-[12px] shrink-0 select-none text-inkdim/60"
+                  title={view.detail || "任务已完成"}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-emerald-400/70" />
+                  {!isCompact && <span>{view.label}</span>}
+                </div>
+              );
+            }
+            if (view.tone === "failed") {
+              return (
+                <div
+                  className="flex items-center gap-1.5 h-8 px-2 sm:px-2.5 rounded-lg text-[12px] shrink-0 select-none bg-rose-500/10 text-rose-400 font-medium border border-rose-500/20"
+                  title={view.detail || "执行异常"}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-rose-400" />
+                  {!isCompact && <span>异常</span>}
+                </div>
+              );
+            }
+            if (view.isTerminated || view.tone === "pending") {
+              return (
+                <div
+                  className="flex items-center gap-1.5 h-8 px-2 rounded-lg text-[12px] shrink-0 select-none font-medium bg-amber-500/10 text-amber-400 border border-amber-500/20"
+                  title={view.detail || view.label}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-amber-400" />
+                  {!isCompact && <span>{view.label}</span>}
+                </div>
+              );
+            }
+            // 缺数据：中性态，绝不复用成功态样式
+            return null;
+          })()}
         </div>
 
         {/* Header Action Buttons */}

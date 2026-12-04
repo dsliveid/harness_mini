@@ -21,6 +21,7 @@ import {
   Zap,
 } from "./Icons";
 import type { ToolEvent, Session } from "../types";
+import { resolveSessionStatus, resolveSubagentGroup } from "../utils/subagentStatus";
 
 function formatTokens(n?: number | null): string {
   if (n == null || isNaN(n)) return "0";
@@ -149,27 +150,32 @@ function SubprocessTaskTab({
             </span>
           )}
 
-          {item.ev?.status === "pending_approval" ? (
-            <span className="flex items-center gap-1 text-[11px] text-amber-400 font-medium animate-pulse">
-              <AlertCircle size={12} />
-              <span>待审批</span>
-            </span>
-          ) : isRunning ? (
-            <span className="flex items-center gap-1 text-[11px] text-accent font-medium animate-pulse">
-              <Loader2 size={12} className="animate-spin" />
-              <span>执行中</span>
-            </span>
-          ) : item.sub?.status === "failed" || item.ev?.status === "failed" ? (
-            <span className="flex items-center gap-1 text-[11px] text-rose-400 font-medium">
-              <AlertCircle size={12} />
-              <span>已终止</span>
-            </span>
-          ) : (
-            <span className="flex items-center gap-1 text-[11px] text-emerald-400 font-medium">
-              <CheckCircle2 size={12} />
-              <span>已完成</span>
-            </span>
-          )}
+          {(() => {
+            // 状态单一事实源：由后端下发的 subagentStatusCode 决定，前端零判断、无 else 兜底成功态
+            const view = resolveSessionStatus(item.sub, isRunning);
+            const cls =
+              view.tone === "success"
+                ? "text-emerald-400"
+                : view.tone === "running"
+                ? "text-accent"
+                : view.tone === "failed"
+                ? "text-rose-400"
+                : view.tone === "pending"
+                ? "text-amber-400"
+                : view.tone === "cancelled"
+                ? "text-amber-400"
+                : "text-inkdim";
+            const Icon = view.icon === "check" ? CheckCircle2 : view.icon === "spinner" ? Loader2 : AlertCircle;
+            return (
+              <span
+                className={`flex items-center gap-1 text-[11px] font-medium ${cls} ${view.tone === "running" ? "animate-pulse" : ""}`}
+                title={view.detail || view.label}
+              >
+                <Icon size={12} className={view.icon === "spinner" ? "animate-spin" : ""} />
+                <span>{view.label}</span>
+              </span>
+            );
+          })()}
 
           {item.ev?.status === "pending_approval" && (
             <button
@@ -430,9 +436,13 @@ export function SubprocessBranchTree({
 
   const anyRunning = items.some((it) => runStatus[it.subId] === "running");
 
-  const allCompleted = items.every((it) => {
-    return runStatus[it.subId] !== "running" && it.sub?.status !== "failed";
-  });
+  // 群组结论改由后端 delivered 聚合（替代本地 allCompleted 推导，消除 cancelled 被算作完成的缺陷）
+  const groupView = resolveSubagentGroup(
+    items.map((it) => it.sub ?? {}),
+    runStatus,
+    items.map((it) => it.subId)
+  );
+  const allCompleted = groupView.allDelivered;
 
   return (
     <div className="rounded-2xl border border-edge/80 bg-panel2/40 overflow-hidden my-2.5 p-3.5 shadow-xs transition-all">
@@ -449,15 +459,20 @@ export function SubprocessBranchTree({
         </div>
 
         <div className="flex items-center gap-2">
-          {anyRunning ? (
+          {groupView.isAnyRunning ? (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-blue-500/15 text-blue-400 border border-blue-500/30 animate-pulse">
               <Loader2 size={10} className="animate-spin" />
-              <span>并发执行中</span>
+              <span>{groupView.label}</span>
             </span>
-          ) : allCompleted ? (
+          ) : groupView.allDelivered ? (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
               <CheckCircle2 size={10} />
-              <span>全部就绪</span>
+              <span>{groupView.label}</span>
+            </span>
+          ) : groupView.hasTerminated ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-400 border border-amber-500/30">
+              <AlertCircle size={10} />
+              <span>{groupView.label}</span>
             </span>
           ) : null}
         </div>
@@ -510,7 +525,7 @@ export function SubprocessBranchTree({
           </div>
           <span className="text-[12px] font-semibold text-ink">主进程</span>
           <span className="text-[10px] text-inkdim scale-95 mt-0.5">
-            {anyRunning ? "协调分派中" : "派生调度完成"}
+            {groupView.isAnyRunning ? "协调分派中" : groupView.allDelivered ? "派生调度完成" : groupView.hasTerminated ? "已终止" : "待推进"}
           </span>
 
           {/* 出线锚点圆点 */}
