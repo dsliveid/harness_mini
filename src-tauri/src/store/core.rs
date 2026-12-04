@@ -327,18 +327,32 @@ pub fn apply_session_metadata_fixes(catalog: &Connection, fixes: &[SessionMetaFi
 /// 分批限速对账：无锁计算 + 每批一次短锁落地。
 /// `with_catalog` 由调用方注入（负责在批内短暂持有 catalog 连接），
 /// 从而彻底避免「扫描 383 个分库期间一直卡住全局 DB 锁」。
+///
+/// 返回 `(成功数, 跳过数, 计时)`。计时按「计算（无锁分库 IO）」与
+/// 「提交（含 db.lock() 等待）」两段分别累计 —— 二者混在一起时无法判断
+/// 卡顿是分库 IO 慢还是锁排队，这是定位启动卡顿的关键区分。
+/// 提交阶段内部的「等锁」与「真正 UPDATE」由调用方自行测量（见 lib.rs）。
+pub struct ReconcileTiming {
+    /// 无锁计算阶段累计耗时（只读打开分库 + 查询）
+    pub calc_ms: u128,
+    /// 提交阶段累计耗时（**含 db.lock() 等待时间**）
+    pub commit_ms: u128,
+}
+
 pub fn reconcile_sessions_batch<F>(
     data_dir: &Path,
     ids: &[String],
     batch_size: usize,
     with_catalog: F,
-) -> (usize, usize)
+) -> (usize, usize, ReconcileTiming)
 where
     F: Fn(&[SessionMetaFix]) -> (usize, usize),
 {
     let chunk = batch_size.max(1);
     let (mut ok, mut skip) = (0usize, 0usize);
+    let mut timing = ReconcileTiming { calc_ms: 0, commit_ms: 0 };
     for ids_chunk in ids.chunks(chunk) {
+        let t_calc = std::time::Instant::now();
         let mut fixes: Vec<SessionMetaFix> = Vec::with_capacity(ids_chunk.len());
         for id in ids_chunk {
             match compute_session_metadata_fix(data_dir, id) {
@@ -347,13 +361,17 @@ where
                 Err(_) => skip += 1,
             }
         }
+        timing.calc_ms += t_calc.elapsed().as_millis();
         if !fixes.is_empty() {
+            // commit 计时含「等 db.lock()」：调用方闭包里是先 lock 再 apply
+            let t_commit = std::time::Instant::now();
             let (o, s) = with_catalog(&fixes);
+            timing.commit_ms += t_commit.elapsed().as_millis();
             ok += o;
             skip += s;
         }
     }
-    (ok, skip)
+    (ok, skip, timing)
 }
 
 /// 全量对账（手动/兼容入口）：遍历 catalog 中全部会话逐一修正。返回 (成功, 跳过)。

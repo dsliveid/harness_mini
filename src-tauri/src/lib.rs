@@ -452,19 +452,53 @@ fn mem_db() -> Result<rusqlite::Connection, String> {
     Ok(conn)
 }
 
-/// 在确定可写的数据目录中完成旧库迁移、主密钥加载与数据库打开
+/// 在确定可写的数据目录中完成旧库迁移、主密钥加载与数据库打开。
+///
+/// ⚠️ 本函数在**主窗口创建之前同步执行**，其中任何一步耗时都会直接体现为
+/// 「双击图标后转圈/白屏」的首启卡顿。故各阶段均输出计时，便于复现时定位。
 fn init_real_db(dir: &Path, legacy_dir: Option<&Path>) -> Result<([u8; 32], rusqlite::Connection), String> {
+    let t_all = std::time::Instant::now();
+
+    let t = std::time::Instant::now();
     paths::migrate_legacy_db(dir, legacy_dir)?;
+    let migrate_ms = t.elapsed().as_millis();
+
+    let t = std::time::Instant::now();
     let master = secrets::load_or_create_master_key(dir)?;
+    let key_ms = t.elapsed().as_millis();
+
+    let t = std::time::Instant::now();
     let db = store::open_db(&dir.join("harness_mini.db"))?;
+    let open_ms = t.elapsed().as_millis();
+
     // 旧版本 keyring 凭据一次性迁入加密 secrets 表
+    let t = std::time::Instant::now();
     let _ = store::migrate_secrets_from_keyring(&db, &master);
+    let secrets_ms = t.elapsed().as_millis();
+
     // 启动时自适应校准临时空间路径至当前数据目录（支持程序/数据迁移后自动重定位）
+    let t = std::time::Instant::now();
     let _ = temp::rebase_temp_storage(&db, dir);
-    // 启动时收敛上次崩溃或异常退出的残留状态
+    let temp_ms = t.elapsed().as_millis();
+
+    // 启动时收敛上次崩溃或异常退出的残留状态（批量 UPDATE，纯 catalog 内操作）
+    let t = std::time::Instant::now();
     let _ = store::startup_reconcile(&db);
-    // 启动时自愈清理可能残留的孤儿 Bundle 与附件
+    let reconcile_ms = t.elapsed().as_millis();
+
+    // 启动时自愈清理可能残留的孤儿 Bundle 与附件。
+    // 注意：这一步会对 sessions/ 与 attachments/ 下**每个**目录各做一次 catalog 查询，
+    // 目录数（≈分库数）越多越慢，是首启卡顿的高嫌疑点，故单独计时。
+    let t = std::time::Instant::now();
     let _ = session_bundle::reconcile_orphan_bundles(&db, dir);
+    let orphan_ms = t.elapsed().as_millis();
+
+    eprintln!(
+        "[Core] 启动初始化完成 | 迁移旧库 {} ms / 主密钥 {} ms / 打开库 {} ms / \
+         keyring 迁移 {} ms / 临时空间校准 {} ms / 启动状态收敛 {} ms / 孤儿清理 {} ms / 总计 {} ms",
+        migrate_ms, key_ms, open_ms, secrets_ms, temp_ms, reconcile_ms, orphan_ms,
+        t_all.elapsed().as_millis()
+    );
     Ok((master, db))
 }
 
@@ -718,11 +752,13 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 let st = rec_handle.state::<AppState>();
+                let t_start = std::time::Instant::now();
                 // 只在极短时间内持有锁：取数据目录 + 待修会话 ID 列表，随后立刻释放。
                 // 候选口径 =「上次运行没有干净收尾」的会话：双库两阶段提交一旦在
                 // running/pending 中途崩溃，或以 interrupted/failed 收尾，catalog 的
                 // msg_count / tool_event_count 就可能落后于 session.db 的真值。
                 // 正常 done 的会话不参与（其增量维护已成功提交），因此候选通常是个位数。
+                let t_query = std::time::Instant::now();
                 let (data_dir_opt, stale_ids) = {
                     let data_dir = st.data_dir.lock().clone();
                     let db = st.db.lock();
@@ -739,25 +775,51 @@ pub fn run() {
                         .unwrap_or_default();
                     (data_dir, ids)
                 };
+                // 含 data_dir.lock() + db.lock() 的等待时间
+                let query_ms = t_query.elapsed().as_millis();
 
                 let Some(data_dir) = data_dir_opt else { return };
                 if stale_ids.is_empty() {
-                    eprintln!("[Core] 启动对账: 无异常退出会话需修复");
+                    eprintln!("[Core] 启动对账: 无异常退出会话需修复（候选查询 {} ms）", query_ms);
                     return;
                 }
+
+                // 提交阶段内部再拆一层：等 db.lock() 的时间 vs 真正 UPDATE 的时间。
+                // 累计值用原子量跨闭包回传（Fn 不可变捕获，故用 Cell 之外的原子）。
+                let lock_wait_ms = std::sync::atomic::AtomicU64::new(0);
+                let apply_ms = std::sync::atomic::AtomicU64::new(0);
+                let lock_wait_ref = &lock_wait_ms;
+                let apply_ref = &apply_ms;
+
                 // 无锁计算 + 每批 20 个短锁提交；批间让出调度权，绝不长时间独占 DB
-                let (ok, skip) = store::core::reconcile_sessions_batch(
+                let (ok, skip, timing) = store::core::reconcile_sessions_batch(
                     &data_dir,
                     &stale_ids,
                     20,
                     |fixes| {
+                        let t_lock = std::time::Instant::now();
                         let db = st.db.lock();
-                        store::core::apply_session_metadata_fixes(&db, fixes)
+                        let waited = t_lock.elapsed().as_millis() as u64;
+                        let t_apply = std::time::Instant::now();
+                        let r = store::core::apply_session_metadata_fixes(&db, fixes);
+                        let applied = t_apply.elapsed().as_millis() as u64;
+                        lock_wait_ref.fetch_add(waited, std::sync::atomic::Ordering::Relaxed);
+                        apply_ref.fetch_add(applied, std::sync::atomic::Ordering::Relaxed);
+                        r
                     },
                 );
                 eprintln!(
-                    "[Core] 启动对账完成（定向异常退出修复）: {} 已核对, {} 跳过",
-                    ok, skip
+                    "[Core] 启动对账完成（定向异常退出修复）: {} 已核对, {} 跳过 | 候选 {} 个 | \
+                     候选查询 {} ms / 分库计算 {} ms / 提交 {} ms（其中等锁 {} ms + UPDATE {} ms）/ 总计 {} ms",
+                    ok,
+                    skip,
+                    stale_ids.len(),
+                    query_ms,
+                    timing.calc_ms,
+                    timing.commit_ms,
+                    lock_wait_ms.load(std::sync::atomic::Ordering::Relaxed),
+                    apply_ms.load(std::sync::atomic::Ordering::Relaxed),
+                    t_start.elapsed().as_millis()
                 );
             });
 
@@ -772,20 +834,34 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 let st = ckpt_handle.state::<AppState>();
+                let t_all = std::time::Instant::now();
                 let data_dir = st.data_dir.lock().clone();
+                let t_catalog = std::time::Instant::now();
                 {
                     let db = st.db.lock();
                     store::checkpoint_connection(&db);
                 }
+                let catalog_ms = t_catalog.elapsed().as_millis();
                 // 分库回收：独立连接、不持 st.db；只做 WAL > 4MB 的库，最多占用 3 秒预算。
                 // 收益最高的几个大库先截断，剩余留给下次启动，绝不长时间抢占 IO。
                 if let Some(dir) = data_dir.as_deref() {
+                    let t_sess = std::time::Instant::now();
                     let (ok, skip) = store::checkpoint_session_dbs(
                         dir,
                         4 * 1024 * 1024,
                         std::time::Duration::from_secs(3),
                     );
-                    eprintln!("[Core] 启动 WAL 回收完成: 分库 {} 已截断, {} 跳过", ok, skip);
+                    eprintln!(
+                        "[Core] 启动 WAL 回收完成: 分库 {} 已截断, {} 跳过 | \
+                         catalog {} ms / 分库 {} ms / 总计 {} ms",
+                        ok,
+                        skip,
+                        catalog_ms,
+                        t_sess.elapsed().as_millis(),
+                        t_all.elapsed().as_millis()
+                    );
+                } else {
+                    eprintln!("[Core] 启动 WAL 回收完成: 仅 catalog {} ms", catalog_ms);
                 }
             });
 
