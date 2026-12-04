@@ -204,10 +204,15 @@ export function CollaboratorView({ collaboratorId }: { collaboratorId: string })
       }
     }
 
-    const finalTotal = Math.max(total, Number(collab?.totalTokens) || 0);
-    const finalPrompt = Math.max(prompt, Number(collab?.promptTokens) || 0);
-    const finalCompletion = Math.max(completion, Number(collab?.completionTokens) || 0);
-    const finalCached = Math.min(finalPrompt, Math.max(cached, Number(collab?.cachedTokens) || 0));
+    // 【口径单一化·2026-12-04】与 Composer 对齐：非 running 只信后端权威累计值
+    // （collab.totalTokens，由每步 increment_session_tokens 增量维护）；running 时才允许
+    // 用「已加载消息求和」做流式超前值，且绝不在非运行态以局部切片覆盖全局累计。
+    const authoritative = Number(collab?.totalTokens) || 0;
+    const finalTotal = isRunning ? Math.max(total, authoritative) : authoritative;
+    const isAuthoritativeKnown = collab?.totalTokens != null;
+    const finalPrompt = isRunning && !isAuthoritativeKnown ? prompt : Number(collab?.promptTokens) || 0;
+    const finalCompletion = isRunning && !isAuthoritativeKnown ? completion : Number(collab?.completionTokens) || 0;
+    const finalCached = Math.min(finalPrompt, Number(collab?.cachedTokens) || (isRunning ? cached : 0));
     const rawRate = finalPrompt > 0 ? Math.round((finalCached / finalPrompt) * 1000) / 10 : 0;
     const cacheHitRate = Math.min(100, Math.max(0, rawRate));
 

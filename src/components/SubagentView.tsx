@@ -114,10 +114,13 @@ export function SubagentView({ subagentId }: { subagentId: string }) {
       }
     }
 
-    const finalTotal = Math.max(total, Number(subagent?.totalTokens) || 0);
-    const finalPrompt = Math.max(prompt, Number(subagent?.promptTokens) || 0);
-    const finalCompletion = Math.max(completion, Number(subagent?.completionTokens) || 0);
-    const finalCached = Math.max(cached, Number(subagent?.cachedTokens) || 0);
+    // 【口径单一化·2026-12-04】非运行态只信后端权威累计值；运行态才用消息求和做流式超前值。
+    const authoritative = Number(subagent?.totalTokens) || 0;
+    const finalTotal = isRunning ? Math.max(total, authoritative) : authoritative;
+    const isAuthoritativeKnown = subagent?.totalTokens != null;
+    const finalPrompt = isRunning && !isAuthoritativeKnown ? prompt : Number(subagent?.promptTokens) || 0;
+    const finalCompletion = isRunning && !isAuthoritativeKnown ? completion : Number(subagent?.completionTokens) || 0;
+    const finalCached = Math.min(finalPrompt, Number(subagent?.cachedTokens) || (isRunning ? cached : 0));
     const cacheHitRate = finalPrompt > 0 ? Math.round((finalCached / finalPrompt) * 1000) / 10 : 0;
 
     return {

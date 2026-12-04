@@ -313,10 +313,28 @@ export function Composer() {
       completion += Number(ct) || 0;
       cached += Number(ckt) || 0;
     }
-    const finalTotal = Math.max(total, Number(session?.totalTokens) || 0);
-    const finalPrompt = Math.max(prompt, Number(session?.promptTokens) || 0);
-    const finalCached = Math.min(finalPrompt, Math.max(cached, Number(session?.cachedTokens) || 0));
-    const finalCompletion = Math.max(completion, Number(session?.completionTokens) || 0);
+    // 【口径单一化·2026-12-04】会话累计 Token 的唯一权威源是后端 sessions.total_tokens
+    // （由每步 increment_session_tokens 增量维护，含子会话向上归集）。
+    //
+    // 历史 bug：此处原为 Math.max(Σ已加载消息, session.totalTokens) 无条件取大值。
+    // 打开会话只加载最后 2 轮（getSessionTurns(id, undefined, 2)），在 ipc.getSession
+    // 异步回包前 session.totalTokens 为 undefined，于是先显示「2 轮之和」（几万），
+    // 回包后才跳变；而会话轮次越多，缺失的轮次越多，越显得"token 变少"。
+    //
+    // 现语义：
+    // - 非 running：只信后端权威值（回包前先显示 0，不做误导性估算）；
+    // - running：后端值 + 未落库的流式增量，用消息求和做"超前值"，避免界面停滞后端。
+    const authoritative = Number(session?.totalTokens) || 0;
+    const loadedSum = total;
+    const finalTotal = running ? Math.max(authoritative, loadedSum) : authoritative;
+    const isAuthoritativeKnown = session?.totalTokens != null;
+    const finalPrompt = running && !isAuthoritativeKnown
+      ? prompt
+      : Number(session?.promptTokens) || 0;
+    const finalCompletion = running && !isAuthoritativeKnown
+      ? completion
+      : Number(session?.completionTokens) || 0;
+    const finalCached = Math.min(finalPrompt, Number(session?.cachedTokens) || (running ? cached : 0));
     const rawHitRate = finalPrompt > 0 ? Math.round((finalCached / finalPrompt) * 1000) / 10 : (session?.cacheHitRate ?? 0);
     const cacheHitRate = Math.min(100, Math.max(0, rawHitRate));
     return {
@@ -326,7 +344,7 @@ export function Composer() {
       cachedTokens: finalCached,
       cacheHitRate,
     };
-  }, [msgs, session?.totalTokens, session?.promptTokens, session?.completionTokens, session?.cachedTokens, session?.cacheHitRate]);
+  }, [msgs, running, session?.totalTokens, session?.promptTokens, session?.completionTokens, session?.cachedTokens, session?.cacheHitRate]);
   const draft = useStore((s) => s.draft);
   const tempInfo = useStore((s) => s.tempInfo);
   const fallbackModel = useStore((s) => s.settings.activeModelId || s.settings.activeModel || "");

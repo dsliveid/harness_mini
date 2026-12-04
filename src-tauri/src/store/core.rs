@@ -137,7 +137,7 @@ pub fn reconcile_session_metadata(
     session_id: &str,
 ) -> Result<(), String> {
     let db_path = data_dir.join("sessions").join(session_id).join("session.db");
-    let (msg_count, tool_event_count, last_created_at, last_content, token_stats_opt) = if db_path.exists() {
+    let (msg_count, tool_event_count, last_created_at, last_content) = if db_path.exists() {
         let sdb = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| format!("只读打开会话库失败: {e}"))?;
         let msg_count: i64 = sdb
@@ -161,60 +161,13 @@ pub fn reconcile_session_metadata(
             .optional()
             .map_err(|e| e.to_string())?;
 
-        let (sess_pt, sess_ct, sess_tt, sess_cached): (i64, i64, i64, i64) = sdb
-            .query_row(
-                "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cached_tokens), 0)
-                 FROM messages WHERE role = 'assistant'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .unwrap_or((0, 0, 0, 0));
-
-        let s_proj_id: Option<String> = catalog
-            .query_row("SELECT project_id FROM sessions WHERE id = ?1", params![session_id], |r| r.get(0))
-            .ok()
-            .flatten();
-        if let Ok(mut stmt) = sdb.prepare(
-            "SELECT substr(created_at, 1, 10) as day,
-                    COALESCE(SUM(prompt_tokens), 0),
-                    COALESCE(SUM(completion_tokens), 0),
-                    COALESCE(SUM(total_tokens), 0),
-                    COALESCE(SUM(cached_tokens), 0),
-                    COUNT(*)
-             FROM messages
-             WHERE role = 'assistant' AND (total_tokens > 0 OR prompt_tokens > 0 OR completion_tokens > 0)
-             GROUP BY day",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            }) {
-                for r in rows.flatten() {
-                    let _ = catalog.execute(
-                        "INSERT INTO daily_token_stats (date, session_id, project_id, prompt_tokens, completion_tokens, total_tokens, cached_tokens, message_count)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                         ON CONFLICT(date, session_id) DO UPDATE SET
-                           project_id = excluded.project_id,
-                           prompt_tokens = excluded.prompt_tokens,
-                           completion_tokens = excluded.completion_tokens,
-                           total_tokens = excluded.total_tokens,
-                           cached_tokens = excluded.cached_tokens,
-                           message_count = excluded.message_count",
-                        params![r.0, session_id, s_proj_id, r.1, r.2, r.3, r.4, r.5],
-                    );
-                }
-            }
-        }
-
+        // 【口径单一化】token 四列不参与对账：其权威写入方是 agent 每步的
+        // increment_session_tokens（含子会话向上归集与 daily_token_stats 增量维护）。
+        // 若在此以 messages(assistant) 的 SUM 覆盖，会抹掉递归归集到父会话的部分，
+        // 且与「LLM 调用事件流记账」在数学上不等价（历史已因此失真）。
         match last {
-            Some((created_at, content)) => (msg_count, tool_event_count, Some(created_at), content, Some((sess_pt, sess_ct, sess_tt, sess_cached))),
-            None => (0, tool_event_count, None, String::new(), Some((sess_pt, sess_ct, sess_tt, sess_cached))),
+            Some((created_at, content)) => (msg_count, tool_event_count, Some(created_at), content),
+            None => (0, tool_event_count, None, String::new()),
         }
     } else {
         // 未迁移老会话：catalog 自身统计（messages 表仍在本库）
@@ -246,8 +199,8 @@ pub fn reconcile_session_metadata(
             .optional()
             .map_err(|e| e.to_string())?;
         match last {
-            Some((created_at, content)) => (msg_count, 0, Some(created_at), content, None),
-            None => (0, 0, None, String::new(), None),
+            Some((created_at, content)) => (msg_count, 0, Some(created_at), content),
+            None => (0, 0, None, String::new()),
         }
     };
 
@@ -262,34 +215,150 @@ pub fn reconcile_session_metadata(
     }
 
     let preview = make_preview(&last_content);
-    if let Some((pt, ct, tt, cached)) = token_stats_opt {
-        catalog
-            .execute(
-                "UPDATE sessions SET
-                   msg_count = ?2, tool_event_count = ?3,
-                   last_preview = ?4, last_message_at = COALESCE(?5, last_message_at),
-                   bundle_bytes = ?6,
-                   prompt_tokens = ?7, completion_tokens = ?8, total_tokens = ?9, cached_tokens = ?10
-                 WHERE id = ?1",
-                params![session_id, msg_count, tool_event_count, preview, last_created_at, bundle_bytes, pt, ct, tt, cached],
-            )
-            .map_err(|e| format!("回填会话元数据失败: {e}"))?;
-    } else {
-        catalog
-            .execute(
-                "UPDATE sessions SET
-                   msg_count = ?2, tool_event_count = ?3,
-                   last_preview = ?4, last_message_at = COALESCE(?5, last_message_at),
-                   bundle_bytes = ?6
-                 WHERE id = ?1",
-                params![session_id, msg_count, tool_event_count, preview, last_created_at, bundle_bytes],
-            )
-            .map_err(|e| format!("回填会话元数据失败: {e}"))?;
-    }
+    // 只修结构性元数据；token 四列一律不动（见上方口径说明）
+    catalog
+        .execute(
+            "UPDATE sessions SET
+               msg_count = ?2, tool_event_count = ?3,
+               last_preview = ?4, last_message_at = COALESCE(?5, last_message_at),
+               bundle_bytes = ?6
+             WHERE id = ?1",
+            params![session_id, msg_count, tool_event_count, preview, last_created_at, bundle_bytes],
+        )
+        .map_err(|e| format!("回填会话元数据失败: {e}"))?;
     Ok(())
 }
 
-/// 全量对账（启动后台任务）：遍历 catalog 中全部会话逐一修正。返回 (成功, 跳过)。
+/// 单会话元数据修复清单（无锁计算阶段的产物）。
+/// 只承载「结构性元数据」；token 四列不在此列（权威写入方是 `increment_session_tokens`）。
+pub struct SessionMetaFix {
+    pub session_id: String,
+    pub msg_count: i64,
+    pub tool_event_count: i64,
+    pub last_created_at: Option<String>,
+    pub preview: String,
+    pub bundle_bytes: i64,
+}
+
+/// 计算阶段：只读打开 `sessions/{id}/session.db` 求结构性元数据真值。
+/// **不触碰 catalog、不持任何全局锁**，可安全地在无锁状态下串行推进。
+/// 返回 `None` 表示该会话未迁移（无分库），交由 catalog 自身统计，本次跳过。
+pub fn compute_session_metadata_fix(data_dir: &Path, session_id: &str) -> Result<Option<SessionMetaFix>, String> {
+    let db_path = data_dir.join("sessions").join(session_id).join("session.db");
+    if !db_path.exists() {
+        return Ok(None);
+    }
+    let sdb = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("只读打开会话库失败: {e}"))?;
+    let msg_count: i64 = sdb
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND reverted_at IS NULL",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let tool_event_count: i64 = sdb
+        .query_row("SELECT COUNT(*) FROM tool_events", [], |r| r.get(0))
+        .unwrap_or(0);
+    let last: Option<(String, String)> = sdb
+        .query_row(
+            "SELECT created_at, COALESCE(content, '') FROM messages
+             WHERE session_id = ?1 AND reverted_at IS NULL
+             ORDER BY seq DESC, created_at DESC LIMIT 1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    // bundle 占用字节：db + wal 文件合计
+    let mut bundle_bytes: i64 = 0;
+    for suffix in ["", "-wal"] {
+        let mut p = db_path.clone().into_os_string();
+        p.push(suffix);
+        if let Ok(m) = std::fs::metadata(&p) {
+            bundle_bytes += m.len() as i64;
+        }
+    }
+
+    let (last_created_at, last_content) = match last {
+        Some((created_at, content)) => (Some(created_at), content),
+        None => (None, String::new()),
+    };
+
+    Ok(Some(SessionMetaFix {
+        session_id: session_id.to_string(),
+        msg_count,
+        tool_event_count,
+        last_created_at,
+        preview: make_preview(&last_content),
+        bundle_bytes,
+    }))
+}
+
+/// 提交阶段：把修复清单写入 catalog。调用方只需在此函数范围内持有 catalog 连接，
+/// 锁粒度从「遍历 383 个分库」压缩为「一次批量 UPDATE」。
+pub fn apply_session_metadata_fixes(catalog: &Connection, fixes: &[SessionMetaFix]) -> (usize, usize) {
+    let (mut ok, mut skip) = (0usize, 0usize);
+    for fix in fixes {
+        let res = catalog.execute(
+            "UPDATE sessions SET
+               msg_count = ?2, tool_event_count = ?3,
+               last_preview = ?4, last_message_at = COALESCE(?5, last_message_at),
+               bundle_bytes = ?6
+             WHERE id = ?1",
+            params![
+                fix.session_id,
+                fix.msg_count,
+                fix.tool_event_count,
+                fix.preview,
+                fix.last_created_at,
+                fix.bundle_bytes
+            ],
+        );
+        match res {
+            Ok(_) => ok += 1,
+            Err(_) => skip += 1,
+        }
+    }
+    (ok, skip)
+}
+
+/// 分批限速对账：无锁计算 + 每批一次短锁落地。
+/// `with_catalog` 由调用方注入（负责在批内短暂持有 catalog 连接），
+/// 从而彻底避免「扫描 383 个分库期间一直卡住全局 DB 锁」。
+pub fn reconcile_sessions_batch<F>(
+    data_dir: &Path,
+    ids: &[String],
+    batch_size: usize,
+    with_catalog: F,
+) -> (usize, usize)
+where
+    F: Fn(&[SessionMetaFix]) -> (usize, usize),
+{
+    let chunk = batch_size.max(1);
+    let (mut ok, mut skip) = (0usize, 0usize);
+    for ids_chunk in ids.chunks(chunk) {
+        let mut fixes: Vec<SessionMetaFix> = Vec::with_capacity(ids_chunk.len());
+        for id in ids_chunk {
+            match compute_session_metadata_fix(data_dir, id) {
+                Ok(Some(fix)) => fixes.push(fix),
+                Ok(None) => skip += 1,
+                Err(_) => skip += 1,
+            }
+        }
+        if !fixes.is_empty() {
+            let (o, s) = with_catalog(&fixes);
+            ok += o;
+            skip += s;
+        }
+    }
+    (ok, skip)
+}
+
+/// 全量对账（手动/兼容入口）：遍历 catalog 中全部会话逐一修正。返回 (成功, 跳过)。
+/// ⚠️ 本函数在给定 `catalog` 连接上完整跑完一轮扫描，**不得在启动路径调用**
+/// （启动路径走 `reconcile_sessions_batch` + 异常退出定向修复）。
 pub fn reconcile_all_session_metadata(catalog: &Connection, data_dir: &Path) -> Result<(usize, usize), String> {
     // 迁移 catalog 中遗留的快照元数据到对应分库
     let has_cat_snaps: bool = catalog

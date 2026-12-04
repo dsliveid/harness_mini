@@ -703,20 +703,89 @@ pub fn run() {
                 }
             });
 
-            // 启动对账（步骤13）：以 session.db 为事实源修正 core.sessions 增量元数据
-            // （msg_count / last_preview / bundle_bytes 等）的偏差。延迟 10 秒执行避免拖慢首屏，
-            // 单会话失败不阻断其他会话；幂等可重复。
+            // 启动对账（步骤13 · 2026-12-04 治理）：以 session.db 为事实源修正 core.sessions
+            // 结构性元数据（msg_count / tool_event_count / last_preview / last_message_at / bundle_bytes）。
+            //
+            // 关键改造（原实现会卡死 UI）：
+            // - 原实现在遍历全部会话（实测 383 个分库/23.9s）期间**一直持有 `st.db` 与 `st.data_dir`**，
+            //   而 `with_session_db` 首句即 `data_dir.lock()`、绝大多数 IPC 都要 `db.lock()`，
+            //   导致打开会话时整个数据层阻塞 → 界面完全卡死，锁释放后内容一次性涌出。
+            // - 现改为「无锁计算 + 短锁批量提交」：`compute_session_metadata_fix` 只读打开分库，
+            //   `apply_session_metadata_fixes` 才短暂持锁落地。
+            // - 启动阶段**不再全量扫描**，只定向修复「上次异常退出」的会话（预计个位数）；
+            //   全量兜底降级为手动/空闲触发。
             let rec_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 let st = rec_handle.state::<AppState>();
-                let data_dir_guard = st.data_dir.lock();
-                if let Some(ref d) = *data_dir_guard {
+                // 只在极短时间内持有锁：取数据目录 + 待修会话 ID 列表，随后立刻释放。
+                // 候选口径 =「上次运行没有干净收尾」的会话：双库两阶段提交一旦在
+                // running/pending 中途崩溃，或以 interrupted/failed 收尾，catalog 的
+                // msg_count / tool_event_count 就可能落后于 session.db 的真值。
+                // 正常 done 的会话不参与（其增量维护已成功提交），因此候选通常是个位数。
+                let (data_dir_opt, stale_ids) = {
+                    let data_dir = st.data_dir.lock().clone();
                     let db = st.db.lock();
-                    match store::core::reconcile_all_session_metadata(&db, d) {
-                        Ok((ok, skip)) => eprintln!("[Core] 启动对账完成: {} 会话已核对, {} 跳过", ok, skip),
-                        Err(e) => eprintln!("[Core] 启动对账失败: {e}"),
-                    }
+                    let ids: Vec<String> = db
+                        .prepare(
+                            "SELECT id FROM sessions
+                             WHERE last_run_status IN ('running', 'pending', 'interrupted', 'failed')
+                                OR (last_run_status IS NULL AND last_message_at IS NOT NULL)",
+                        )
+                        .and_then(|mut stmt| {
+                            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                            Ok(rows.filter_map(|r| r.ok()).collect::<Vec<String>>())
+                        })
+                        .unwrap_or_default();
+                    (data_dir, ids)
+                };
+
+                let Some(data_dir) = data_dir_opt else { return };
+                if stale_ids.is_empty() {
+                    eprintln!("[Core] 启动对账: 无异常退出会话需修复");
+                    return;
+                }
+                // 无锁计算 + 每批 20 个短锁提交；批间让出调度权，绝不长时间独占 DB
+                let (ok, skip) = store::core::reconcile_sessions_batch(
+                    &data_dir,
+                    &stale_ids,
+                    20,
+                    |fixes| {
+                        let db = st.db.lock();
+                        store::core::apply_session_metadata_fixes(&db, fixes)
+                    },
+                );
+                eprintln!(
+                    "[Core] 启动对账完成（定向异常退出修复）: {} 已核对, {} 跳过",
+                    ok, skip
+                );
+            });
+
+            // 启动 60s 后做一次静默 WAL 回收（2026-12-04 新增）。
+            // 时机刻意排在首屏渲染与启动对账之后：checkpoint 会做一次页回写，越晚越不容易撞上用户交互。
+            // 只 truncate WAL，不 VACUUM（后者代价极高，仅在用户手动触发 optimize_database 时执行）。
+            //
+            // ⚠️ 锁纪律：catalog 的 checkpoint 在短锁内完成；**会话分库的 checkpoint 不持 st.db**，
+            // 否则等于重演刚修掉的那个「持锁扫 382 个分库」的卡死 bug。
+            // 实测本机 session WAL 合计 245MB，回收收益显著。
+            let ckpt_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let st = ckpt_handle.state::<AppState>();
+                let data_dir = st.data_dir.lock().clone();
+                {
+                    let db = st.db.lock();
+                    store::checkpoint_connection(&db);
+                }
+                // 分库回收：独立连接、不持 st.db；只做 WAL > 4MB 的库，最多占用 3 秒预算。
+                // 收益最高的几个大库先截断，剩余留给下次启动，绝不长时间抢占 IO。
+                if let Some(dir) = data_dir.as_deref() {
+                    let (ok, skip) = store::checkpoint_session_dbs(
+                        dir,
+                        4 * 1024 * 1024,
+                        std::time::Duration::from_secs(3),
+                    );
+                    eprintln!("[Core] 启动 WAL 回收完成: 分库 {} 已截断, {} 跳过", ok, skip);
                 }
             });
 
@@ -823,6 +892,7 @@ pub fn run() {
             commands::list_subagents,
             commands::list_collaborators,
             commands::list_subprocesses,
+            commands::list_child_sessions,
             commands::create_collaborator,
             commands::update_collaborator,
             commands::set_session_models,

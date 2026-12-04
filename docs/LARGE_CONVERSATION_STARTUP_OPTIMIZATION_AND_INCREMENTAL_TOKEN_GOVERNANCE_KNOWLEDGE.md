@@ -394,11 +394,22 @@ SELECT
 - **子任务/协作者切换**：
   `setActiveSubprocessId`、`setActiveCollaboratorId`、`setActiveSubagentId` 同样统一走 2 轮分页，解决子任务长交互切换顿挫问题。
 
+> **【2026-12-04 补充 · 子会话列表拉取合并 + 轻量列投影】**
+> `selectSession` 原并发调用 `loadCollaborators` + `loadSubprocesses` + `loadSubagents` 三路命令，三路各自 `state.db.lock()` 串行、且**重复查询同一批子会话行**，返回的还是 `SESSION_COLS` 全部 47 列 —— 这是「含子任务的会话切过去额外变慢」的真实来源（而非子任务消息被加载；子任务消息一直只在点开时才 `getMessages(200)` 懒加载）。
+> 现行：新增命令 `list_child_sessions(parent_session_id)` 一次返回全部衍生子会话，前端 `loadChildSessions` 按 `sessionType` 分桶填充三个 map；后端统一走 `SESSION_SUMMARY_COLS` 轻量投影（28 列，保留 `workspace_path`/`project_id`，因 `enrich_session_subagent_status` 需据 workspace 定位报告文件）。
+> **分桶语义陷阱（勿改）**：原 `list_subagents` 后端查询**没有** `session_type` 过滤（包含 collaborator），故 `subagents` 必须填全量结果，只有 `subprocesses`（`IN ('subprocess','subagent')`）与 `collaborators`（`='collaborator'`）才做过滤。
+
 ### 4.3 彻底剔除前端手工遍历局部消息求和的脏逻辑（`src/store.ts`）
 
 在旧版未分页时，前端在 `onMessageFinal` 中通过 `for (const msg of updatedList)` 遍历消息求和并强行覆盖 `session.totalTokens`。引入按需分页后，`updatedList` 仅包含尾部 2 轮切片，导致全局累计数据被局部切片粗暴重置。
 
 系统彻底删除了 `onMessageFinal` 中 112 行手工遍历求和的脆弱逻辑，会话级别（含主会话、子 Agent、临时子进程、协作者）的 `totalTokens`、`cachedTokens`、`cacheHitRate` 100% 交由后端推送的 `session:update`（即 `onSessionUpdate`）单向数据流原子同步，彻底断绝了前端切片污染全局状态的隐患。
+
+> **【2026-12-04 修订 · 本条曾存在残余漏网，现已彻底收口】**
+> 上述「100% 交由后端」在代码层面曾残留同一模式的三处变体：`Composer.tsx`、`CollaboratorView.tsx`、`SubagentView.tsx` / `SubprocessView.tsx` 的 tokenStats 均为
+> `finalTotal = Math.max(Σ已加载消息, session.totalTokens)`。因打开会话只加载尾部 2 轮，`session.totalTokens` 在 `ipc.getSession` 异步回包前为 `undefined`，于是先显示「2 轮之和」（几万量级），回包后才跳变 —— 即用户感知的「内容出来了但 token 数不对，且轮次越多越明显」。
+> 现行统一口径：**非 running 只信后端权威值**（`session.totalTokens`），**running 时才**用已加载消息求和做流式超前值。禁止再以局部切片参与 `Math.max` 决策。
+> 同源后端口径亦已收口：`agent.rs` run 结束处的 `increment_session_tokens(run_tokens)` 二次累加已删除（run 维度用量审计由 `finish_run` 写入 `runs` 表），并禁止对账覆盖 token 四列（见 `SESSION_BUNDLE_STORAGE_AND_PHYSICAL_LIFECYCLE_SPEC.md` §7.2 契约 1 修订）。
 
 ---
 
@@ -442,3 +453,9 @@ xychart-beta
 > [!TIP]
 > **红线 3：坚持数据层单源真实与视图层折叠分离**
 > 不要为了减少前端渲染量而在后端粗暴截断会话列表。通过前端视图层（如 `displayUngrouped.slice(0, 5)`）配合折叠控件完成视口治理，能够避免由于状态碎片化引起的关联查找失败。
+
+> [!CAUTION]
+> **红线 4（2026-12-04 新增）：后台维护严禁长时间持有 `st.db` / `st.data_dir`，严禁以派生求和覆盖权威累计值**
+> 两条均由「打开会话卡死 + token 数不对」事故提炼，均真实发生过：
+> 1. **锁纪律**：`AppState::with_session_db` 首句即 `data_dir.lock()`，而几乎所有会话 IPC 都要 `db.lock()`。任何遍历会话分库的后台任务（元数据对账、WAL 回收、孤儿清理）一旦在此持锁，全应用数据层即被冻结 —— 实测启动对账持锁扫 383 个分库约 23.9s，期间打开任一会话完全卡死、锁释放后内容一次性涌出。必须拆为「无锁计算 + 短锁批量提交」，并给遍历加时间预算与体积门槛。
+> 2. **口径纪律**：`sessions.total_tokens` 的唯一权威写入方是每步 `increment_session_tokens`（含子会话向上归集）。严禁在别处用 `messages` 的 `SUM` 覆盖它（对账曾如此，抹掉了递归归集的子任务用量）；也严禁用「已加载的局部消息切片」与它取 `Math.max`（前端曾如此，因分页只加载尾部 2 轮而稳定显示偏小值）。

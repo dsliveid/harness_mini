@@ -111,6 +111,10 @@ data/
 | schema_version | INTEGER | NOT NULL DEFAULT 1 | 会话库 schema 版本（升级用） |
 | logical_deleted_at | TEXT | | 逻辑删除时间（物理清理由后台任务执行） |
 
+> **【2026-12-04 修订 · 增量维护列的「偏差修正」边界】**
+> 上述 `msg_count / tool_event_count / last_preview / last_message_at / bundle_bytes` 属**结构性元数据**，跨库无共享事务，故由自愈对账以 `session.db` 为事实源兜底修正；现行对账已收敛为「启动时仅定向修复上次未干净收尾的会话」+「无锁计算/短锁提交」，不再全量持锁扫描（详见 `SESSION_BUNDLE_STORAGE_AND_PHYSICAL_LIFECYCLE_SPEC.md` §7.2 契约 1 修订）。
+> **另须注意**：同表的 `total_tokens / prompt_tokens / completion_tokens / cached_tokens` **不在对账范围内** —— 其唯一权威写入方是 `store::increment_session_tokens`（每步 LLM 调用后累加，含子会话向上归集与 `daily_token_stats` 增量维护）。以 `messages(assistant) SUM` 覆盖会抹掉递归归集的子任务用量，属已修复的历史缺陷，禁止恢复。
+
 **索引**（对齐首屏查询，走覆盖索引）：
 ```sql
 CREATE INDEX idx_sessions_status_lastmsg ON sessions(status, last_message_at DESC, id DESC);
@@ -379,7 +383,7 @@ id PK；session_id / message_id / tool_event_id / file_path / before_hash / afte
 1. **显式列名映射**：迁移脚本手写全列名列表，禁止 `SELECT *`（历史库列顺序与新建表不一致会字段错位）。
 2. **只增不删**：先写入目标库并校验 `dst_count == src_count`，失败回滚且**绝不删除源数据**。
 3. **断点续迁**：每会话迁移完成即在 `core.db.schema_migrations` 记录，可中断续跑（幂等）。
-4. **启动不自作主张**：启动只做对账（`reconcile_orphan_bundles` 已有）；破坏性迁移需用户显式确认。
+4. **启动不自作主张**：启动只做对账（`reconcile_orphan_bundles` 已有；元数据对账见 §7.2 契约 1 修订：启动仅定向修复上次未干净收尾的会话，不做全量持锁扫描）；破坏性迁移需用户显式确认。
 5. **回滚开关**：`settings` 保留 `storage.mode = single|hybrid|split`；`with_session_db` 已支持「无 bundle 时回落主库」的混合读路径。
 
 ---

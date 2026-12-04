@@ -2442,14 +2442,102 @@ pub fn list_sessions(conn: &Connection, status: &str) -> Result<Vec<Session>, St
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
+/// 子任务列表专用轻量投影列（2026-12-04 列表减负）。
+///
+/// 背景：`selectSession` 会并发拉取协作者/子进程/子 Agent 三份列表，
+/// 原实现走 `SESSION_COLS` 全部 47 列，且三路重复查询同一批子会话 → 含子任务
+/// 的会话切换时串行开销可观。子任务列表只用于侧栏/面板展示与运行态判定，
+/// 不需要 workspace_path / 各类模型配置 / 分叉溯源等重字段。
+///
+/// ⚠️ 行解析必须使用 `row_to_session_summary`，两个投影不可混用。
+/// `workspace_path` / `project_id` 必须保留：`enrich_session_subagent_status` 依赖
+/// `workspace_path` 定位子任务报告文件（子任务可能落在项目外目录）。
+pub const SESSION_SUMMARY_COLS: &str =
+    "id, title, session_type, subagent_role, subagent_task, status, parent_session_id, \
+     last_message_at, created_at, updated_at, last_run_status, \
+     total_tokens, prompt_tokens, completion_tokens, cached_tokens, \
+     is_temp, temp_code, context_token_limit, max_steps, msg_count, last_preview, storage_state, \
+     last_reported_msg_id, auto_report, trigger_tool_event_id, reasoning_effort, \
+     workspace_path, project_id";
+
+/// `SESSION_SUMMARY_COLS` 对应的行解析器：未查询的重字段一律给默认值。
+/// 其中的默认值均为「无副作用」的中性值，不会让前端误判运行态或模型归属。
+fn row_to_session_summary(r: &rusqlite::Row) -> rusqlite::Result<Session> {
+    let pt = r.get::<_, Option<i64>>(12)?.map(|v| v as u64);
+    let cached = r.get::<_, Option<i64>>(14)?.map(|v| v as u64);
+    let cache_hit_rate = match (pt, cached) {
+        (Some(p), Some(c)) if p > 0 => {
+            Some((((c as f64 / p as f64) * 1000.0).round() / 10.0).clamp(0.0, 100.0))
+        }
+        _ => Some(0.0),
+    };
+
+    Ok(Session {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        // 只保留展示/派生状态必需的重字段；模型配置与分叉溯源不参与子任务列表采集
+        workspace_path: r.get::<_, Option<String>>(26)?.unwrap_or_default(),
+        access_mode: None,
+        project_id: r.get(27)?,
+        status: r.get(5)?,
+        last_message_at: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+        is_temp: r.get::<_, Option<i64>>(15)?.unwrap_or(0) != 0,
+        temp_code: r.get(16)?,
+        temp_root: None,
+        source_workspace: None,
+        merged_seq: None,
+        merged_pending: false,
+        total_tokens: r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
+        prompt_tokens: pt,
+        completion_tokens: r.get::<_, Option<i64>>(13)?.map(|v| v as u64),
+        cached_tokens: cached,
+        cache_hit_rate,
+        parent_session_id: r.get(6)?,
+        session_type: r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "main".into()),
+        subagent_role: r.get(3)?,
+        subagent_task: r.get(4)?,
+        context_token_limit: r.get::<_, Option<i64>>(17).ok().flatten().map(|v| v as usize),
+        last_reported_msg_id: r.get(22)?,
+        auto_report: r.get::<_, Option<i64>>(23)?.map(|v| v != 0),
+        trigger_tool_event_id: r.get(24)?,
+        provider_id: None,
+        model_id: None,
+        dispatch_rule: None,
+        image_provider_id: None,
+        image_model_id: None,
+        vision_provider_id: None,
+        vision_model_id: None,
+        decision_provider_id: None,
+        decision_model_id: None,
+        forked_from_session_id: None,
+        forked_from_message_id: None,
+        reasoning_effort: r.get(25)?,
+        max_steps: r.get::<_, Option<i64>>(18).ok().flatten().map(|v| v as u32),
+        last_run_status: r.get(10)?,
+        msg_count: r.get::<_, Option<i64>>(19)?.unwrap_or(0),
+        tool_event_count: 0,
+        last_preview: r.get(20)?,
+        storage_state: r.get::<_, Option<String>>(21)?.unwrap_or_else(|| "hot".into()),
+        bundle_bytes: 0,
+        schema_version: 1,
+        logical_deleted_at: None,
+        // 派生状态由应用层 `enrich_session_subagent_status` 后置填充
+        subagent_status_code: None,
+        subagent_status_label: None,
+        subagent_delivered: None,
+    })
+}
+
 pub fn list_subagents(conn: &Connection, parent_session_id: &str) -> Result<Vec<Session>, String> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {SESSION_COLS} FROM sessions WHERE parent_session_id = ?1 ORDER BY created_at ASC"
+            "SELECT {SESSION_SUMMARY_COLS} FROM sessions WHERE parent_session_id = ?1 ORDER BY created_at ASC"
         ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params![parent_session_id], row_to_session)
+        .query_map(params![parent_session_id], row_to_session_summary)
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
@@ -2476,11 +2564,11 @@ pub fn count_parallel_children(conn: &Connection, parent_session_id: &str) -> Re
 pub fn list_collaborators(conn: &Connection, parent_session_id: &str) -> Result<Vec<Session>, String> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {SESSION_COLS} FROM sessions WHERE parent_session_id = ?1 AND session_type = 'collaborator' ORDER BY created_at ASC"
+            "SELECT {SESSION_SUMMARY_COLS} FROM sessions WHERE parent_session_id = ?1 AND session_type = 'collaborator' ORDER BY created_at ASC"
         ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params![parent_session_id], row_to_session)
+        .query_map(params![parent_session_id], row_to_session_summary)
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
@@ -2488,24 +2576,25 @@ pub fn list_collaborators(conn: &Connection, parent_session_id: &str) -> Result<
 pub fn list_subprocesses(conn: &Connection, parent_session_id: &str) -> Result<Vec<Session>, String> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {SESSION_COLS} FROM sessions WHERE parent_session_id = ?1 AND session_type IN ('subprocess', 'subagent') ORDER BY created_at ASC"
+            "SELECT {SESSION_SUMMARY_COLS} FROM sessions WHERE parent_session_id = ?1 AND session_type IN ('subprocess', 'subagent') ORDER BY created_at ASC"
         ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params![parent_session_id], row_to_session)
+        .query_map(params![parent_session_id], row_to_session_summary)
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
-/// 查询父会话下的所有衍生子会话（包含 subprocess、subagent、collaborator）
+/// 查询父会话下的所有衍生子会话（包含 subprocess、subagent、collaborator）。
+/// 走轻量投影，供前端一次拉取后按 `session_type` 分桶，替代原先三路重复查询。
 pub fn list_all_child_sessions(conn: &Connection, parent_session_id: &str) -> Result<Vec<Session>, String> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {SESSION_COLS} FROM sessions WHERE parent_session_id = ?1 ORDER BY created_at ASC"
+            "SELECT {SESSION_SUMMARY_COLS} FROM sessions WHERE parent_session_id = ?1 ORDER BY created_at ASC"
         ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params![parent_session_id], row_to_session)
+        .query_map(params![parent_session_id], row_to_session_summary)
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
@@ -7197,6 +7286,82 @@ pub fn vacuum_database(conn: &Connection) -> Result<(), String> {
     conn.execute("VACUUM", []).map_err(|e| format!("VACUUM 执行失败: {e}"))?;
     let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", []);
     Ok(())
+}
+
+/// 仅做 WAL 回收，不做 VACUUM（2026-12-04 新增）。
+///
+/// 背景：`VACUUM` 代价极高（39MB 库实测阻塞 933ms），只能在用户显式触发时执行；
+/// 但 WAL 膨胀是**纯增量**问题 —— 本机观察 catalog 的 `-wal` 达 25MB，纯粹因为长期
+/// 没有 checkpoint 而无人回收。`wal_checkpoint(TRUNCATE)` 代价极小（只做页回写+截断），
+/// 可在启动后延迟触发与退出前安全执行。
+///
+/// 失败一律忽略：checkpoint 是**尽力而为的维护动作**，不能因为它失败而影响主流程
+/// （例如有其他连接正持有读事务时，checkpoint 可能返回 BUSY）。
+pub fn checkpoint_connection(conn: &Connection) {
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+}
+
+/// 对会话分库做一次 WAL 回收（**不接收 catalog 连接，绝不持 st.db**）。
+///
+/// 锁纪律：本函数只打开各分库的独立连接，调用方不得在持有 `state.db` 时调用它
+/// —— 否则会重演「持锁扫 382 个分库 → 打开会话卡死」的历史 bug。
+///
+/// 限流：只处理**最近活跃**且 WAL 确实偏大的库（`min_wal_bytes` 门槛），
+/// 并用 `deadline` 强制上限。理由：全量 382 个分库即便不持锁也是数秒级 CPU/IO，
+/// 一次性全扫违背「后台维护不得抢占交互资源」的原则；陈旧库的 WAL 留着无害，
+/// 等它下次被打开时自然截断即可。
+///
+/// 返回 (成功数, 跳过数)；失败一律忽略（checkpoint 是尽力而为的维护动作）。
+pub fn checkpoint_session_dbs(
+    data_dir: &std::path::Path,
+    min_wal_bytes: u64,
+    deadline: std::time::Duration,
+) -> (usize, usize) {
+    let mut ok = 0usize;
+    let mut skip = 0usize;
+    let started = std::time::Instant::now();
+    let Ok(entries) = std::fs::read_dir(data_dir.join("sessions")) else {
+        return (ok, skip);
+    };
+    // 先收集候选（库路径 + WAL 大小），按 WAL 从大到小处理：收益最高的先做，
+    // 时间预算耗尽时损失最小。
+    let mut candidates: Vec<(u64, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let db_path = entry.path().join("session.db");
+        if !db_path.exists() {
+            continue;
+        }
+        let mut wal_path = db_path.clone().into_os_string();
+        wal_path.push("-wal");
+        let wal_size = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        if wal_size == 0 || wal_size < min_wal_bytes {
+            skip += 1;
+            continue;
+        }
+        candidates.push((wal_size, db_path));
+    }
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+    for (_, db_path) in candidates {
+        if started.elapsed() >= deadline {
+            skip += 1;
+            continue;
+        }
+        match rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        ) {
+            Ok(conn) => {
+                let _ = conn.busy_timeout(std::time::Duration::from_millis(300));
+                match conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                    Ok(_) => ok += 1,
+                    Err(_) => skip += 1,
+                }
+            }
+            Err(_) => skip += 1,
+        }
+    }
+    (ok, skip)
 }
 
 pub fn list_mcp_servers(conn: &Connection) -> Result<Vec<crate::mcp::McpServerConfig>, String> {

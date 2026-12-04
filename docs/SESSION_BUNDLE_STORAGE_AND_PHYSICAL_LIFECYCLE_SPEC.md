@@ -328,6 +328,12 @@ pub fn sanitize_overflow_text(text: Option<&str>, max_bytes: usize) -> Option<St
 - 在 `insert_tool_event` 与 `update_tool_event_full` 写入数据库前，严格限制最大持久化单字段为 64KB，彻底防止巨型字符串引发 SQLite 溢出页（Overflow Pages）分裂。
 
 #### 2. 系统启动自愈对账（Startup Self-Healing）
+
+> **【2026-12-04 修订】** 本节原始设计描述的是「启动时扫描 `sessions/` 与 `attachments/`，对比 Catalog 合法记录，自动清理孤儿 Bundle」的全量自愈。现行实现已按下述方式收敛，原文保留作为设计背景：
+> - **启动路径不再做全量扫描**：原实现遍历全部会话分库修正元数据，且整个扫描期持续持有 `st.db` 与 `st.data_dir`（实测本机 383 个分库、冷启约 23.9s），导致所有会话相关 IPC 阻塞 —— 用户侧表现为**打开任一会话界面卡死**。详见 §7.2 契约 1 的修订说明。
+> - **现行口径**：启动阶段只定向修复「上次未干净收尾」的会话（`last_run_status IN ('running','pending','interrupted','failed')` 或 `NULL` 且有消息），采用「无锁计算 + 短锁提交」两段式；全量对账降级为手动入口 `reconcile_all_session_metadata`。
+> - **WAL 回收独立**：启动 60s 后与退出时各做一次 `PRAGMA wal_checkpoint(TRUNCATE)`（catalog 短锁 + 分库维持不持锁、带体积门槛与时间预算），不 VACUUM。
+
 在 [`bundle.rs`](file:///f:/WorkSpace/Other/harness_mini/src-tauri/src/session_bundle/bundle.rs#L233) 中实现 `reconcile_orphan_bundles`：
 - 启动时扫描 `sessions/` 与 `attachments/`；
 - 对比 Catalog 中合法的 `sessions` 记录，如果发现因为系统强退、意外断电导致的孤儿 Bundle 文件夹，自动执行安全清理，保证磁盘与数据库索引的绝对一致。
@@ -395,7 +401,15 @@ data/
 ```
 
 ### 7.2 关键契约修订
-1. **首屏列表唯一数据源**：`sessions` 表新增 `msg_count / tool_event_count / last_preview / storage_state / bundle_bytes / schema_version / logical_deleted_at` 增量维护列；`list_sessions` 仅读该表并走覆盖索引 `idx_sessions_status_lastmsg(status, last_message_at DESC, id DESC)`，**彻底废除**对 messages 的跨库聚合（实测 10 万行场景 95.2ms → 0.1ms 级）。元数据在写消息的同一操作内增量维护（跨库无共享事务），偏差由启动对账任务（`core::reconcile_all_session_metadata`）以 session.db 为事实源修正。
+1. **首屏列表唯一数据源**：`sessions` 表新增 `msg_count / tool_event_count / last_preview / storage_state / bundle_bytes / schema_version / logical_deleted_at` 增量维护列；`list_sessions` 仅读该表并走覆盖索引 `idx_sessions_status_lastmsg(status, last_message_at DESC, id DESC)`，**彻底废除**对 messages 的跨库聚合（实测 10 万行场景 95.2ms → 0.1ms 级）。元数据在写消息的同一操作内增量维护（跨库无共享事务）。
+
+   > **【2026-12-04 修订 · 取代本节原「偏差由启动对账任务 `core::reconcile_all_session_metadata` 全量修正」的表述】**
+   > 原实现在启动后遍历**全部**会话分库修正偏差，且整个扫描期间持续持有 `st.db` 与 `st.data_dir`。实测本机 383 个分库、冷启约 23.9s，期间 `AppState::with_session_db`（首句即 `data_dir.lock()`）与所有会话 IPC（`list_sessions / get_session / get_messages / get_session_turns / list_subagents …`）全部阻塞 —— **表现为打开任何会话整个界面卡死，锁释放后内容一次性涌出**。
+   > 现行契约三条：
+   > 1. **对账范围收敛为「结构性元数据」**：`msg_count / tool_event_count / last_preview / last_message_at / bundle_bytes`。`reconcile_all_session_metadata` 保留但**仅作手动/兼容入口，禁止在启动路径调用**。
+   > 2. **对账不参与 token 统计**：`prompt_tokens / completion_tokens / total_tokens / cached_tokens` 的唯一权威写入方是 agent 每步的 `store::increment_session_tokens`（含子会话向上归集与 `daily_token_stats` 增量维护）。理由：对账事实源是 session.db 的 messages 表，而增量口径是「LLM 调用事件流记账 + 上游归集」，两者数学上不等价；以 `messages(assistant) SUM` 覆盖曾把递归归集到父会话的子任务用量整体抹平（实测父会话记录 26.6M，而其 10 个子会话合计 51.1M 凭空消失）。
+   > 3. **锁纪律（硬性）**：双库两阶段提交后的自愈必须拆为「无锁计算 + 短锁提交」——`compute_session_metadata_fix` 只读打开分库求值（不触碰 catalog、不持任何全局锁），`apply_session_metadata_fixes` 才短暂持锁批量落地，由 `reconcile_sessions_batch` 按批编排。启动阶段只处理「上次未干净收尾」的会话（候选口径：`last_run_status IN ('running','pending','interrupted','failed')` 或 `NULL` 且有消息），不做全量扫描。
+   > **衍生红线**：任何遍历会话分库的后台动作都必须先自检「此刻谁持锁」——同期新增的 `checkpoint_session_dbs` 亦须不持 `st.db`、设 WAL 体积门槛与时间预算，否则等价于重演本缺陷。
 2. **跨库触发器摘除**：`runs` → `sessions.last_run_status` 的两个触发器已删除（分库后跨库失效），改为应用层在 run 状态变更（完成/取消/中断兜底）的同一操作内回写 catalog。
 3. **审计与业务解耦**：`tool_events`（会话库）只留业务态（result_text ≤64KB 内联）；`tool_call_logs`（日志库）留全量出入参（>8KB 外置 `logs/blobs/`）。删除日志不影响审批/回滚。
 4. **LLM 请求审计迁移**：写入路径从会话库切换到月轮转日志库（单写线程 + 200 条/200ms 批量事务，非阻塞有界队列）；新增 `ttft_ms / tokens_per_sec` 标量列记录生成性能（v2 设计：不建流式帧分片表）。旧 `save_llm_request_trace` 保留为 `storage.mode=single` 回滚写路径。

@@ -1493,6 +1493,34 @@ pub fn list_subprocesses(state: State<'_, crate::AppState>, parent_session_id: S
     Ok(list)
 }
 
+/// 一次性拉取父会话下的全部衍生子会话（subagent / subprocess / collaborator）。
+///
+/// 目的：前端 `selectSession` 原先并发调用 `listSubagents` + `listSubprocesses` +
+/// `listCollaborators` 三路命令，三路各自 `state.db.lock()` 串行、且重复查询同一批
+/// 子会话行。改为单次查询后由前端按 `sessionType` 分桶，语义完全等价。
+#[tauri::command]
+pub fn list_child_sessions(
+    state: State<'_, crate::AppState>,
+    parent_session_id: String,
+) -> Result<Vec<Session>, String> {
+    let (mut list, parent_ws) = {
+        let db = state.db.lock();
+        let l = store::list_all_child_sessions(&db, &parent_session_id)?;
+        let ws = store::get_session(&db, &parent_session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.workspace_path)
+            .unwrap_or_default();
+        (l, ws)
+    };
+    crate::tools::subagent::enrich_session_subagent_status(
+        &state,
+        std::path::Path::new(&parent_ws),
+        &mut list,
+    );
+    Ok(list)
+}
+
 #[tauri::command]
 pub fn create_collaborator(
     app: AppHandle,
@@ -2736,6 +2764,14 @@ pub fn reset_data_dir(state: State<'_, crate::AppState>, app: AppHandle) -> Resu
 
 #[tauri::command]
 pub fn exit_app(app: AppHandle) {
+    // 退出前只回收 catalog 的 WAL（2026-12-04）。
+    // 刻意不遍历 382 个会话分库：那会拖慢用户点「退出」的感知（实测全量扫描 20s+），
+    // 分库的 WAL 由启动 60s 后的 `checkpoint_all` 负责。此处在毫秒级完成。
+    {
+        let state = app.state::<crate::AppState>();
+        let db = state.db.lock();
+        crate::store::checkpoint_connection(&db);
+    }
     app.exit(0);
 }
 

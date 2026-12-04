@@ -575,6 +575,8 @@ interface Store {
   loadSubagents: (parentSessionId: string) => Promise<void>;
   loadCollaborators: (parentSessionId: string) => Promise<void>;
   loadSubprocesses: (parentSessionId: string) => Promise<void>;
+  /** 一次性拉取全部衍生子会话并按类型分桶（替代上述三路重复查询） */
+  loadChildSessions: (parentSessionId: string) => Promise<void>;
   setActiveSubprocessId: (id: string | null) => void;
   setActiveCollaboratorId: (id: string | null) => void;
   setShowCreateCollaboratorModal: (open: boolean) => void;
@@ -1851,13 +1853,13 @@ export const useStore = create<Store>((set, get) => ({
       });
     });
 
-    // 4. 静默拉取/刷新运行态快照与协作者/任务列表
+    // 4. 静默拉取/刷新运行态快照与子会话列表
+    // 【列表减负】原此处为 loadCollaborators + loadSubprocesses + loadSubagents 三路重复查询，
+    // 现合并为一次 list_child_sessions（内部轻量列投影），分桶由 loadChildSessions 完成。
     void get().loadSidebarPending(id);
     void get().refreshSessionCompactions(id);
     void get().syncSessionActiveState(id);
-    void get().loadCollaborators(id);
-    void get().loadSubprocesses(id);
-    void get().loadSubagents(id);
+    void get().loadChildSessions(id);
     void get().fetchActiveTask(id);
     void get().loadPlans(id);
     void get().loadCurrentBoard(id);
@@ -2890,6 +2892,57 @@ export const useStore = create<Store>((set, get) => ({
       get().pushToast(`工具 ${p.toolName} 自纠成功，已恢复执行`, "success");
     } else if (status === "failed") {
       get().pushToast(`工具 ${p.toolName} 自纠未果（已达重试上限）`, "error");
+    }
+  },
+
+  /**
+   * 【列表减负·2026-12-04】一次性拉取父会话下全部衍生子会话并按类型分桶。
+   *
+   * 原实现（selectSession 内）并发调用 loadCollaborators / loadSubprocesses /
+   * loadSubagents 三条命令，各自 `state.db.lock()` 串行、且三路重复查询父子会话行。
+   * 现改为单次 `list_child_sessions` 查询后在前端分桶，语义与三个 load* 完全一致：
+   * - collaborators：sessionType === "collaborator"；
+   * - subprocesses / subagents：sessionType ∈ {subprocess, subagent}（两者同源）；
+   * - 仍保留「活跃分屏会话若不在新列表则关闭」与「消息懒加载」原语义。
+   */
+  async loadChildSessions(parentSessionId: string) {
+    try {
+      const list = await ipc.listChildSessions(parentSessionId);
+      const collabs = list.filter((s) => s.sessionType === "collaborator");
+      const subprocs = list.filter(
+        (s) => s.sessionType === "subprocess" || s.sessionType === "subagent"
+      );
+      set((st) => ({
+        collaborators: { ...st.collaborators, [parentSessionId]: collabs },
+        // ⚠️ 严格保持原语义：`list_subagents` 后端查询**没有** session_type 过滤，
+        // 返回父会话下全部衍生子会话（含 collaborator）。`subagents` 与 `subprocesses`
+        // 两个 map 在后端 `onSessionUpdate` 中本就同源混写，故此处 subagents 用全量。
+        subprocesses: { ...st.subprocesses, [parentSessionId]: subprocs },
+        subagents: { ...st.subagents, [parentSessionId]: list },
+      }));
+
+      // 活跃分屏会话：仍存在则确保消息已加载（懒加载语义不变），不存在则关闭分屏
+      const activeCollabId = get().activeCollaboratorId;
+      if (activeCollabId) {
+        if (collabs.some((s) => s.id === activeCollabId)) {
+          if (!get().messages[activeCollabId]) {
+            const msgs = await ipc.getMessages(activeCollabId, undefined, 200);
+            set((st) => ({ messages: { ...st.messages, [activeCollabId]: msgs } }));
+          }
+        } else {
+          set({ activeCollaboratorId: null });
+        }
+      }
+      const activeSubprocId = get().activeSubprocessId;
+      if (activeSubprocId && !subprocs.some((s) => s.id === activeSubprocId)) {
+        set({ activeSubprocessId: null });
+      }
+      const activeSubagentId = get().activeSubagentId;
+      if (activeSubagentId && !subprocs.some((s) => s.id === activeSubagentId)) {
+        set({ activeSubagentId: null });
+      }
+    } catch (e) {
+      console.error("loadChildSessions error", e);
     }
   },
 

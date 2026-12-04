@@ -201,6 +201,9 @@ export const ipc = {
     invoke<Session[]>("list_collaborators", { parentSessionId }),
   listSubprocesses: (parentSessionId: string) =>
     invoke<Session[]>("list_subprocesses", { parentSessionId }),
+  /** 一次性拉取全部衍生子会话（subagent/subprocess/collaborator），替代三路重复查询 */
+  listChildSessions: (parentSessionId: string) =>
+    invoke<Session[]>("list_child_sessions", { parentSessionId }),
   createCollaborator: (input: CollaboratorCreateInput) =>
     invoke<Session>("create_collaborator", {
       parentSessionId: input.parentSessionId,

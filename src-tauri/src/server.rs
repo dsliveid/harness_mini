@@ -304,6 +304,16 @@ pub async fn dispatch_rpc(
             let res = commands::list_archived(st)?;
             Ok(serde_json::to_value(res).map_err(|e| e.to_string())?)
         }
+        "list_child_sessions" => {
+            let parent_session_id = params
+                .get("parentSessionId")
+                .or_else(|| params.get("parent_session_id"))
+                .and_then(|v| v.as_str())
+                .ok_or("缺少 parentSessionId")?
+                .to_string();
+            let res = commands::list_child_sessions(st, parent_session_id)?;
+            Ok(serde_json::to_value(res).map_err(|e| e.to_string())?)
+        }
         "rename_session" => {
             let id = params.get("id").and_then(|v| v.as_str()).ok_or("缺少 id")?.to_string();
             let title = params.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();

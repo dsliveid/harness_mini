@@ -973,14 +973,11 @@ async fn run_loop(app: AppHandle, session_id: String, mut trigger: Option<String
 
             let db = state.db.lock();
             let _ = store::set_session_last_run_status(&db, &session_id, status);
-            let _ = store::increment_session_tokens(
-                &db,
-                &session_id,
-                run_tokens.prompt_tokens,
-                run_tokens.completion_tokens,
-                run_tokens.total_tokens,
-                run_tokens.cached_tokens,
-            );
+            // 【口径单一化·2026-12-04】此处原本还有一次 `increment_session_tokens(run_tokens)`，
+            // 但 run_tokens 已是本 run 内各步 token 之和，而每一步在 agent 主循环里
+            // 已经调用过 increment_session_tokens（含父会话递归归集与 daily_token_stats 增量维护）。
+            // 在 run 结束时再累加一次 = 同一批用量被双计（历史残留：本机库中比值 1.475 的会话即证据）。
+            // run 维度的用量审计由上面 finish_run(..., run_tokens ...) 写入 runs 表，不在此重复记账。
             if let Ok(Some(updated_session)) = store::get_session(&db, &session_id) {
                 let _ = app.emit("session:update", &updated_session);
                 if let Some(ref pid) = updated_session.parent_session_id {
