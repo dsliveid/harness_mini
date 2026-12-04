@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ActivePlanDetail, ApprovalRule, Attachment, CollaboratorCreateInput, CollaboratorUpdateInput, ContextViewport, CurrentBoard, DataStatus, DbStats, OptimizeResult, FileTextContent, GrowthItem, Message, MergeSummary, PlanSummary, TimelineTask, TimelineTaskItem, TaskType, TaskStatus, FocusFloatingTarget, Project, ProjectLink, ProjectSopInfo, RunningSession, Session, SessionActiveState, SessionCompaction, SessionCreateInput, SessionModelsUpdateInput, Settings, SkillItem, TempAlloc, TempChanges, TempFileDiff, TempInfo, TokenStatsReport, ToolEvent, ToolInfo, ViewerTabItem, DiffHunk, FileOutlineItem, LongTask, TaskCheckpoint, TaskSubItem, PathInspectResult, SnapshotFileDiff, RevertResult, ReapplyResult, PurgeResult, JevCfg, PlanReviewReport, ToolLogFilter, ToolLogQueryResult, LlmRequestTrace, DirectDecisionResult, BrowserDebugState, ViewportInfo, InteractiveElement, McpServerConfig, McpToolDefinition, PageHealthState, BrowserInteractResult, FocusedElementInfo, JournalSummary, JournalEvent, JournalQuery, JournalPage, JournalStats, JournalKind } from "./types";
+import type { ActivePlanDetail, ApprovalRule, Attachment, CollaboratorCreateInput, CollaboratorUpdateInput, ContextViewport, CurrentBoard, DataStatus, DbStats, OptimizeResult, FileTextContent, GrowthItem, Message, MergeSummary, PlanSummary, TimelineTask, TimelineTaskItem, TaskType, TaskStatus, FocusFloatingTarget, Project, ProjectLink, ProjectSopInfo, RunningSession, Session, SessionActiveState, SessionCompaction, SessionCreateInput, SessionModelsUpdateInput, Settings, SkillItem, TempAlloc, TempChanges, TempFileDiff, TempInfo, TokenStatsReport, ToolEvent, ToolInfo, ViewerTabItem, DiffHunk, FileOutlineItem, LongTask, TaskCheckpoint, TaskSubItem, PathInspectResult, SnapshotFileDiff, RevertResult, ReapplyResult, PurgeResult, JevCfg, PlanReviewReport, ToolLogFilter, ToolLogQueryResult, LlmRequestTrace, DirectDecisionResult, BrowserDebugState, ViewportInfo, InteractiveElement, McpServerConfig, McpToolDefinition, PageHealthState, BrowserInteractResult, FocusedElementInfo, JournalSummary, JournalEvent, JournalQuery, JournalPage, JournalStats, JournalKind, SidebarPendingItem } from "./types";
 
 /**
  * 读请求防重入去重拦截器：
@@ -292,6 +292,16 @@ export const ipc = {
 
   respondCompaction: (eventId: string, approved: boolean, finalSummary: string) =>
     invoke<void>("respond_compaction", { eventId, approved, finalSummary }),
+
+  /** 列出某归属会话下所有待办（含已自动通过待确认的 settled 条目）——权威数据源 */
+  listSidebarPending: (ownerSessionId: string) =>
+    invoke<SidebarPendingItem[]>("list_sidebar_pending", { ownerSessionId }),
+
+  /** 暂停压缩倒计时（点「查看」时调用），后端转为手动模式、永不自动超时 */
+  pauseCompaction: (eventId: string) => invoke<void>("pause_compaction", { eventId }),
+
+  /** 用户确认「已自动应用/自动通过」的 settled 条目，移除并广播 resolved */
+  acknowledgeSettled: (eventId: string) => invoke<void>("acknowledge_settled", { eventId }),
 
   triggerCompaction: (sessionId: string, focus?: string) =>
     invoke<boolean>("trigger_compaction", { sessionId, focus: focus ?? null }),

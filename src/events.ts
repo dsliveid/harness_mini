@@ -24,6 +24,11 @@ export function useAppEvents() {
       listen<any>("tool:update", (e) => s.onToolUpdate(e.payload)),
       listen<any>("tool:output", (e) => s.onToolOutput(e.payload)),
       listen<any>("approval:request", (e) => s.onApprovalRequest(e.payload)),
+      // 步数扩展 30s 到期自动通过时广播（R8/R9）：刷新侧栏权威列表以呈现 settled 条目
+      listen<any>("approval:auto_granted", () => {
+        const cur = useStore.getState().currentId;
+        if (cur) void useStore.getState().loadSidebarPending(cur);
+      }),
       // 切到「完全访问」时后端会放行挂起的审批条，前端据此收起审批卡片
       listen<any>("approval:resolved", (e) => s.approvalDone(e.payload?.eventId)),
       listen<any>("compaction:request", (e) => s.onCompactionRequest(e.payload)),

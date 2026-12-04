@@ -156,15 +156,19 @@ export function CollaboratorView({ collaboratorId }: { collaboratorId: string })
 
   // 打开时自动拉取该会话的消息与快照
   useEffect(() => {
-    if (collaboratorId && !useStore.getState().messages[collaboratorId]) {
+    if (!collaboratorId) return;
+    // 消息拉取仍保留缓存守卫（避免重复全量拉取），但快照必须每次都拉：
+    // 审批事件可能在进入前已发出，只有重拉快照 + 权威待办列表才能自愈（规范 4.7.6）
+    if (!useStore.getState().messages[collaboratorId]) {
       ipc.getMessages(collaboratorId, undefined, 200).then((messages) => {
         useStore.setState((st) => ({
           messages: { ...st.messages, [collaboratorId]: messages },
         }));
       }).catch(() => {});
-      void useStore.getState().syncSessionActiveState(collaboratorId);
     }
-  }, [collaboratorId]);
+    void useStore.getState().syncSessionActiveState(collaboratorId);
+    if (currentParentId) void useStore.getState().loadSidebarPending(currentParentId);
+  }, [collaboratorId, currentParentId]);
 
   const turnMetricsMap = useMemo(() => computeTurnMetrics(msgs, isRunning), [msgs, isRunning]);
   const groupedItems = useMemo(() => {

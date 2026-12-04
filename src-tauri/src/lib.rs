@@ -47,14 +47,38 @@ use tokio::sync::oneshot;
 /// 等待用户审批的挂起请求
 pub struct PendingApproval {
     pub session_id: String,
+    /// 归属根会话 ID（侧栏过滤依据）
+    pub owner_session_id: String,
+    /// 完整请求，供 `list_sidebar_pending` 权威回放（前端错过事件后仍可自愈）
+    pub req: crate::models::ApprovalRequest,
+    /// true = 已自动通过（如步数 30s 超时），条目常驻等待用户确认
+    pub settled: bool,
+    /// settled 时的附加说明（如"已自动追加 50 步并继续运行"）
+    pub settled_note: Option<String>,
     pub tx: oneshot::Sender<Decision>,
 }
 
 /// 等待用户确认的上下文自动压缩挂起请求
 pub struct PendingCompaction {
     pub session_id: String,
+    /// 归属根会话 ID（侧栏过滤依据）
+    pub owner_session_id: String,
+    /// 完整请求，供 `list_sidebar_pending` 权威回放
+    pub req: crate::models::CompactionRequest,
+    /// true = 已自动应用，条目常驻等待用户确认（"只有确认后才消失"）
+    pub settled: bool,
     pub tx: oneshot::Sender<crate::models::CompactionDecision>,
+    /// 暂停标志：置位后进入手动模式，永不自动超时（点「查看」时置位）
+    pub pause_flag: std::sync::Arc<AtomicBool>,
 }
+
+/// 最大步数自动追加审批的护栏上限：同一会话累计自动通过达到该次数后转为纯人工等待。
+/// 用户人工确认一次即把计数重置为 0，可再次享受自动额度。
+pub const AUTO_STEP_EXT_LIMIT: u32 = 3;
+/// 最大步数审批自动通过时默认追加的步数（与前端 StepApprovalCard 默认值保持一致）
+pub const AUTO_STEP_EXT_EXTRA: u32 = 50;
+/// 最大步数审批的自动通过倒计时（秒）
+pub const STEP_EXT_AUTO_APPROVE_SECS: u64 = 30;
 
 pub struct RunningCommand {
     pub session_id: String,
@@ -81,6 +105,10 @@ pub struct AppState {
     pub handles: Mutex<HashMap<String, SessionHandle>>,
     pub approvals: Mutex<HashMap<String, PendingApproval>>,
     pub compactions: Mutex<HashMap<String, PendingCompaction>>,
+    /// 最大步数自动追加审批的会话级计数（key = session_id）。
+    /// 达到 `AUTO_STEP_EXT_LIMIT` 后转为纯人工等待；人工确认一次即重置为 0。
+    /// 会话级隔离：主会话与各子会话是不同的 key，主子互不影响。
+    pub auto_step_ext_count: Mutex<HashMap<String, u32>>,
     pub running_commands: Mutex<HashMap<String, RunningCommand>>,
     pub app: OnceLock<tauri::AppHandle>,
     pub snapshot: snapshot::SnapshotStore,
@@ -535,6 +563,7 @@ pub fn run() {
                 handles: Mutex::new(HashMap::new()),
                 approvals: Mutex::new(HashMap::new()),
                 compactions: Mutex::new(HashMap::new()),
+                auto_step_ext_count: Mutex::new(HashMap::new()),
                 running_commands: Mutex::new(HashMap::new()),
                 app: OnceLock::new(),
                 data_dir: Mutex::new(data_dir.clone()),
@@ -812,6 +841,9 @@ pub fn run() {
             commands::edit_and_resend,
             commands::respond_approval,
             commands::respond_compaction,
+            commands::list_sidebar_pending,
+            commands::pause_compaction,
+            commands::acknowledge_settled,
             commands::trigger_compaction,
             commands::get_context_viewport,
             commands::respond_intent_intervention,

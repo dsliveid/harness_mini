@@ -1319,11 +1319,20 @@ pub fn spawn_subagent(
 ) -> Result<Session, String> {
     let parent = {
         let db = state.db.lock();
-        store::get_session(&db, &parent_session_id)?.ok_or("父会话不存在")?
+        let parent = store::get_session(&db, &parent_session_id)?.ok_or("父会话不存在")?;
+        if parent.session_type == "subagent" || parent.parent_session_id.is_some() {
+            return Err("子 Agent 不允许再创建子 Agent".into());
+        }
+        // 与 Agent 工具路径同口径的并行槽位校验（避免 UI 路径绕过配额）
+        let count = store::count_parallel_children(&db, &parent_session_id)?;
+        if count >= crate::tools::subagent::MAX_PARALLEL_SUBAGENTS {
+            return Err(format!(
+                "并行子任务已达上限 ({} 个)，请先收敛已派发的子任务再创建新的。",
+                crate::tools::subagent::MAX_PARALLEL_SUBAGENTS
+            ));
+        }
+        parent
     };
-    if parent.session_type == "subagent" || parent.parent_session_id.is_some() {
-        return Err("子 Agent 不允许再创建子 Agent".into());
-    }
 
     // 子 Agent 工作区严格继承父会话工作区根目录
     let sub_workspace = parent.workspace_path.clone();
@@ -1979,19 +1988,117 @@ pub fn list_running_sessions(
 
 #[tauri::command]
 pub fn respond_approval(
+    app: AppHandle,
     state: State<'_, crate::AppState>,
     event_id: String,
     decision: String,
     reason: Option<String>,
 ) -> Result<(), String> {
-    let d = crate::approval::Decision::from_str(&decision, reason).ok_or("无效的审批决定")?;
-    let tx = state.approvals.lock().remove(&event_id).map(|p| p.tx);
-    if let Some(tx) = tx {
-        let _ = tx.send(d);
+    let d = crate::approval::Decision::from_str(&decision, reason.clone()).ok_or("无效的审批决定")?;
+    let pending = state.approvals.lock().remove(&event_id);
+    if let Some(p) = pending {
+        let session_id = p.session_id.clone();
+        // 人工确认 → 重置该会话的最大步数自动追加额度（护栏语义：确认一次可再自动 3 次）
+        state.auto_step_ext_count.lock().remove(&session_id);
+        let _ = p.tx.send(d);
+        // 必须广播 resolved：否则快照/前端 store 残留"幽灵待审批"，重进会话会被重新拉回
+        state.emit(
+            "approval:resolved",
+            &json!({
+                "eventId": event_id,
+                "sessionId": session_id,
+                "ownerSessionId": p.owner_session_id,
+                "decision": decision,
+            }),
+        );
+        let _ = app;
         Ok(())
     } else {
         Err("审批请求不存在或已处理".into())
     }
+}
+
+/// 列出指定归属会话下的所有侧栏待办（工具审批 / 步数扩展 / 上下文压缩）。
+///
+/// 全部来自后端内存 map，天然不产生幽灵条目：审批被处理即从 map 移除，列表随之消失。
+/// 前端错过实时事件后，调用本命令即可权威自愈。
+#[tauri::command]
+pub fn list_sidebar_pending(
+    state: State<'_, crate::AppState>,
+    owner_session_id: String,
+) -> Result<Vec<crate::models::SidebarPendingItem>, String> {
+    let mut out: Vec<crate::models::SidebarPendingItem> = Vec::new();
+    {
+        let map = state.approvals.lock();
+        for p in map.values() {
+            if p.owner_session_id != owner_session_id {
+                continue;
+            }
+            out.push(crate::models::SidebarPendingItem::Approval {
+                req: p.req.clone(),
+                settled: p.settled,
+                settled_note: p.settled_note.clone(),
+            });
+        }
+    }
+    {
+        let map = state.compactions.lock();
+        for p in map.values() {
+            if p.owner_session_id != owner_session_id {
+                continue;
+            }
+            out.push(crate::models::SidebarPendingItem::Compaction {
+                req: p.req.clone(),
+                settled: p.settled,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// 暂停上下文压缩倒计时（用户在侧栏点「查看」时调用），转为手动模式：永不自动超时。
+#[tauri::command]
+pub fn pause_compaction(state: State<'_, crate::AppState>, event_id: String) -> Result<(), String> {
+    let map = state.compactions.lock();
+    let p = map.get(&event_id).ok_or("压缩请求不存在或已处理")?;
+    p.pause_flag
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+/// 用户确认「已自动应用 / 已自动通过」的 settled 条目，移除并广播 resolved。
+#[tauri::command]
+pub fn acknowledge_settled(
+    state: State<'_, crate::AppState>,
+    event_id: String,
+) -> Result<(), String> {
+    // 先尝试审批表
+    if let Some(p) = state.approvals.lock().remove(&event_id) {
+        state.emit(
+            "approval:resolved",
+            &json!({
+                "eventId": event_id,
+                "sessionId": p.session_id,
+                "ownerSessionId": p.owner_session_id,
+                "decision": "acknowledged",
+            }),
+        );
+        return Ok(());
+    }
+    // 再尝试压缩表
+    if let Some(p) = state.compactions.lock().remove(&event_id) {
+        state.emit(
+            "compaction:resolved",
+            &json!({
+                "eventId": event_id,
+                "sessionId": p.session_id,
+                "ownerSessionId": p.owner_session_id,
+                "approved": true,
+            }),
+        );
+        return Ok(());
+    }
+    Err("待办条目不存在或已处理".into())
 }
 
 #[tauri::command]
@@ -2009,7 +2116,7 @@ pub fn respond_compaction(
             approved,
             final_summary,
         });
-        state.emit("compaction:resolved", &json!({ "eventId": event_id, "approved": approved, "sessionId": p.session_id }));
+        state.emit("compaction:resolved", &json!({ "eventId": event_id, "approved": approved, "sessionId": p.session_id, "ownerSessionId": p.owner_session_id }));
         Ok(())
     } else {
         Err("压缩请求不存在或已处理".into())

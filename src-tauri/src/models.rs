@@ -1567,6 +1567,20 @@ pub struct ApprovalRequest {
     pub kind: Option<String>, // tool | step_extension
     #[serde(default)]
     pub step_data: Option<StepExtensionData>,
+
+    // ---- v1.0 新增：归属与时限（统一审批侧栏治理） ----
+    /// 归属根会话 ID（= parent_session_id ?? 自身 id），侧栏过滤的唯一依据
+    #[serde(default)]
+    pub owner_session_id: String,
+    /// 归属会话标题（侧栏展示"来自哪个子任务/协作者"）
+    #[serde(default)]
+    pub owner_session_title: String,
+    /// 触发方角色标签（子会话有值，主会话自身为 None）
+    #[serde(default)]
+    pub owner_session_role: Option<String>,
+    /// 服务端权威截止时刻（epoch 毫秒）；0 表示无倒计时（纯人工等待）
+    #[serde(default)]
+    pub deadline_ms: u64,
 }
 
 /// 意图对齐单轮历史记录
@@ -1809,6 +1823,20 @@ pub struct CompactionRequest {
     pub summary: String,
     #[serde(default = "default_compaction_timeout")]
     pub timeout_seconds: u64,
+
+    // ---- v1.0 新增：归属与时限（统一审批侧栏治理） ----
+    /// 归属根会话 ID（= parent_session_id ?? 自身 id），侧栏过滤的唯一依据
+    #[serde(default)]
+    pub owner_session_id: String,
+    /// 归属会话标题（侧栏展示"来自哪个子任务/协作者"）
+    #[serde(default)]
+    pub owner_session_title: String,
+    /// 触发方角色标签（子会话有值，主会话自身为 None）
+    #[serde(default)]
+    pub owner_session_role: Option<String>,
+    /// 服务端权威截止时刻（epoch 毫秒）；0 表示无倒计时（已转手动模式或无需等待）
+    #[serde(default)]
+    pub deadline_ms: u64,
 }
 
 /// 用户对压缩请求的确认决定（包含用户可能补充或编辑后的 Markdown 内容）
@@ -1816,6 +1844,66 @@ pub struct CompactionRequest {
 pub struct CompactionDecision {
     pub approved: bool,
     pub final_summary: String,
+}
+
+/// 侧栏待办条目（统一审批侧栏的权威数据源）。
+///
+/// 由 `commands::list_sidebar_pending` 从后端内存 map 遍历产出，
+/// 天然不产生幽灵条目：审批被处理即从 map 移除，列表随之消失。
+#[derive(Serialize, Clone, Debug)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum SidebarPendingItem {
+    /// 工具审批 / 最大步数扩展审批
+    #[serde(rename = "approval")]
+    Approval {
+        #[serde(flatten)]
+        req: ApprovalRequest,
+        /// true = 已自动通过（如步数 30s 超时自动追加），条目常驻等待用户确认
+        settled: bool,
+        /// settled 时的附加说明（如"已自动追加 50 步并继续运行"）
+        settled_note: Option<String>,
+    },
+    /// 上下文自动压缩确认
+    #[serde(rename = "compaction")]
+    Compaction {
+        #[serde(flatten)]
+        req: CompactionRequest,
+        /// true = 已自动应用，条目常驻等待用户确认
+        settled: bool,
+    },
+}
+
+/// 归属根会话解析结果：`(owner_session_id, owner_session_title, owner_session_role)`
+///
+/// 规则：`owner = parent_session_id ?? 自身 id`——无论多深派生一律归到根会话。
+/// 当前架构已禁止递归派生（`tools/subagent.rs` 有前置校验），深度恒为 1。
+pub fn resolve_owner(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+) -> (String, String, Option<String>) {
+    match crate::store::get_session(conn, session_id) {
+        Ok(Some(s)) => {
+            let owner_id = s
+                .parent_session_id
+                .clone()
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| s.id.clone());
+            let is_child = owner_id != s.id;
+            if is_child {
+                // 子会话：查父会话标题，角色取自身 subagent_role
+                let title = crate::store::get_session(conn, &owner_id)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.title)
+                    .unwrap_or_else(|| s.title.clone());
+                (owner_id, title, s.subagent_role.clone())
+            } else {
+                // 主会话自身：owner 即自己，无角色
+                (owner_id, s.title.clone(), None)
+            }
+        }
+        _ => (session_id.to_string(), String::new(), None),
+    }
 }
 
 /// 会话上下文压缩记录（持久化实体）

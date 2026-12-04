@@ -1,15 +1,16 @@
 import { useEffect, useRef, useMemo, useState } from "react";
 import { ipc } from "../ipc";
 import { currentMessages, currentSession, useStore } from "../store";
-import { DRAFT_ID, computeTurnMetrics, type Message, type SessionCompaction } from "../types";
+import { DRAFT_ID, computeTurnMetrics, type ApprovalReq, type Message, type SessionCompaction } from "../types";
 import { FloatingTaskPanel } from "./FloatingTaskPanel";
 import { GrowthCard } from "./GrowthCard";
 import { MessageItem } from "./MessageItem";
 import { ExecutionProcessBlock, groupTimelineItems } from "./ExecutionProcessBlock";
 import { ToolRetryBanner } from "./ToolRetryBanner";
-import { CompactionBanner, CompactedHistoryCard } from "./CompactionBanner";
+import { CompactedHistoryCard } from "./CompactionBanner";
 import { TruncationNoticeList } from "./TruncationNoticeCard";
 import { StepApprovalCard } from "./StepApprovalCard";
+import { ApprovalDock } from "./ApprovalDock";
 import { Bot, Plus, Sprout, ShieldCheck, AlertTriangle, Loader2, Play, RotateCcw, Zap, ChevronDown } from "./Icons";
 
 const EMPTY_PROPOSALS: any[] = [];
@@ -41,14 +42,19 @@ export function ChatView() {
   const currentIntentAlignment = useStore((s) => (s.currentId ? s.intentAlignments[s.currentId] : undefined));
   const approvals = useStore((s) => s.approvals);
 
-  const stepApprovalReq = useMemo(() => {
-    if (!currentId) return null;
-    return Object.values(approvals).find(
+  // 步数上限审核卡片列表：按归属会话过滤（子任务触发的审批也要在父会话视图可见），
+  // 且必须全量渲染 —— 多个子任务同时等步数扩展时不能只显示第一条
+  const stepApprovalReqs = useMemo(() => {
+    if (!currentId) return [] as ApprovalReq[];
+    return Object.values(approvals).filter(
       (a) =>
-        a.sessionId === currentId &&
+        // 归属判定以 ownerSessionId 为准（关键修复：子任务触发的审批也要在父会话可见）；
+        // 旧载荷可能没有该字段，回退到 sessionId 精确匹配保证向下兼容
+        (a.ownerSessionId ?? a.sessionId) === currentId &&
         (a.kind === "step_extension" || a.risk === "step_extension" || a.toolName === "step_extension")
-    ) ?? null;
+    );
   }, [currentId, approvals]);
+  const hasStepApproval = stepApprovalReqs.length > 0;
   const intentAlignments = useStore((s) => s.intentAlignments);
   // 临时空间对话：合并点（含）之前的消息永久不可编辑重发
   const mergedBoundary = session?.mergedSeq ?? null;
@@ -61,7 +67,7 @@ export function ChatView() {
 
   const lastMsg = msgs[msgs.length - 1];
   const isInterruptedOrFailed = useMemo(() => {
-    if (running || !currentId || msgs.length === 0 || stepApprovalReq) return false;
+    if (running || !currentId || msgs.length === 0 || hasStepApproval) return false;
     // 0. 长任务防护：如果当前会话关联的长任务已完成 (completed) 或主动取消 (cancelled)，或在推进/暂停中，绝不展示异常恢复条
     const activeTask = activeTasks[currentId];
     if (activeTask) {
@@ -317,7 +323,8 @@ export function ChatView() {
     <div className="flex-1 min-h-0 relative z-0 flex flex-col">
       <FloatingTaskPanel />
       <ToolRetryBanner />
-      <CompactionBanner />
+      {/* 统一审批坞：左侧浮窗（与右侧任务看板镜像对称），点击小条展开为浮动列表 */}
+      {currentId && currentId !== DRAFT_ID && <ApprovalDock ownerSessionId={currentId} />}
       <TruncationNoticeList />
       <div className="flex-1 overflow-y-auto" ref={boxRef} onScroll={onScroll}>
         <div className={`max-w-[820px] mx-auto px-4 pt-6 ${isTempConv ? "pb-16" : "pb-6"} flex flex-col gap-5`}>
@@ -395,9 +402,13 @@ export function ChatView() {
               <span>交付前 SOP 自检已通过 (<code className="bg-panel2 px-1.5 py-0.5 rounded text-[12px] font-mono text-emerald-300 border border-emerald-500/20">{currentSopStatus.command}</code>)</span>
             </div>
           )}
-          {/* 步数耗尽原地挂起时的吸底审核卡片 */}
-          {stepApprovalReq && !readOnly && (
-            <StepApprovalCard request={stepApprovalReq} />
+          {/* 步数耗尽原地挂起时的吸底审核卡片（全量列表，支持多子任务并存） */}
+          {!readOnly && stepApprovalReqs.length > 0 && (
+            <div className="flex flex-col gap-2">
+              {stepApprovalReqs.map((req) => (
+                <StepApprovalCard key={req.eventId} request={req} />
+              ))}
+            </div>
           )}
           {/* 中断或异常失败时的恢复操作栏 */}
           {isInterruptedOrFailed && !readOnly && currentId && (

@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { ipc } from "./ipc";
-import { DRAFT_ID, isSessionNonTerminal, resolveActiveModel, samePath, sortMessages, type ApprovalReq, type ApprovalRule, type Attachment, type CollaboratorCreateInput, type CollaboratorUpdateInput, type CompactionReq, type CurrentBoard, type DataStatus, type GrowthItem, type ActiveStepState, type Message, type Project, type QueuedItem, type Session, type SessionCompaction, type SessionModelsUpdateInput, type Settings, type TempAlloc, type TempInfo, type ToolEvent, type ToolRetryGuidanceEvent, type ToolRetryStatus, type TruncationNotice, type LongTask, type SubagentsWaitHeartbeat, type TaskCheckpoint, type TaskSubItem, type FocusFloatingTarget, type PlanSummary, type IntentAlignmentEvent, type IntentInterventionRequest } from "./types";
+import { DRAFT_ID, isSessionNonTerminal, resolveActiveModel, samePath, sortMessages, type ApprovalReq, type ApprovalRule, type Attachment, type CollaboratorCreateInput, type CollaboratorUpdateInput, type CompactionReq, type CurrentBoard, type DataStatus, type GrowthItem, type ActiveStepState, type Message, type Project, type QueuedItem, type Session, type SessionCompaction, type SessionModelsUpdateInput, type Settings, type TempAlloc, type TempInfo, type ToolEvent, type ToolRetryGuidanceEvent, type ToolRetryStatus, type TruncationNotice, type LongTask, type SubagentsWaitHeartbeat, type TaskCheckpoint, type TaskSubItem, type FocusFloatingTarget, type PlanSummary, type IntentAlignmentEvent, type IntentInterventionRequest, type SidebarPendingItem } from "./types";
 
 
 export interface EditingMessageTarget {
@@ -318,6 +318,8 @@ interface Store {
   intentAlignments: Record<string, IntentAlignmentEvent>;
   pendingIntentIntervention: IntentInterventionRequest | null;
   pendingCompactions: Record<string, CompactionReq>;
+  /** 统一审批侧栏待办缓存（按归属根会话 ID 索引，服务端 list_sidebar_pending 为权威源） */
+  sidebarPending: Record<string, SidebarPendingItem[]>;
   sessionCompactions: Record<string, SessionCompaction[]>;
   /** 上下文硬截断提醒列表（不阻塞对话，用户可手动逐条关闭或批量关闭） */
   truncationNotices: TruncationNotice[];
@@ -533,6 +535,12 @@ interface Store {
   onCompactionRequest: (r: CompactionReq) => void;
   compactionDone: (eventId: string) => void;
   onCompactionTimeout: (eventId: string) => void;
+  /** 拉取并全量替换某归属会话的侧栏待办（权威源） */
+  loadSidebarPending: (ownerSessionId: string) => Promise<void>;
+  /** 暂停压缩倒计时（打开详情弹窗时调用），转手动模式：后端不再自动应用 */
+  pauseCompaction: (eventId: string) => Promise<void>;
+  /** 确认 settled（已自动应用/自动通过）条目，从侧栏移除 */
+  acknowledgeSettled: (eventId: string) => Promise<void>;
   onCompactionApplied: (c: SessionCompaction) => void;
   onSessionCompacted: (sessionId?: string) => Promise<void>;
   refreshSessionCompactions: (sessionId: string) => Promise<void>;
@@ -976,6 +984,7 @@ export const useStore = create<Store>((set, get) => ({
   intentAlignments: {},
   pendingIntentIntervention: null,
   pendingCompactions: {},
+  sidebarPending: {},
   sessionCompactions: {},
   truncationNotices: [],
   toolOutputs: {},
@@ -1843,6 +1852,7 @@ export const useStore = create<Store>((set, get) => ({
     });
 
     // 4. 静默拉取/刷新运行态快照与协作者/任务列表
+    void get().loadSidebarPending(id);
     void get().refreshSessionCompactions(id);
     void get().syncSessionActiveState(id);
     void get().loadCollaborators(id);
@@ -2286,6 +2296,9 @@ export const useStore = create<Store>((set, get) => ({
 
   onApprovalRequest(r) {
     set((st) => ({ approvals: { ...st.approvals, [r.eventId]: r } }));
+    // 事件到达后按归属会话刷新侧栏权威列表（子任务审批也能在父会话侧栏出现）
+    const cur = get().currentId;
+    if (cur) void get().loadSidebarPending(cur);
   },
 
   approvalDone(eventId) {
@@ -2294,6 +2307,8 @@ export const useStore = create<Store>((set, get) => ({
       delete a[eventId];
       return { approvals: a };
     });
+    const cur = get().currentId;
+    if (cur) void get().loadSidebarPending(cur);
   },
 
   onCompactionRequest(r) {
@@ -2308,6 +2323,8 @@ export const useStore = create<Store>((set, get) => ({
         },
       },
     }));
+    const cur = get().currentId;
+    if (cur) void get().loadSidebarPending(cur);
   },
 
   compactionDone(eventId) {
@@ -2316,22 +2333,91 @@ export const useStore = create<Store>((set, get) => ({
       delete a[eventId];
       return { pendingCompactions: a };
     });
+    const cur = get().currentId;
+    if (cur) void get().loadSidebarPending(cur);
   },
 
   onCompactionTimeout(eventId) {
+    // v1.0：后端超时自动应用后条目仍保留在 map 中（settled=true），此处仅本地打标记，
+    // 条目常驻直到用户点「我知道了」（acknowledgeSettled），严格满足 R7。
     set((st) => {
       const existing = st.pendingCompactions[eventId];
-      if (!existing) return {};
+      const syncSidebar = (list: SidebarPendingItem[] | undefined) =>
+        list?.map((it) =>
+          it.type === "compaction" && it.eventId === eventId ? { ...it, settled: true, timedOut: true } : it,
+        );
+      const nextSidebar: Record<string, SidebarPendingItem[]> = {};
+      for (const [owner, list] of Object.entries(st.sidebarPending)) {
+        const nextList = syncSidebar(list);
+        if (nextList) nextSidebar[owner] = nextList;
+      }
       return {
-        pendingCompactions: {
-          ...st.pendingCompactions,
-          [eventId]: {
-            ...existing,
-            timedOut: true,
-          },
-        },
+        pendingCompactions: existing
+          ? { ...st.pendingCompactions, [eventId]: { ...existing, timedOut: true, settled: true } }
+          : st.pendingCompactions,
+        sidebarPending: nextSidebar,
       };
     });
+    // 超时后以服务端为权威再对齐一次（保证 owner 分桶正确）
+    const cur = get().currentId;
+    if (cur) void get().loadSidebarPending(cur);
+  },
+
+  async loadSidebarPending(ownerSessionId) {
+    if (!ownerSessionId || ownerSessionId === DRAFT_ID) return;
+    try {
+      const list = await ipc.listSidebarPending(ownerSessionId);
+      // 服务端 map 是权威源，会自然剔除已处理项 → 全量替换该 owner 的数组
+      set((st) => ({
+        sidebarPending: { ...st.sidebarPending, [ownerSessionId]: Array.isArray(list) ? list : [] },
+      }));
+    } catch {
+      // 容错：后端不可用时保留本地缓存
+    }
+  },
+
+  async pauseCompaction(eventId) {
+    try {
+      await ipc.pauseCompaction(eventId);
+    } catch {
+      // 条目可能已被处理（超时自动应用等），忽略错误
+    }
+    // 本地标记为「手动模式」：不再展示倒计时
+    set((st) => {
+      const nextSidebar: Record<string, SidebarPendingItem[]> = {};
+      for (const [owner, list] of Object.entries(st.sidebarPending)) {
+        nextSidebar[owner] = list.map((it) =>
+          it.type === "compaction" && it.eventId === eventId ? { ...it, deadlineMs: 0 } : it,
+        );
+      }
+      const existing = st.pendingCompactions[eventId];
+      return {
+        sidebarPending: nextSidebar,
+        pendingCompactions: existing
+          ? { ...st.pendingCompactions, [eventId]: { ...existing, deadlineMs: 0 } }
+          : st.pendingCompactions,
+      };
+    });
+  },
+
+  async acknowledgeSettled(eventId) {
+    // 乐观更新：先本地移除，再通知后端（后端移除后广播 resolved）
+    get().approvalDone(eventId);
+    get().compactionDone(eventId);
+    set((st) => {
+      const nextSidebar: Record<string, SidebarPendingItem[]> = {};
+      for (const [owner, list] of Object.entries(st.sidebarPending)) {
+        nextSidebar[owner] = list.filter((it) => it.eventId !== eventId);
+      }
+      return { sidebarPending: nextSidebar };
+    });
+    try {
+      await ipc.acknowledgeSettled(eventId);
+    } catch {
+      // 条目已被处理，忽略
+    }
+    const cur = get().currentId;
+    if (cur) void get().loadSidebarPending(cur);
   },
 
   onCompactionApplied(c) {

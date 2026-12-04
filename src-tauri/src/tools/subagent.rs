@@ -5,6 +5,11 @@ use super::types::*;
 use serde_json::{json, Value};
 use std::path::Path;
 
+/// 单个父会话下允许同时并行运行的子 Agent/子任务数量上限。
+/// 口径由 `store::count_parallel_children` 保证：仅统计运行中的 subprocess/subagent，
+/// 终态（completed/cancelled/failed/interrupted/stopped）与常驻 collaborator 不占槽位。
+pub const MAX_PARALLEL_SUBAGENTS: usize = 10;
+
 pub(crate) fn build_briefing_packet(
     db: &rusqlite::Connection,
     workspace: &Path,
@@ -234,12 +239,16 @@ pub(crate) async fn spawn_subagent_tool(args: &Value, ctx: &ToolCtx) -> Result<S
         if p.session_type == "subagent" || p.parent_session_id.is_some() {
             return Err("子 Agent 不允许递归创建新的子 Agent，请直接由当前子 Agent 完成指定任务。".into());
         }
-        let subs = crate::store::list_subagents(&db, parent_id)?;
-        (p, subs.len())
+        // 并行槽位口径：仅统计运行中的 subprocess/subagent，终态与 collaborator 不占坑
+        let count = crate::store::count_parallel_children(&db, parent_id)?;
+        (p, count)
     };
 
-    if current_subs_count >= 10 {
-        return Err("子 Agent 数量已达上限 (10)，请等待部分子任务完成或停止后再创建。".into());
+    if current_subs_count >= MAX_PARALLEL_SUBAGENTS {
+        return Err(format!(
+            "并行子任务已达上限 ({} 个)，请先收敛已派发的子任务再创建新的。",
+            MAX_PARALLEL_SUBAGENTS
+        ));
     }
 
     // 子 Agent 工作区严格与父会话保持完全一致

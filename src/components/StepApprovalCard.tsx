@@ -3,6 +3,7 @@ import { Clock, Plus, Play, XCircle, CheckCircle2, Loader2 } from "lucide-react"
 import { ApprovalReq } from "../types";
 import { ipc } from "../ipc";
 import { useStore } from "../store";
+import { useDeadlineCountdown } from "./ApprovalDock";
 
 interface StepApprovalCardProps {
   request: ApprovalReq;
@@ -10,14 +11,22 @@ interface StepApprovalCardProps {
 
 export const StepApprovalCard: React.FC<StepApprovalCardProps> = ({ request }) => {
   const approvalDone = useStore((s) => s.approvalDone);
+  const acknowledgeSettled = useStore((s) => s.acknowledgeSettled);
   const pushToast = useStore((s) => s.pushToast);
 
   const currentSteps = request.stepData?.currentSteps ?? request.params?.current_steps ?? 0;
   const maxSteps = request.stepData?.maxSteps ?? request.params?.max_steps ?? 0;
   const sessionRole = request.stepData?.sessionRole ?? request.params?.session_role;
 
-  const [extraSteps, setExtraSteps] = useState<number>(20);
+  // 默认 50 步：与后端 AUTO_STEP_EXT_EXTRA 保持一致（30s 自动通过时的追加量）
+  const [extraSteps, setExtraSteps] = useState<number>(50);
   const [submitting, setSubmitting] = useState<boolean>(false);
+
+  const settled = request.settled === true;
+  const deadline = request.deadlineMs ?? 0;
+  // 已 settled 时无需倒计时
+  const remain = useDeadlineCountdown(deadline, settled);
+  const remainSec = Math.ceil(remain / 1000);
 
   const handleApprove = async (stepsToAdd?: number) => {
     const finalSteps = stepsToAdd ?? extraSteps;
@@ -50,6 +59,32 @@ export const StepApprovalCard: React.FC<StepApprovalCardProps> = ({ request }) =
     }
   };
 
+  // settled（30s 到期已自动追加 50 步）：只读展示，仅保留「我知道了」
+  if (settled) {
+    return (
+      <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-3.5 shadow-lg backdrop-blur-sm animate-in fade-in duration-200">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <CheckCircle2 size={18} className="text-emerald-400 shrink-0" />
+            <div>
+              <div className="text-[13px] font-semibold text-emerald-300">步数上限：已自动追加并续跑</div>
+              <div className="text-[11px] text-inkdim mt-0.5">
+                {request.settledNote || "30 秒无操作，已自动追加 50 步并继续运行"}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="px-3 py-1.5 rounded-lg bg-panel2/80 hover:bg-panel3 border border-edge text-ink text-[12px] font-medium transition-colors shrink-0"
+            onClick={() => void acknowledgeSettled(request.eventId)}
+          >
+            我知道了
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="rounded-xl border border-amber-500/40 bg-gradient-to-r from-amber-500/15 via-panel2/90 to-amber-500/10 p-4 shadow-lg backdrop-blur-sm animate-in fade-in slide-in-from-bottom-2 duration-200">
       <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-3">
@@ -78,6 +113,13 @@ export const StepApprovalCard: React.FC<StepApprovalCardProps> = ({ request }) =
             </div>
             <p className="text-[12px] text-inkdim mt-1 leading-relaxed">
               任务已达到当前配置的步数上限，协程已在原地安全挂起。您可以追加步数原地热续跑，或以当前进展结案收尾。
+              {deadline > 0 ? (
+                <span className="ml-1.5 font-mono text-amber-300">
+                  （{remainSec}s 后自动追加 50 步）
+                </span>
+              ) : (
+                <span className="ml-1.5 text-red-300/90">（本会话自动额度已用尽，需人工确认）</span>
+              )}
             </p>
           </div>
         </div>

@@ -998,6 +998,20 @@ export interface ApprovalReq {
   jevReason?: string | null;
   kind?: "tool" | "step_extension" | string;
   stepData?: StepExtensionData | null;
+
+  // ---- v1.0 统一审批侧栏：归属与时限 ----
+  /** 归属根会话（= parent_session_id ?? 自身 id），侧栏过滤的唯一依据 */
+  ownerSessionId?: string;
+  /** 归属会话标题（侧栏展示「来自哪个子任务」） */
+  ownerSessionTitle?: string;
+  /** 触发方角色（子会话有值，主会话为 null） */
+  ownerSessionRole?: string | null;
+  /** 服务端权威截止时刻（epoch 毫秒）；0 / undefined = 无倒计时 */
+  deadlineMs?: number;
+  /** true = 已自动通过（如步数超时），条目常驻等待用户确认 */
+  settled?: boolean;
+  /** settled 时的附加说明（如「已自动追加 50 步」） */
+  settledNote?: string | null;
 }
 
 /** 上下文自动压缩挂起请求（等待用户确认/补充） */
@@ -1017,7 +1031,32 @@ export interface CompactionReq {
   createdAt?: number;
   /** 是否已超时无操作并自动应用（此时保持展示卡片供查看，但不提供继续下一步按钮） */
   timedOut?: boolean;
+
+  // ---- v1.0 统一审批侧栏：归属与时限 ----
+  /** 归属根会话（= parent_session_id ?? 自身 id），侧栏过滤的唯一依据 */
+  ownerSessionId?: string;
+  /** 归属会话标题 */
+  ownerSessionTitle?: string;
+  /** 触发方角色（子会话有值，主会话为 null） */
+  ownerSessionRole?: string | null;
+  /** 服务端权威截止时刻（epoch 毫秒）；0 / undefined = 无倒计时 */
+  deadlineMs?: number;
+  /** true = 已自动应用，条目常驻等待用户「我知道了」 */
+  settled?: boolean;
 }
+
+/** 侧栏待办条目（后端 SidebarPendingItem 的 serde tag 序列化形态）
+ *  注意：approval 分支的请求字段被 #[serde(flatten)] 摊平，没有嵌套 req 对象。 */
+export type SidebarPendingItem =
+  | (ApprovalReq & {
+      type: "approval";
+      settled: boolean;
+      settledNote: string | null;
+    })
+  | (CompactionReq & {
+      type: "compaction";
+      settled: boolean;
+    });
 
 /** 统一上下文视口状态（单一真实源） */
 export interface ContextViewport {

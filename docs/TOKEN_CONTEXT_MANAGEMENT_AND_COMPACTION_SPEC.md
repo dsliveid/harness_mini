@@ -1,6 +1,14 @@
 # 上下文 Token 智能管理与可视化压缩技术规范
 # Context Token Management & Visual Compaction Specification
 
+> ⚠️ **部分内容已被取代（2026-12-04）**：本文档**第五章「可视化自动压缩与人机协同工作流」**中关于「前端确认卡片位置与倒计时控制」的描述，已被 [`docs/UNIFIED_APPROVAL_SIDEBAR_AND_SUBAGENT_SLOT_GOVERNANCE_SPEC.md`](./UNIFIED_APPROVAL_SIDEBAR_AND_SUBAGENT_SLOT_GOVERNANCE_SPEC.md) **取代**：
+> - 压缩确认卡片由**会话内嵌横幅**迁至**右侧统一审批坞（ApprovalDock）**；
+> - 新增**可暂停倒计时**（点「查看」即转手动模式，后端 `pause_flag` 生效，不再 30 秒自动应用）；
+> - 自动应用后条目**常驻侧栏**，需用户显式确认才消失；
+> - 子任务/协作者的压缩确认由 `AutoApplySilent` 统一改为 `PromptUserWithTimeout`，与主会话同流程。
+>
+> 本文档其余章节（Token 计量、压缩范围评估、原子轮次截断兜底、持久化与 IPC 契约、测试标准）**继续有效**，未受本次变更影响。
+
 本文档详细阐述 `harness_mini` 在面对长对话、复杂工具调用及海量代码交互时，针对 **上下文 Token 限制、智能摘要压缩、模型窗口差异化配置与兜底原子轮次截断** 的完整系统设计、实现架构与技术规范。
 
 ---

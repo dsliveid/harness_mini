@@ -651,6 +651,14 @@ pub async fn propose_and_execute_compaction(
     );
 
     let timeout_secs = 30u64;
+    let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+    let deadline_ms = now_ms + timeout_secs * 1000;
+
+    // 归属根会话解析（侧栏过滤唯一依据）
+    let (owner_session_id, owner_session_title, owner_session_role) = {
+        let db = state.db.lock();
+        crate::models::resolve_owner(&db, session_id)
+    };
 
     let req = CompactionRequest {
         event_id: event_id.clone(),
@@ -663,6 +671,10 @@ pub async fn propose_and_execute_compaction(
         tokens_before: candidate_tokens,
         summary: initial_summary.clone(),
         timeout_seconds: timeout_secs,
+        owner_session_id,
+        owner_session_title,
+        owner_session_role,
+        deadline_ms: 0, // AutoApplySilent 时为 0；PromptUserWithTimeout 时下文注入
     };
 
     let decision = match confirm_policy {
@@ -682,11 +694,19 @@ pub async fn propose_and_execute_compaction(
             }
         }
         CompactionConfirmPolicy::PromptUserWithTimeout => {
+            let mut req = req;
+            req.deadline_ms = deadline_ms;
+            let pause_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
             state.compactions.lock().insert(
                 event_id.clone(),
                 crate::PendingCompaction {
                     session_id: session_id.to_string(),
+                    owner_session_id: req.owner_session_id.clone(),
+                    req: req.clone(),
+                    settled: false,
                     tx,
+                    pause_flag: pause_flag.clone(),
                 },
             );
 
@@ -695,27 +715,72 @@ pub async fn propose_and_execute_compaction(
                 .set_pending_compaction(session_id, Some(req.clone()));
             state.emit("compaction:request", &req);
 
-            // 等待用户确认（默认阻塞等待 30 秒；超时默认应用压缩并继续）
-            match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
-                Ok(Ok(d)) => {
-                    state.snapshot.set_pending_compaction(session_id, None);
-                    d
+            // 可重入 deadline 等待（支持「点查看」→ pause_compaction 转手动模式，永不超时）
+            let mut rx = rx;
+            let mut user_decision: Option<CompactionDecision> = None;
+            let mut paused = false;
+            let mut auto_applied = false;
+
+            loop {
+                if pause_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    paused = true;
+                    break;
                 }
-                _ => {
-                    state.compactions.lock().remove(&event_id);
-                    state.snapshot.set_pending_compaction(session_id, None);
-                    state.emit(
-                        "compaction:timeout",
-                        &json!({
-                            "eventId": event_id,
-                            "sessionId": session_id,
-                            "autoApplied": true,
-                        }),
-                    );
-                    CompactionDecision {
-                        approved: true,
-                        final_summary: initial_summary.clone(),
+                let now = chrono::Utc::now().timestamp_millis() as u64;
+                if now >= deadline_ms {
+                    auto_applied = true; // 倒计时到期 → 自动应用
+                    break;
+                }
+                let remain = Duration::from_millis(deadline_ms.saturating_sub(now));
+                match tokio::time::timeout(remain.min(Duration::from_millis(500)), &mut rx).await {
+                    Ok(Ok(d)) => {
+                        user_decision = Some(d);
+                        break;
                     }
+                    Ok(Err(_)) => break, // 通道关闭：按用户放弃处理
+                    Err(_) => continue,  // 500ms 回环，重查 pause 标志与截止时刻
+                }
+            }
+
+            // 手动模式：暂停后永不超时，纯等待用户操作
+            if paused && user_decision.is_none() {
+                user_decision = match rx.await {
+                    Ok(d) => Some(d),
+                    Err(_) => None,
+                };
+            }
+
+            // 用户已处理：从 map 移除，侧栏条目随之消失
+            if let Some(d) = user_decision {
+                state.snapshot.set_pending_compaction(session_id, None);
+                state.compactions.lock().remove(&event_id);
+                d
+            } else if auto_applied {
+                // 超时自动应用：条目**保留在 map** 并置 settled，满足「只有确认后才消失」
+                if let Some(p) = state.compactions.lock().get_mut(&event_id) {
+                    p.settled = true;
+                }
+                state.snapshot.set_pending_compaction(session_id, None);
+                state.emit(
+                    "compaction:timeout",
+                    &json!({
+                        "eventId": event_id,
+                        "sessionId": session_id,
+                        "ownerSessionId": req.owner_session_id,
+                        "autoApplied": true,
+                    }),
+                );
+                CompactionDecision {
+                    approved: true,
+                    final_summary: initial_summary.clone(),
+                }
+            } else {
+                // 通道关闭（会话被停止等）：按放弃处理并清理条目
+                state.snapshot.set_pending_compaction(session_id, None);
+                state.compactions.lock().remove(&event_id);
+                CompactionDecision {
+                    approved: false,
+                    final_summary: String::new(),
                 }
             }
         }

@@ -2450,6 +2450,25 @@ pub fn list_subagents(conn: &Connection, parent_session_id: &str) -> Result<Vec<
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
+/// 统计指定父会话下「真正并行运行中」的子会话数量。
+///
+/// 口径严格性说明（对齐 list_collaborators / list_subprocesses 的类型过滤约定）：
+/// 1. 类型过滤：仅 subprocess / subagent，排除 collaborator（常驻协作者不占并行槽位）；
+/// 2. 终态排除：completed / cancelled / failed / interrupted / stopped 一律不占坑；
+/// 3. 按 parent_session_id 隔离：主任务与子任务体系天然互不影响。
+pub fn count_parallel_children(conn: &Connection, parent_session_id: &str) -> Result<usize, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sessions \
+         WHERE parent_session_id = ?1 \
+           AND session_type IN ('subprocess', 'subagent') \
+           AND status NOT IN ('completed', 'cancelled', 'failed', 'interrupted', 'stopped')",
+        params![parent_session_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n as usize)
+    .map_err(|e| e.to_string())
+}
+
 pub fn list_collaborators(conn: &Connection, parent_session_id: &str) -> Result<Vec<Session>, String> {
     let mut stmt = conn
         .prepare(&format!(

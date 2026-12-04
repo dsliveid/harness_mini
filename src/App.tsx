@@ -20,6 +20,7 @@ import { LogViewerModal } from "./components/LogViewerModal";
 import { TopBar } from "./components/TopBar";
 import { CollaboratorBar } from "./components/CollaboratorBar";
 import { CollaboratorView } from "./components/CollaboratorView";
+import { ApprovalDock } from "./components/ApprovalDock";
 import { SubagentResizeHandle } from "./components/SubagentResizeHandle";
 import { CreateCollaboratorModal } from "./components/CreateCollaboratorModal";
 import { EditCollaboratorModal } from "./components/EditCollaboratorModal";
@@ -51,6 +52,9 @@ export default function App() {
   const activeSideId = hasValidParent
     ? activeSubprocessId || activeCollaboratorId || activeSubagentId
     : null;
+  // 审批坞已改为左侧浮窗（挂在 ChatView 的 relative 容器内），不再依赖右侧分栏可见性，
+  // 因此这里不再因「存在待审批」而凭空撑开一个空侧栏。
+  const sidePanelVisible = hasValidParent && Boolean(activeSideId);
   const isCollaborator = activeCollaboratorId
     ? true
     : activeSubprocessId
@@ -100,7 +104,7 @@ export default function App() {
             </div>
           )}
         </div>
-        {activeSideId && (
+        {sidePanelVisible && (
           <>
             <SubagentResizeHandle />
             <div
@@ -110,7 +114,8 @@ export default function App() {
               }}
               className="shrink-0 flex flex-col min-h-0 overflow-hidden"
             >
-              <CollaboratorView collaboratorId={activeSideId} />
+              {/* 统一审批坞已改为左侧浮窗（见 ChatView 的 relative 容器），此处仅渲染会话详情 */}
+              {activeSideId && <CollaboratorView collaboratorId={activeSideId} />}
             </div>
           </>
         )}

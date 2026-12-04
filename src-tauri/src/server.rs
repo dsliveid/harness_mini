@@ -483,7 +483,8 @@ pub async fn dispatch_rpc(
             let event_id = params.get("eventId").and_then(|v| v.as_str()).ok_or("缺少 eventId")?.to_string();
             let decision = params.get("decision").and_then(|v| v.as_str()).ok_or("缺少 decision")?.to_string();
             let reason = params.get("reason").and_then(|v| v.as_str()).map(|s| s.to_string());
-            commands::respond_approval(st, event_id, decision, reason)?;
+            let app_handle = st.app.get().cloned().ok_or("应用未就绪")?;
+            commands::respond_approval(app_handle, st, event_id, decision, reason)?;
             Ok(Value::Null)
         }
         "respond_compaction" => {

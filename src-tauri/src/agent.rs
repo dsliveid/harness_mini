@@ -275,10 +275,30 @@ pub fn stop_session_ext(app: &AppHandle, session_id: &str, cascade_subagents: bo
     }
 
     // 2. 清理该会话挂起的审批与上下文压缩确认请求
-    state
-        .approvals
-        .lock()
-        .retain(|_, p| p.session_id != session_id);
+    //    关键：清理时必须逐个广播 resolved，否则前端 store 会残留"幽灵待审批"卡片
+    let cleared_approval_ids: Vec<String> = {
+        let mut map = state.approvals.lock();
+        let ids: Vec<String> = map
+            .iter()
+            .filter(|(_, p)| p.session_id == session_id || p.owner_session_id == session_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in &ids {
+            map.remove(id);
+        }
+        ids
+    };
+    for eid in cleared_approval_ids {
+        state.emit(
+            "approval:resolved",
+            &json!({
+                "eventId": eid,
+                "sessionId": session_id,
+                "decision": "denied",
+                "reason": "会话已停止，挂起审批自动取消",
+            }),
+        );
+    }
     let cleared_compaction_ids: Vec<String> = {
         let mut compactions = state.compactions.lock();
         let ids: Vec<String> = compactions
@@ -1657,12 +1677,18 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
                 break;
             }
 
-            // 步数耗尽原地挂起：向前端推送 step_extension 审批申请，无限期等待用户决策
+            // 步数耗尽原地挂起：向前端推送 step_extension 审批申请，30 秒后自动追加 50 步（受会话级护栏约束）
             let event_id = uuid::Uuid::new_v4().to_string();
-            let (session_role, session_title) = {
+            let (session_role, session_title, owner_id, owner_title) = {
                 let db = state.db.lock();
                 let sess = store::get_session(&db, session_id).ok().flatten();
-                (sess.as_ref().and_then(|s| s.subagent_role.clone()), sess.as_ref().map(|s| s.title.clone()))
+                let (oid, otitle, _orole) = crate::models::resolve_owner(&db, session_id);
+                (
+                    sess.as_ref().and_then(|s| s.subagent_role.clone()),
+                    sess.as_ref().map(|s| s.title.clone()),
+                    oid,
+                    otitle,
+                )
             };
             let step_req = crate::models::ApprovalRequest {
                 event_id: event_id.clone(),
@@ -1683,8 +1709,12 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
                 step_data: Some(crate::models::StepExtensionData {
                     current_steps: _step,
                     max_steps: current_max_steps,
-                    session_role,
+                    session_role: session_role.clone(),
                 }),
+                owner_session_id: owner_id,
+                owner_session_title: owner_title,
+                owner_session_role: session_role,
+                deadline_ms: 0, // 由 request_step_approval 依据护栏额度决定是否注入
             };
 
             let _ = app.emit("session:status_changed", serde_json::json!({
@@ -1730,17 +1760,15 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
         // ---- 步骤 0：仅在新一轮对话开始时（_step == 0）检测是否达到 80% 压缩线 ----
         // 单轮工具循环期间（_step >= 1）绝不中断压缩，确保连续推理与 Prefix Cache 全程高命中。
         if _step == 0 {
-            let confirm_policy = if is_subagent || session.session_type == "subprocess" {
-                crate::context::CompactionConfirmPolicy::AutoApplySilent
-            } else {
-                crate::context::CompactionConfirmPolicy::PromptUserWithTimeout
-            };
+            // 统一审批侧栏治理 v1.0：凡有父会话的子会话（subprocess / subagent / collaborator）
+            // 一律走 PromptUserWithTimeout，与主会话同一流程，统一进归属会话侧栏。
+            // AutoApplySilent 仅保留给手动触发压缩（commands::trigger_compaction）等无界面等待场景。
             let _ = check_and_trigger_compaction(
                 app,
                 &state,
                 session_id,
                 &cfg,
-                confirm_policy,
+                crate::context::CompactionConfirmPolicy::PromptUserWithTimeout,
             )
             .await;
         }
@@ -2732,6 +2760,10 @@ async fn handle_tool_call(
         } else {
             ctc.name.clone()
         };
+        let (owner_id, owner_title, owner_role) = {
+            let db = state.db.lock();
+            crate::models::resolve_owner(&db, session_id)
+        };
         let req = ApprovalRequest {
             event_id: ev.id.clone(),
             session_id: session_id.to_string(),
@@ -2744,6 +2776,10 @@ async fn handle_tool_call(
             jev_reason: None,
             kind: Some("tool".into()),
             step_data: None,
+            owner_session_id: owner_id,
+            owner_session_title: owner_title,
+            owner_session_role: owner_role,
+            deadline_ms: 0,
         };
         let decision = approval::request_approval(app, &state, req).await;
         match decision {
@@ -3023,6 +3059,10 @@ async fn handle_tool_call(
             };
 
             let jev_reason = format!("{}。详细意见: {}", decision_summary, reason_str);
+            let (owner_id, owner_title, owner_role) = {
+                let db = state.db.lock();
+                crate::models::resolve_owner(&db, session_id)
+            };
             let req = ApprovalRequest {
                 event_id: ev.id.clone(),
                 session_id: session_id.to_string(),
@@ -3035,6 +3075,10 @@ async fn handle_tool_call(
                 jev_reason: Some(jev_reason),
                 kind: Some("tool".into()),
                 step_data: None,
+                owner_session_id: owner_id,
+                owner_session_title: owner_title,
+                owner_session_role: owner_role,
+                deadline_ms: 0,
             };
 
             let decision = approval::request_approval(app, &state, req).await;
