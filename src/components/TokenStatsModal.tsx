@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ipc } from "../ipc";
 import { useStore } from "../store";
 import type { TokenStatsReport } from "../types";
@@ -49,6 +50,35 @@ export function TokenStatsModal() {
   const [data, setData] = useState<TokenStatsReport | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [hoveredBar, setHoveredBar] = useState<number | null>(null);
+  /** 柱状图容器与 Portal 浮窗引用：换算柱顶视口坐标，做 fixed 定位 */
+  const chartWrapRef = useRef<HTMLDivElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
+  /** 浮窗坐标 + 缩放原点（靠近柱子一侧，动画才自然） */
+  const [tipPos, setTipPos] = useState<{ left: number; top: number; origin: string } | null>(null);
+  /** 是否已可播放淡入动画：首帧先定位不可见，下一帧才显示，避免从 (0,0) 飞入 */
+  const [tipShown, setTipShown] = useState(false);
+  /** 是否已开启位移过渡（首次现身时不启用，否则会从 (0,0) 滑过来） */
+  const [posAnimated, setPosAnimated] = useState(false);
+  const shownRef = useRef(false);
+  const leaveTimerRef = useRef<number | null>(null);
+
+  const clearLeaveTimer = () => {
+    if (leaveTimerRef.current != null) {
+      window.clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = null;
+    }
+  };
+
+  const handleBarEnter = (i: number) => {
+    clearLeaveTimer();
+    setHoveredBar(i);
+  };
+
+  const handleBarLeave = () => {
+    clearLeaveTimer();
+    // 80ms 宽限：跨柱缝隙/热区边缘移动时不至于反复卸载重播动画
+    leaveTimerRef.current = window.setTimeout(() => setHoveredBar(null), 80);
+  };
 
   const handleDatePreset = (preset: "all" | "today" | "7d" | "30d") => {
     setDatePreset(preset);
@@ -116,6 +146,105 @@ export function TokenStatsModal() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [show, startDate, endDate, selectedProjectId]);
+
+  /**
+   * 浮窗定位（fixed + Portal，完全脱离滚动裁剪链）：
+   * 策略优先级：柱右侧 → 柱左侧 → 柱顶上方 → 柱顶下方，
+   * 尽量贴柱侧显示，绝不覆盖柱体本身；全部坐标 clamp 在视口内。
+   */
+  useLayoutEffect(() => {
+    if (hoveredBar == null) {
+      setTipPos(null);
+      setTipShown(false);
+      shownRef.current = false;
+      return;
+    }
+    const wrap = chartWrapRef.current;
+    const tip = tooltipRef.current;
+    const list = data?.byTime ?? [];
+    const d = list[hoveredBar];
+    if (!wrap || !tip || !d) return;
+
+    const wrapRect = wrap.getBoundingClientRect();
+    const tipW = tip.offsetWidth;
+    const tipH = tip.offsetHeight;
+    const GAP = 12;
+    const M = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    const count = list.length || 1;
+    const maxDayTokens = Math.max(...list.map((x) => x.totalTokens), 1);
+    const heightRatio = d.totalTokens / maxDayTokens;
+    // 与 SVG 绘制区间保持一致：基线 90%、可用高度 85%
+    const barWidthPx = (wrapRect.width * Math.min(Math.max(60 / count, 1.2), 6)) / 100;
+    const barCenterX = wrapRect.left + wrapRect.width * ((hoveredBar + 0.5) / count);
+    const barTopY = wrapRect.top + wrapRect.height * (0.9 - heightRatio * 0.85);
+
+    const clampTop = (t: number) => Math.min(Math.max(t, M), Math.max(M, vh - tipH - M));
+    const clampLeft = (l: number) => Math.min(Math.max(l, M), Math.max(M, vw - tipW - M));
+
+    const rightLeft = barCenterX + barWidthPx / 2 + GAP;
+    const leftLeft = barCenterX - barWidthPx / 2 - GAP - tipW;
+    const aboveTop = barTopY - tipH - GAP;
+
+    let left: number;
+    let top: number;
+    /** 缩放原点：指向紧邻的柱子一侧，让入场动画看起来是从柱子长出来的 */
+    let origin: string;
+
+    if (rightLeft + tipW <= vw - M) {
+      // 1) 柱子右侧
+      left = rightLeft;
+      top = clampTop(barTopY);
+      origin = "left top";
+    } else if (leftLeft >= M) {
+      // 2) 柱子左侧
+      left = leftLeft;
+      top = clampTop(barTopY);
+      origin = "right top";
+    } else if (aboveTop >= M) {
+      // 3) 柱顶上方（悬浮在图表卡片之上，不压柱体）
+      left = clampLeft(barCenterX - tipW / 2);
+      top = aboveTop;
+      origin = "center bottom";
+    } else {
+      // 4) 兜底：柱顶下方，仍夹在视口内
+      left = clampLeft(barCenterX - tipW / 2);
+      top = clampTop(barTopY + GAP);
+      origin = "center top";
+    }
+
+    const next = { left, top, origin };
+    setTipPos(next);
+    // 只有"首次现身"才播入场动画；在柱子间平移时保持可见、仅做位移动画，避免闪烁重播
+    if (!shownRef.current) {
+      shownRef.current = true;
+      setTipShown(false);
+      setPosAnimated(false);
+      // 等浏览器应用新坐标后的下一帧再显示，动画起点必然是正确位置
+      requestAnimationFrame(() => {
+        setTipShown(true);
+        // 显示后再放开位移过渡，柱子间切换才有平滑滑动而不闪
+        requestAnimationFrame(() => setPosAnimated(true));
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hoveredBar, data]);
+
+  useEffect(() => () => clearLeaveTimer(), []);
+
+  // 滚动时浮窗坐标会失效（fixed 不跟随滚动容器），直接收起避免错位
+  useEffect(() => {
+    if (hoveredBar == null) return;
+    const hide = () => setHoveredBar(null);
+    window.addEventListener("scroll", hide, true);
+    window.addEventListener("resize", hide, true);
+    return () => {
+      window.removeEventListener("scroll", hide, true);
+      window.removeEventListener("resize", hide, true);
+    };
+  }, [hoveredBar]);
 
   if (!show) return null;
 
@@ -508,7 +637,7 @@ export function TokenStatsModal() {
                     </div>
 
                     {/* SVG 渲染 */}
-                    <div className="h-56 w-full relative">
+                    <div ref={chartWrapRef} className="h-56 w-full relative">
                       <svg className="w-full h-full overflow-visible" preserveAspectRatio="none">
                         {/* 辅助水平网格线 */}
                         {[0.25, 0.5, 0.75, 1].map((ratio) => (
@@ -555,10 +684,19 @@ export function TokenStatsModal() {
                           return (
                             <g
                               key={d.date}
-                              onMouseEnter={() => setHoveredBar(i)}
-                              onMouseLeave={() => setHoveredBar(null)}
+                              onMouseEnter={() => handleBarEnter(i)}
+                              onMouseLeave={handleBarLeave}
                               className="cursor-pointer transition-opacity"
                             >
+                              {/* 透明命中热区：整列可触发浮窗（覆盖柱体所在高度区间） */}
+                              <rect
+                                x={`${Math.max(0, xCenter - gap / 2)}%`}
+                                y={`${Math.min(yTotal - 2, 80)}%`}
+                                width={`${gap}%`}
+                                height={`${Math.max(90 - yTotal, 8) + 4}%`}
+                                fill="none"
+                                pointerEvents="all"
+                              />
                               {/* 输出 Token 柱 (顶部绿色) */}
                               <rect
                                 x={`${x}%`}
@@ -592,13 +730,24 @@ export function TokenStatsModal() {
                           );
                         })}
                       </svg>
+                    </div>
 
-                      {/* 鼠标悬停 Tooltip 浮层 */}
-                      {hoveredBar != null && byTime[hoveredBar] && (
+                    {/* 鼠标悬停 Tooltip 浮层：Portal 到 body，脱离滚动裁剪链，不压柱体 */}
+                    {hoveredBar != null && byTime[hoveredBar] &&
+                      createPortal(
                         <div
-                          className="absolute pointer-events-none -top-2 z-20 bg-panel3 border border-edge/80 rounded-xl px-3 py-2 shadow-xl text-[11px] transform -translate-x-1/2 -translate-y-full animate-in fade-in zoom-in-95 duration-100"
+                          ref={tooltipRef}
+                          className="fixed pointer-events-none z-[120] rounded-xl px-3 py-2 text-[11px] shadow-2xl border border-edge/70 bg-panel3/85 backdrop-blur-md"
                           style={{
-                            left: `${(hoveredBar * (100 / byTime.length)) + (50 / byTime.length)}%`,
+                            left: `${tipPos?.left ?? 0}px`,
+                            top: `${tipPos?.top ?? 0}px`,
+                            maxWidth: "min(300px, 80vw)",
+                            transformOrigin: tipPos?.origin ?? "left top",
+                            opacity: tipShown ? 1 : 0,
+                            transform: tipShown ? "scale(1)" : "scale(0.94)",
+                            transition: posAnimated
+                              ? "opacity 120ms ease-out, transform 140ms cubic-bezier(0.16, 1, 0.3, 1), left 160ms ease-out, top 160ms ease-out"
+                              : "opacity 120ms ease-out, transform 140ms cubic-bezier(0.16, 1, 0.3, 1)",
                           }}
                         >
                           <div className="font-semibold text-ink mb-1">{byTime[hoveredBar].date}</div>
@@ -611,9 +760,9 @@ export function TokenStatsModal() {
                           </div>
                           <div className="text-inkdim mt-0.5">输出: {byTime[hoveredBar].completionTokens.toLocaleString()} tokens</div>
                           <div className="text-inkdim mt-0.5">对话轮次: {byTime[hoveredBar].messageCount} 次</div>
-                        </div>
+                        </div>,
+                        document.body,
                       )}
-                    </div>
 
                     {/* 日期 X 轴简标 */}
                     <div className="flex justify-between text-[10px] text-inkdim/60 mt-2 pt-2 border-t border-edge/30 font-mono">
