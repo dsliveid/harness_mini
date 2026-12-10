@@ -109,7 +109,7 @@ export function computeContextUsage(
       activeTokens += estimateTokens(text);
       if (m.attachments) {
         for (const att of m.attachments) {
-          activeTokens += att.is_image ? 1000 : 200;
+          activeTokens += att.isImage ? 1000 : 200;
         }
       }
     }
@@ -122,7 +122,7 @@ export function computeContextUsage(
       est += estimateTokens(text);
       if (m.attachments) {
         for (const att of m.attachments) {
-          est += att.is_image ? 1000 : 200;
+          est += att.isImage ? 1000 : 200;
         }
       }
     }

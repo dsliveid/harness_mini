@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { ipc } from "./ipc";
+import { normalizeAttachments } from "./utils/image";
 import { DRAFT_ID, isSessionNonTerminal, resolveActiveModel, samePath, sortMessages, type ApprovalReq, type ApprovalRule, type Attachment, type CollaboratorCreateInput, type CollaboratorUpdateInput, type CompactionReq, type CurrentBoard, type DataStatus, type GrowthItem, type ActiveStepState, type Message, type Project, type QueuedItem, type Session, type SessionCompaction, type SessionModelsUpdateInput, type Settings, type TempAlloc, type TempInfo, type ToolEvent, type ToolRetryGuidanceEvent, type ToolRetryStatus, type TruncationNotice, type LongTask, type SubagentsWaitHeartbeat, type TaskCheckpoint, type TaskSubItem, type FocusFloatingTarget, type PlanSummary, type IntentAlignmentEvent, type IntentInterventionRequest, type SidebarPendingItem } from "./types";
 
 
@@ -753,6 +754,22 @@ function mergeToolEvents(localEvs: ToolEvent[] = [], fetchedEvs: ToolEvent[] = [
   }
 
   return merged;
+}
+
+/**
+ * 消息附件契约归一化：后端返回的 Message.attachments 可能带 snake_case 旧拼写，
+ * 在所有消息落库入口统一收敛为 Attachment camelCase 契约（isImage / mimeType）。
+ */
+export function normalizeMessageAttachments<T extends { attachments?: any[] | null }>(msgs: T[]): T[] {
+  if (!Array.isArray(msgs) || msgs.length === 0) return msgs;
+  let changed = false;
+  const out = msgs.map((m) => {
+    if (!m || !Array.isArray(m.attachments) || m.attachments.length === 0) return m;
+    const normalized = normalizeAttachments(m.attachments);
+    changed = true;
+    return { ...m, attachments: normalized };
+  });
+  return changed ? out : msgs;
 }
 
 /**
@@ -1798,11 +1815,12 @@ export const useStore = create<Store>((set, get) => ({
     try {
       const page = await ipc.getSessionTurns(id, undefined, 2);
       if (currentToken !== latestSelectSessionToken) return;
+      const pageMessages = normalizeMessageAttachments(page.messages);
 
       set((st) => ({
         messages: {
           ...st.messages,
-          [id]: mergeSessionMessages(st.messages[id], page.messages, {
+          [id]: mergeSessionMessages(st.messages[id], pageMessages, {
             isRunning: st.runStatus[id] === "running",
             activeMessageId: st.activeStepMap[id]?.messageId,
           }),
@@ -1921,10 +1939,11 @@ export const useStore = create<Store>((set, get) => ({
     const oldest = msgs[0].seq;
     try {
       const page = await ipc.getSessionTurns(id, oldest, 2);
+      const pageMessages = normalizeMessageAttachments(page.messages);
       set((st) => ({
         messages: {
           ...st.messages,
-          [id]: mergeSessionMessages(st.messages[id], page.messages, {
+          [id]: mergeSessionMessages(st.messages[id], pageMessages, {
             isRunning: st.runStatus[id] === "running",
             activeMessageId: st.activeStepMap[id]?.messageId,
           }),
@@ -1961,7 +1980,7 @@ export const useStore = create<Store>((set, get) => ({
   async reloadMessages(id) {
     try {
       const msgs = await ipc.getMessages(id, undefined, 200);
-      set((st) => ({ messages: { ...st.messages, [id]: sortMessages(msgs) } }));
+      set((st) => ({ messages: { ...st.messages, [id]: sortMessages(normalizeMessageAttachments(msgs)) } }));
     } catch (e) {
       get().pushToast(String(e));
     }
@@ -2927,7 +2946,7 @@ export const useStore = create<Store>((set, get) => ({
         if (collabs.some((s) => s.id === activeCollabId)) {
           if (!get().messages[activeCollabId]) {
             const msgs = await ipc.getMessages(activeCollabId, undefined, 200);
-            set((st) => ({ messages: { ...st.messages, [activeCollabId]: msgs } }));
+            set((st) => ({ messages: { ...st.messages, [activeCollabId]: normalizeMessageAttachments(msgs) } }));
           }
         } else {
           set({ activeCollaboratorId: null });
@@ -2958,7 +2977,7 @@ export const useStore = create<Store>((set, get) => ({
           if (!get().messages[activeId]) {
             const msgs = await ipc.getMessages(activeId, undefined, 200);
             set((st) => ({
-              messages: { ...st.messages, [activeId]: msgs },
+              messages: { ...st.messages, [activeId]: normalizeMessageAttachments(msgs) },
             }));
           }
         } else {
@@ -2985,10 +3004,11 @@ export const useStore = create<Store>((set, get) => ({
     set({ activeSubprocessId: id, activeCollaboratorId: null, activeSubagentId: id });
     if (id) {
       ipc.getSessionTurns(id, undefined, 2).then((page) => {
+        const pageMessages = normalizeMessageAttachments(page.messages);
         set((st) => ({
           messages: {
             ...st.messages,
-            [id]: mergeSessionMessages(st.messages[id], page.messages, {
+            [id]: mergeSessionMessages(st.messages[id], pageMessages, {
               isRunning: st.runStatus[id] === "running",
               activeMessageId: st.activeStepMap[id]?.messageId,
             }),
@@ -3008,10 +3028,11 @@ export const useStore = create<Store>((set, get) => ({
     set({ activeCollaboratorId: id, activeSubagentId: id, activeSubprocessId: null });
     if (id) {
       ipc.getSessionTurns(id, undefined, 2).then((page) => {
+        const pageMessages = normalizeMessageAttachments(page.messages);
         set((st) => ({
           messages: {
             ...st.messages,
-            [id]: mergeSessionMessages(st.messages[id], page.messages, {
+            [id]: mergeSessionMessages(st.messages[id], pageMessages, {
               isRunning: st.runStatus[id] === "running",
               activeMessageId: st.activeStepMap[id]?.messageId,
             }),
@@ -3477,7 +3498,7 @@ export const useStore = create<Store>((set, get) => ({
         if (!get().messages[activeId]) {
           const msgs = await ipc.getMessages(activeId, undefined, 200);
           set((st) => ({
-            messages: { ...st.messages, [activeId]: msgs },
+            messages: { ...st.messages, [activeId]: normalizeMessageAttachments(msgs) },
           }));
         }
       }
@@ -3490,10 +3511,11 @@ export const useStore = create<Store>((set, get) => ({
     set({ activeSubagentId: id });
     if (id) {
       ipc.getSessionTurns(id, undefined, 2).then((page) => {
+        const pageMessages = normalizeMessageAttachments(page.messages);
         set((st) => ({
           messages: {
             ...st.messages,
-            [id]: mergeSessionMessages(st.messages[id], page.messages, {
+            [id]: mergeSessionMessages(st.messages[id], pageMessages, {
               isRunning: st.runStatus[id] === "running",
               activeMessageId: st.activeStepMap[id]?.messageId,
             }),

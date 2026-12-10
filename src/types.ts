@@ -367,13 +367,17 @@ export interface ProjectLink {
   createdAt: string;
 }
 
+/**
+ * 附件数据契约（与后端 Rust `models.rs::Attachment` 的 serde camelCase 序列化严格一致）
+ * 注意：后端字段为 `mimeType` / `isImage`，切勿再使用 snake_case，否则 UI 侧判定恒为 undefined。
+ */
 export interface Attachment {
   id: string;
   name: string;
-  mime_type: string;
+  mimeType: string;
   size: number;
   path: string;
-  is_image: boolean;
+  isImage: boolean;
 }
 
 export interface Session {

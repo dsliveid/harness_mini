@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ipc } from "../ipc";
 import { useStore } from "../store";
-import { Attachment, DRAFT_ID, resolveSessionActiveModel } from "../types";
+import { Attachment, DRAFT_ID, resolveSessionActiveModel, hasModelCapability } from "../types";
 import { SafeImage } from "./SafeImage";
 import { toAssetUrl, isVisionModel, formatFileSize } from "../utils/image";
 import { ContextUsageGauge } from "./ContextUsageGauge";
@@ -497,6 +497,36 @@ export function Composer() {
     });
   };
 
+  // 典型场景：从 Excel/Word/截图工具粘贴得到的 File.name 可能为空或是 "image"/"blob"，缺少扩展名。
+  // 后端 is_img 判定与落盘文件名都依赖扩展名，这里按 mime 兜底补全（不覆盖已有正常文件名）。
+  const EXT_BY_MIME: Record<string, string> = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/gif": "gif",
+    "image/webp": "webp",
+    "image/bmp": "bmp",
+    "image/svg+xml": "svg",
+    "image/tiff": "tiff",
+    "text/plain": "txt",
+    "text/markdown": "md",
+    "text/csv": "csv",
+    "application/json": "json",
+    "application/pdf": "pdf",
+    "application/zip": "zip",
+  };
+
+  const ensureFileName = (file: File): string => {
+    const rawName = (file.name || "").trim();
+    const m = /^(.*)\.([A-Za-z0-9]{1,12})$/.exec(rawName);
+    // name 为空或没有扩展名 → 需补名；已有正常扩展名（报告.docx / photo.png）直接沿用，绝不覆盖
+    if (m) return rawName;
+    const mime = (file.type || "").toLowerCase();
+    const sub = mime.split("/")[1]?.replace(/[^a-z0-9]/g, "") || "";
+    const ext = EXT_BY_MIME[mime] || sub || "bin";
+    return `pasted-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${ext}`;
+  };
+
   const uploadFile = async (file: File): Promise<Attachment | null> => {
     return new Promise((resolve) => {
       const reader = new FileReader();
@@ -505,7 +535,7 @@ export function Composer() {
           const base64Data = reader.result as string;
           const att = await ipc.saveAttachment({
             sessionId: editingMessage ? editingMessage.sessionId : currentId,
-            name: file.name,
+            name: ensureFileName(file),
             mimeType: file.type || "application/octet-stream",
             base64Data,
           });
@@ -600,8 +630,18 @@ export function Composer() {
       return;
     }
 
-    const hasImages = pendingAttachments.some((a) => a.is_image);
-    if (hasImages && !bypassVisionCheck && !isVisionModel(activeModel)) {
+    const hasImages = pendingAttachments.some((a) => a.isImage);
+    // 视觉能力判定：以「模型能力矩阵」为唯一事实源（用户可在模型矩阵里为任意模型勾选 vision），
+    // 仅在能力矩阵无显式配置时（resolveModelCapabilities 会回落到模型名启发式推断）才走历史正则。
+    // 旧实现直接对模型名做正则，导致用户已为该模型标注 vision 仍被误判并弹窗拦截。
+    const visionCapable =
+      hasModelCapability(
+        st.settings,
+        resolvedActive.provider?.id,
+        resolvedActive.model,
+        "vision"
+      ) || isVisionModel(activeModel);
+    if (hasImages && !bypassVisionCheck && !visionCapable) {
       setVisionWarningOpen(true);
       return;
     }
@@ -941,10 +981,11 @@ export function Composer() {
                 key={att.id}
                 className="group relative flex items-center gap-2 px-2 py-1.5 rounded-xl bg-panel border border-edge/80 text-xs shrink-0 max-w-[220px] shadow-2xs hover:border-accent/50 transition-all"
               >
-                {att.is_image ? (
+                {att.isImage ? (
                   <SafeImage
                     src={att.path}
                     alt={att.name}
+                    loading="lazy"
                     onClick={() => setLightboxImage({ src: att.path, title: att.name })}
                     className="w-7 h-7 rounded-md object-cover bg-panel2 shrink-0 cursor-zoom-in hover:opacity-90"
                     title="点击放大查看"

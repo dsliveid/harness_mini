@@ -335,6 +335,26 @@ export function MessageItem({
 
   const [purging, setPurging] = useState(false);
 
+  /**
+   * 附件点击统一分发：
+   * - 图片：打开灯箱放大（保持原有 cursor-zoom 语义）；
+   * - 其他文件：打开内置 FileViewer 窗口预览。
+   * 消息气泡与输入框缩略图采用同一套交互，避免两处行为不一致。
+   */
+  const handleAttachmentClick = (att: { isImage: boolean; path: string; name: string }) => {
+    if (att.isImage) {
+      setLightboxImage({ src: att.path, title: att.name });
+      return;
+    }
+    void ipc.openFileViewer({
+      id: `file:${att.path}`,
+      type: "file",
+      title: att.name,
+      path: att.path,
+      workspacePath: sessionWorkspace,
+    });
+  };
+
   const [copied, setCopied] = useState(false);
 
   const [forking, setForking] = useState(false);
@@ -687,105 +707,67 @@ export function MessageItem({
 
             )}
 
-            {/* 附件展示：图片网格与文件列表 */}
+            {/* 附件展示：与输入框完全一致的横向缩略图 chip 条（图片/文件统一 28×28 小图，不占高度） */}
 
             {msg.attachments && msg.attachments.length > 0 && (
 
-              <div className="space-y-2 mb-2">
+              <div className="flex flex-wrap items-center gap-2 mb-2">
 
-                {/* 图片九宫格/响应式网格 */}
+                {msg.attachments.map((att) => (
 
-                {msg.attachments.some((a) => a.is_image) && (
+                  <div
 
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    key={att.id}
 
-                    {msg.attachments
+                    onClick={() => handleAttachmentClick(att)}
 
-                      .filter((a) => a.is_image)
+                    title={att.isImage ? "点击放大查看" : "点击预览文件"}
 
-                      .map((att) => (
+                    className="group/att relative flex items-center gap-2 px-2 py-1.5 rounded-xl bg-panel3/40 border border-edge/80 text-xs max-w-[220px] shadow-2xs cursor-pointer hover:border-accent/60 transition-all"
 
-                        <div
+                  >
 
-                          key={att.id}
+                    {att.isImage ? (
 
-                          onClick={() => setLightboxImage({ src: att.path, title: att.name })}
+                      <SafeImage
 
-                          className="group/img relative rounded-xl overflow-hidden border border-edge/80 bg-panel3/40 aspect-square cursor-zoom-in shadow-2xs hover:border-accent/60 transition-all"
+                        src={att.path}
 
-                        >
+                        alt={att.name}
 
-                          <SafeImage
+                        loading="lazy"
 
-                            src={att.path}
+                        className="w-7 h-7 rounded-md object-cover bg-panel2 shrink-0 group-hover/att:opacity-90"
 
-                            alt={att.name}
+                      />
 
-                            className="w-full h-full object-cover group-hover/img:scale-105 transition-transform duration-200"
+                    ) : (
 
-                          />
+                      <div className="w-7 h-7 rounded-md bg-accent/10 border border-accent/20 flex items-center justify-center text-accent shrink-0">
 
-                          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent p-1.5 opacity-0 group-hover/img:opacity-100 transition-opacity">
+                        <File size={14} />
 
-                            <div className="text-[11px] text-white truncate font-medium">{att.name}</div>
+                      </div>
 
-                          </div>
+                    )}
 
-                        </div>
+                    <div className="min-w-0 flex-1">
 
-                      ))}
+                      <div className="font-medium text-ink truncate text-[11.5px]" title={att.name}>
 
-                  </div>
+                        {att.name}
 
-                )}
+                      </div>
 
+                      <div className="text-[10px] text-inkdim">{formatFileSize(att.size)}</div>
 
+                    </div>
 
-                {/* 通用文件列表卡片 */}
-
-                {msg.attachments.some((a) => !a.is_image) && (
-
-                  <div className="flex flex-col gap-1.5">
-
-                    {msg.attachments
-
-                      .filter((a) => !a.is_image)
-
-                      .map((att) => (
-
-                        <div
-
-                          key={att.id}
-
-                          className="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-panel3/40 border border-edge text-xs shadow-2xs"
-
-                        >
-
-                          <div className="w-7 h-7 rounded-lg bg-accent/15 border border-accent/30 flex items-center justify-center text-accent shrink-0">
-
-                            <File size={15} />
-
-                          </div>
-
-                          <div className="min-w-0 flex-1">
-
-                            <div className="font-medium text-ink truncate text-[12px]" title={att.name}>
-
-                              {att.name}
-
-                            </div>
-
-                            <div className="text-[10px] text-inkdim">{formatFileSize(att.size)}</div>
-
-                          </div>
-
-                        </div>
-
-                      ))}
+                    <ChevronRight size={12} className="text-inkdim/60 shrink-0 opacity-0 group-hover/att:opacity-100 transition-opacity" />
 
                   </div>
 
-                )}
+                ))}
 
               </div>
 

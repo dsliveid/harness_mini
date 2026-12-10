@@ -1136,21 +1136,28 @@ pub async fn save_attachment(
         return Err("缺少 base64_data 或 source_path".into());
     };
 
-    let is_img = mime_type.starts_with("image/")
+    // 先读取一次文件头 512 字节，供图片魔数判定与 mime 纠偏共用（避免重复 IO）。
+    let head = {
+        use std::io::Read;
+        let mut buf = [0u8; 512];
+        match std::fs::File::open(&target_path).and_then(|mut f| f.read(&mut buf)) {
+            Ok(n) => buf[..n].to_vec(),
+            Err(_) => Vec::new(),
+        }
+    };
+
+    // 图片判定：魔数优先、mime 与扩展名兜底。
+    // 从 Excel/Word 粘贴或截图工具生成的附件，name 可能无扩展名（blob）且 mime_type 为空或
+    // application/octet-stream，仅靠 mime_type/扩展名会漏判为普通文件导致前端无法预览。
+    let magic_is_image = crate::models::detect_image_mime_and_ext(&head).is_some();
+    let is_img = magic_is_image
+        || mime_type.starts_with("image/")
         || ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg"]
             .iter()
             .any(|ext| name.to_lowercase().ends_with(ext));
 
     // 若为图片附件，基于真实文件头魔数纠偏 mime_type（防止 .png 扩展名的 JPEG 图片被错标为 image/png）
     let resolved_mime = if is_img {
-        let head = {
-            use std::io::Read;
-            let mut buf = [0u8; 512];
-            match std::fs::File::open(&target_path).and_then(|mut f| f.read(&mut buf)) {
-                Ok(n) => buf[..n].to_vec(),
-                Err(_) => Vec::new(),
-            }
-        };
         let fallback = if !mime_type.is_empty() && mime_type != "application/octet-stream" {
             Some(mime_type.as_str())
         } else {
