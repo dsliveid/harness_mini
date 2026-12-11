@@ -296,6 +296,46 @@ impl Default for SettingsData {
     }
 }
 
+/// 生效上下文上限的解析来源层级（用于设置页如实展示，消除口径误导）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextLimitSource {
+    /// 来自 `provider_id:model` 精确键
+    ProviderModel,
+    /// 来自模型名键
+    Model,
+    /// 来自模型名启发式推断
+    Inferred,
+    /// 回落到全局默认 `contextTokenLimit`
+    GlobalDefault,
+}
+
+impl ContextLimitSource {
+    /// 中文来源说明（前端直接消费，避免各处硬编码文案漂移）。
+    pub fn label(self) -> &'static str {
+        match self {
+            ContextLimitSource::ProviderModel => "厂商+模型精确配置",
+            ContextLimitSource::Model => "模型配置表",
+            ContextLimitSource::Inferred => "模型名启发式推断",
+            ContextLimitSource::GlobalDefault => "全局默认值",
+        }
+    }
+}
+
+/// 生效上下文上限及其来源（`Settings::resolve_context_limit_explained` 的返回体）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContextLimitResolution {
+    pub value: usize,
+    pub source: ContextLimitSource,
+}
+
+impl ContextLimitResolution {
+    /// 用于日志/设置页展示的单行说明，例如 `800000（来自 模型配置表）`。
+    pub fn describe(&self) -> String {
+        format!("{}（来自 {}）", self.value, self.source.label())
+    }
+}
+
 /// 根据模型名称启发式推断预设上下文上限
 pub fn infer_model_context_limit(model: &str) -> usize {
     let lower = model.to_lowercase();
@@ -423,20 +463,33 @@ impl SettingsData {
     /// 3. infer_model_context_limit
     /// 4. self.context_token_limit
     pub fn resolve_context_limit(&self, provider_id: Option<&str>, model: &str) -> usize {
+        self.resolve_context_limit_explained(provider_id, model).value
+    }
+
+    /// 与 `resolve_context_limit` 同源，但同时返回「值从哪一层回落而来」。
+    ///
+    /// 动机：全局 `contextTokenLimit`（默认 28000）与 `modelContextLimits`（如 800000）
+    /// 差距悬殊，历史上排障时极易误判成「上下文被截断」。本函数让设置页能够如实展示
+    /// 「生效值 + 来源层级」，从信息源头消除误导。
+    pub fn resolve_context_limit_explained(
+        &self,
+        provider_id: Option<&str>,
+        model: &str,
+    ) -> ContextLimitResolution {
         if let Some(pid) = provider_id {
             let key = format!("{}:{}", pid, model);
             if let Some(&lim) = self.model_context_limits.get(&key) {
-                return lim;
+                return ContextLimitResolution { value: lim, source: ContextLimitSource::ProviderModel };
             }
         }
         if let Some(&lim) = self.model_context_limits.get(model) {
-            return lim;
+            return ContextLimitResolution { value: lim, source: ContextLimitSource::Model };
         }
         let inferred = infer_model_context_limit(model);
         if inferred != 64_000 {
-            return inferred;
+            return ContextLimitResolution { value: inferred, source: ContextLimitSource::Inferred };
         }
-        self.context_token_limit
+        ContextLimitResolution { value: self.context_token_limit, source: ContextLimitSource::GlobalDefault }
     }
 
     /// 获取指定模型的能力列表（优先用户显式配置，缺省时启发式推断）
@@ -737,6 +790,48 @@ pub fn resolve_image_mime(bytes: &[u8], fallback_ext_or_mime: Option<&str>) -> &
 mod tests {
     use super::*;
 
+    #[test]
+    fn context_limit_resolution_reports_source_layer() {
+        // 场景复刻本次排障现场：全局默认 28000，但模型表里 deepseek-v4.1-flash 是 800000。
+        // 旧实现只返回数字，导致「17 万 prompt 是否超限」被误判；新实现把来源一并暴露。
+        let mut s = SettingsData::default();
+        s.context_token_limit = 28_000;
+        s.model_context_limits
+            .insert("deepseek-v4.1-flash".to_string(), 800_000);
+
+        let r = s.resolve_context_limit_explained(Some("6wiox4ktpjg"), "deepseek-v4.1-flash");
+        assert_eq!(r.value, 800_000);
+        assert_eq!(r.source, ContextLimitSource::Model);
+        assert!(r.describe().contains("800000"));
+
+        // 精确键优先于模型名键
+        s.model_context_limits
+            .insert("prov:deepseek-v4.1-flash".to_string(), 123_456);
+        let r2 = s.resolve_context_limit_explained(Some("prov"), "deepseek-v4.1-flash");
+        assert_eq!(r2.value, 123_456);
+        assert_eq!(r2.source, ContextLimitSource::ProviderModel);
+
+        // 无任何配置时回落到全局默认，且来源如实标注
+        let r3 = s.resolve_context_limit_explained(None, "完全不认识的模型名-xyz");
+        assert_eq!(r3.source, ContextLimitSource::GlobalDefault);
+        assert_eq!(r3.value, s.context_token_limit);
+
+        // 旧入口保持零行为变化
+        assert_eq!(s.resolve_context_limit(Some("prov"), "deepseek-v4.1-flash"), 123_456);
+    }
+
+    #[test]
+    fn context_limit_source_labels_are_non_empty() {
+        for src in [
+            ContextLimitSource::ProviderModel,
+            ContextLimitSource::Model,
+            ContextLimitSource::Inferred,
+            ContextLimitSource::GlobalDefault,
+        ] {
+            assert!(!src.label().is_empty());
+        }
+    }
+
     fn provider(id: &str, name: &str, models: &[&str]) -> ProviderCfg {
         ProviderCfg {
             id: id.into(),
@@ -929,6 +1024,10 @@ mod tests {
             bundle_bytes: 0,
             schema_version: 0,
             logical_deleted_at: None,
+            unread_kind: None,
+            subagent_status_code: None,
+            subagent_status_label: None,
+            subagent_delivered: None,
         };
 
         let (_, m) = resolve_effective_chat_model(Some(&sess), None, &s).unwrap();
@@ -1138,6 +1237,11 @@ pub struct Session {
     /// 最近一次 Run 的执行终态（'done' | 'failed' | 'interrupted' | 'cancelled' | 'running'）
     #[serde(default)]
     pub last_run_status: Option<String>,
+    /// 未读标记三态：None = 无未读；Some("completed") = 正常完成待查看（蓝点）；
+    /// Some("aborted") = 中断待查看（黄点）。仅顶层会话（parent_session_id 为空）才可能有值，
+    /// 子会话结束后折算到父会话，避免侧栏被大量子任务刷成未读。
+    #[serde(default)]
+    pub unread_kind: Option<String>,
 
     // ---- 子 Agent 状态单一事实源（统一审批/终止归因，读取时计算，不落库）----
     // 由 `enrich_session_subagent_status` 在 IPC 出口填充；DB 读写不感知这三个字段。
@@ -1243,6 +1347,7 @@ impl Default for Session {
             bundle_bytes: 0,
             schema_version: 1,
             logical_deleted_at: None,
+            unread_kind: None,
         }
     }
 }

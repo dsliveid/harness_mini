@@ -403,6 +403,14 @@ export interface Session {
   cacheHitRate?: number;
   /** 最近一次 Run 执行终态（done | failed | interrupted | cancelled | running） */
   lastRunStatus?: "done" | "failed" | "interrupted" | "cancelled" | "running" | null;
+  /**
+   * 未读标记三态（后端持久化到 sessions.unread_kind）：
+   * - `completed`：对话正常完成待查看 → 侧栏蓝点
+   * - `aborted`：对话中途中断待查看 → 侧栏黄点（优先级高于 completed）
+   * - `null` / 缺省：无未读
+   * 仅顶层会话可能有值，子会话结束折算到父会话。
+   */
+  unreadKind?: "completed" | "aborted" | null;
   /** 父会话 ID（子 Agent 进程非空） */
   parentSessionId?: string | null;
   /** 会话类型：main | subagent */
@@ -1412,19 +1420,59 @@ export function resolveModelContextLimit(
   providerId?: string | null,
   model?: string | null
 ): number {
-  if (!model) return settings.contextTokenLimit || 64_000;
+  return resolveModelContextLimitExplained(settings, providerId, model).value;
+}
+
+/** 上下文上限来源层级（与后端 models::ContextLimitSource 严格一一对应） */
+export type ContextLimitSource =
+  | "provider_model"
+  | "model"
+  | "inferred"
+  | "global_default";
+
+export interface ContextLimitResolution {
+  value: number;
+  source: ContextLimitSource;
+}
+
+const CONTEXT_LIMIT_SOURCE_LABEL: Record<ContextLimitSource, string> = {
+  provider_model: "厂商+模型精确配置",
+  model: "模型配置表",
+  inferred: "模型名启发式推断",
+  global_default: "全局默认值",
+};
+
+/**
+ * 与 resolveModelContextLimit 同源，但同时返回「值来自哪一层回落」。
+ *
+ * 动机：全局 contextTokenLimit（默认 28000）与模型表（如 800000）差距悬殊，
+ * 只展示数字会让排障者误判「上下文被截断」。展示来源层级可直接消除误导。
+ */
+export function resolveModelContextLimitExplained(
+  settings: Settings,
+  providerId?: string | null,
+  model?: string | null
+): ContextLimitResolution {
+  if (!model) {
+    return { value: settings.contextTokenLimit || 64_000, source: "global_default" };
+  }
   const limits = settings.modelContextLimits || {};
   if (providerId && limits[`${providerId}:${model}`] != null) {
-    return limits[`${providerId}:${model}`];
+    return { value: limits[`${providerId}:${model}`], source: "provider_model" };
   }
   if (limits[model] != null) {
-    return limits[model];
+    return { value: limits[model], source: "model" };
   }
   const inferred = inferModelContextLimit(model);
   if (inferred !== 64_000) {
-    return inferred;
+    return { value: inferred, source: "inferred" };
   }
-  return settings.contextTokenLimit || 64_000;
+  return { value: settings.contextTokenLimit || 64_000, source: "global_default" };
+}
+
+/** 来源层级的中文说明（单一来源，避免各处硬编码文案漂移） */
+export function contextLimitSourceLabel(source: ContextLimitSource): string {
+  return CONTEXT_LIMIT_SOURCE_LABEL[source] ?? "未知来源";
 }
 
 /** 根据模型名称启发式推断默认能力（chat 对话、image_gen 生图、vision 视觉） */

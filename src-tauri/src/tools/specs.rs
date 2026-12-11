@@ -105,16 +105,60 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "run_command",
-            description: "在工作区目录执行 shell 命令（构建、测试、git 等），实时返回输出。禁止破坏性命令。",
+            description: "在工作区目录执行 shell 命令（构建、测试、git 等）。禁止破坏性命令。\
+【重要·长命令必须后台化】构建/测试类命令（cargo build、cargo test、cargo check、cargo clippy、\
+tauri build、npm run build、npm install、msbuild 等）耗时常超过一分钟，请优先传 background=true 立即拿 job_id，\
+随后用 poll_command 轮询真实输出与退出码；切勿用同步阻塞方式死等，也绝不要把「没有输出」当成「构建成功」。\
+未显式指定时，命中长构建特征命令会自动转后台（输出不会丢失）。",
             risk: Risk::Execute,
             scope: ToolScope::Universal,
             schema: json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "要在工作区执行的 shell 命令"},
-                    "cwd": {"type": "string", "description": "相对工作区的子目录（默认工作区根目录）"}
+                    "cwd": {"type": "string", "description": "相对工作区的子目录（默认工作区根目录）"},
+                    "background": {"type": "boolean", "description": "true = 立即返回 job_id 并在后台继续执行（长构建推荐）；false = 同步等待至多 wait_secs。缺省时按命令特征自动判定"},
+                    "wait_secs": {"type": "integer", "description": "同步等待的最长秒数；超时后作业自动转后台并返回 job_id，输出不会丢失"}
                 },
                 "required": ["command"]
+            }),
+        },
+        ToolSpec {
+            name: "poll_command",
+            description: "轮询一个命令作业的当前状态、累积输出尾部与真实退出码。用于查看 background 命令的进展。",
+            risk: Risk::ReadOnly,
+            scope: ToolScope::Universal,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string", "description": "run_command 返回的作业 ID"},
+                    "tail_lines": {"type": "integer", "description": "仅返回输出末尾多少行（默认 80）"}
+                },
+                "required": ["job_id"]
+            }),
+        },
+        ToolSpec {
+            name: "kill_command",
+            description: "定向终止指定 job_id 的命令作业（仅针对本会话自身派生的进程树，精确到 PID）。",
+            risk: Risk::Execute,
+            scope: ToolScope::Universal,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string", "description": "要终止的作业 ID"}
+                },
+                "required": ["job_id"]
+            }),
+        },
+        ToolSpec {
+            name: "list_command_jobs",
+            description: "列出当前会话所有命令作业（含状态、已运行时长与命令摘要），用于排查残留后台任务。",
+            risk: Risk::ReadOnly,
+            scope: ToolScope::Universal,
+            schema: json!({
+                "type": "object",
+                "properties": {},
+                "required": []
             }),
         },
         ToolSpec {
@@ -592,19 +636,19 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "get_subagent_status",
-            description: "查询子 Agent 进程的当前执行状态（running、done、failed、cancelled）与最新进展输出摘要。",
+            description: "查询本轮对话派生的子 Agent 进程的当前执行状态（running、done、failed、cancelled）与最新进展输出摘要。缺省不混入历史轮次的旧子任务。",
             risk: Risk::ReadOnly,
             scope: ToolScope::MainOnly,
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "subagent_id": {"type": "string", "description": "可选：子 Agent ID；缺省时返回全部子 Agent 状态"}
+                    "subagent_id": {"type": "string", "description": "可选：子 Agent ID；缺省时返回本轮对话派生的全部子 Agent 状态"}
                 }
             }),
         },
         ToolSpec {
             name: "wait_subagents",
-            description: "等待一个或多个子 Agent 协作进程执行完毕，并自动获取汇总它们的执行结论、产出总结与改动文件清单。在调用 spawn_subagent 派生子任务后，应紧接着调用本工具等待汇聚。若返回提示部分子 Agent 仍处于运行中或等待审批状态，严禁直接输出最终业务结论，必须再次调用本工具继续等待，直到所有子 Agent 均达到已完成交付状态。",
+            description: "等待本轮对话派生（含恢复/驳回）的子 Agent 协作进程执行完毕，并自动获取汇总它们的执行结论、产出总结与改动文件清单。缺省只汇聚本轮对话的子任务，不会混入历史轮次的旧任务报告。在调用 spawn_subagent 派生子任务后，应紧接着调用本工具等待汇聚。若返回提示部分子 Agent 仍处于运行中或等待审批状态，严禁直接输出最终业务结论，必须再次调用本工具继续等待，直到所有子 Agent 均达到已完成交付状态。",
             risk: Risk::ReadOnly,
             scope: ToolScope::MainOnly,
             schema: json!({
@@ -613,7 +657,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                     "subagent_ids": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "可选：要等待的子 Agent ID 列表；缺省时等待全部运行中的子 Agent"
+                        "description": "可选：要等待的子 Agent ID 列表；缺省时等待本轮对话派生的全部子 Agent"
                     },
                     "timeout_seconds": {
                         "type": "integer",

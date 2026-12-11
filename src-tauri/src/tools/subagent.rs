@@ -499,14 +499,31 @@ pub(crate) async fn get_subagent_status_tool(args: &Value, ctx: &ToolCtx) -> Res
     let state = host.app.state::<crate::AppState>();
     let parent_id = &host.session_id;
 
+    // 与 wait_subagents 共用唯一收窄口径：缺省只查本轮对话派生的子会话，绝不回退全量历史；
+    // 显式指定 subagent_id 时以该 id 为准（仍校验归属）。
+    let round_ids = resolve_round_target_ids(
+        &state,
+        parent_id,
+        ctx.event_id.as_deref(),
+        target_id.map(|t| vec![t.to_string()]),
+    )?;
+    if round_ids.is_empty() {
+        return Ok(match target_id {
+            Some(t) => format!("未找到属于当前会话的子 Agent: {t}"),
+            None => "本轮对话尚未派生任何子 Agent 进程。".into(),
+        });
+    }
+
     let subs = {
         let db = state.db.lock();
-        crate::store::list_subagents(&db, parent_id)?
+        let mut list = Vec::new();
+        for id in &round_ids {
+            if let Some(s) = crate::store::get_session(&db, id)? {
+                list.push(s);
+            }
+        }
+        list
     };
-
-    if subs.is_empty() {
-        return Ok("当前会话尚未创建任何子 Agent 进程。".into());
-    }
 
     let filtered: Vec<&crate::models::Session> = if let Some(tid) = target_id {
         subs.iter().filter(|s| s.id == tid).collect()
@@ -575,6 +592,53 @@ pub(crate) async fn get_subagent_status_tool(args: &Value, ctx: &ToolCtx) -> Res
     Ok(out)
 }
 
+/// 解析本轮对话的目标子会话集合（`wait_subagents` / `get_subagent_status` 共用唯一口径）。
+///
+/// 优先级：
+/// 1. 调用方显式传入的 ids（先校验归属，丢弃不属于本父会话的 id）；
+/// 2. 本轮对话（run）派生的子会话 —— 由 `store::round_child_refs` + `store::resolve_round_children_in_catalog` 联合求解；
+/// 3. 本轮一个协同事件都没有时的兜底：本轮起点之后创建且尚未收敛的子会话。
+///
+/// ⚠️ 历史 bug：缺省直接取 `list_subagents(parent)` 会导致本轮等待把父会话全部历史轮次的
+/// 子任务报告一起汇聚出来（报告文件名 `{id}_report.md` 永不过期）。因此这里绝不能用全量列表。
+pub(crate) fn resolve_round_target_ids(
+    state: &crate::AppState,
+    parent_id: &str,
+    current_event_id: Option<&str>,
+    specified_ids: Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    // 会话库侧：解析本轮 run 引用的子会话 id 与本轮起点时间戳（不得持 state.db 锁调用）
+    let refs = state
+        .with_session_db(parent_id, |conn| {
+            crate::store::round_child_refs(conn, parent_id, current_event_id)
+        })
+        .unwrap_or_default();
+
+    if let Some(ids) = specified_ids {
+        // 显式 ids 优先，但必须校验归属，防止越界等待其它父会话的子任务
+        let db = state.db.lock();
+        let mut out: Vec<String> = Vec::new();
+        for id in ids {
+            let belongs = crate::store::get_session(&db, &id)?
+                .map(|s| s.parent_session_id.as_deref() == Some(parent_id))
+                .unwrap_or(false);
+            if belongs && !out.iter().any(|x| x == &id) {
+                out.push(id);
+            }
+        }
+        return Ok(out);
+    }
+
+    // catalog 库侧：归属校验 / 兜底筛选（本轮无协同事件时退化为「本轮起点后创建的子会话」）
+    let db = state.db.lock();
+    crate::store::resolve_round_children_in_catalog(
+        &db,
+        parent_id,
+        &refs.child_ids,
+        refs.round_start_at.as_deref(),
+    )
+}
+
 pub(crate) async fn wait_subagents_tool(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
     let host = ctx.host.as_ref().ok_or("内部错误：缺少宿主上下文")?;
     let timeout_secs = args
@@ -594,18 +658,12 @@ pub(crate) async fn wait_subagents_tool(args: &Value, ctx: &ToolCtx) -> Result<S
     let state = host.app.state::<crate::AppState>();
     let parent_id = &host.session_id;
 
-    let target_ids: Vec<String> = {
-        let db = state.db.lock();
-        let subs = crate::store::list_subagents(&db, parent_id)?;
-        if let Some(ids) = specified_ids {
-            subs.into_iter().filter(|s| ids.contains(&s.id)).map(|s| s.id).collect()
-        } else {
-            subs.into_iter().map(|s| s.id).collect()
-        }
-    };
+    // 目标集口径：显式 ids > 本轮对话派生的子会话（严禁回退到父会话全量历史子任务）
+    let target_ids: Vec<String> =
+        resolve_round_target_ids(&state, parent_id, ctx.event_id.as_deref(), specified_ids)?;
 
     if target_ids.is_empty() {
-        return Ok("没有找到需要等待的子 Agent。".into());
+        return Ok("本轮对话未派生任何子 Agent，无需等待。".into());
     }
 
     let start_wait = std::time::Instant::now();

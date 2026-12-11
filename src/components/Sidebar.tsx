@@ -129,6 +129,19 @@ const SessionRow = memo(function SessionRow({
       {isRunning && (
         <span className="w-2 h-2 rounded-full bg-green-400 animate-pulse shrink-0 shadow-[0_0_8px_rgba(74,222,128,0.6)]" title="Agent 运行中" />
       )}
+      {/* 未读标记：运行中时不显示（正在跑就谈不上"未查看的完成"）。
+          蓝点 = 正常完成待查看；黄点 = 中断待查看（中断更需关注，故黄点优先）。
+          unreadKind 由后端持久化在 sessions.unread_kind，刷新页面/重启后仍在。 */}
+      {!isRunning && s.unreadKind && (
+        <span
+          className={`w-2 h-2 rounded-full shrink-0 ${
+            s.unreadKind === "aborted"
+              ? "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.55)]"
+              : "bg-sky-500 shadow-[0_0_8px_rgba(14,165,233,0.55)]"
+          }`}
+          title={s.unreadKind === "aborted" ? "对话已中断，待查看" : "对话已完成，待查看"}
+        />
+      )}
       <div className="flex-1 min-w-0">
         <div className="truncate text-[13px]" title={s.title}>
           {s.title}
@@ -460,6 +473,25 @@ export function Sidebar() {
                             <span className="truncate text-[13px] font-medium" title={p.path ?? p.name}>
                               {p.name}
                             </span>
+                            {/* 项目未读数：琥珀色小胶囊，统计该项目下「未读顶层会话」数量。
+                                数量由前端从 children 派生（后端已有 unreadKind），零额外查询。
+                                收起项目时仍显示 —— 折叠状态下更需要这个提示。 */}
+                            {(() => {
+                              const unreadChildren = children.filter((c) => c.unreadKind);
+                              if (unreadChildren.length === 0) return null;
+                              const aborted = unreadChildren.filter((c) => c.unreadKind === "aborted").length;
+                              const title = aborted > 0
+                                ? `该项目下有 ${unreadChildren.length} 个对话待查看（其中 ${aborted} 个已中断）`
+                                : `该项目下有 ${unreadChildren.length} 个对话待查看`;
+                              return (
+                                <span
+                                  className="shrink-0 inline-flex items-center justify-center min-w-[16px] h-[15px] px-1 rounded-full text-[10px] leading-none font-semibold bg-amber-500/20 text-amber-400 border border-amber-500/40"
+                                  title={title}
+                                >
+                                  {unreadChildren.length > 99 ? "99+" : unreadChildren.length}
+                                </span>
+                              );
+                            })()}
                           </div>
                           {p.path && (
                             <button

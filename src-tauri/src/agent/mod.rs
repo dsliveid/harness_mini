@@ -10,6 +10,18 @@ use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
+// ---------- 运行生命周期子模块 ----------
+// 关注点分离：终止语义 / 交付判定 / 恢复策略各自独立成模块，均为纯函数、可独立单测。
+// 主流程（run_loop / run_once）只负责编排，不再内联散落的终止分支。
+pub mod delivery;
+pub mod recovery;
+pub mod termination;
+
+pub use termination::{
+    TerminationReason, RunTermination, TERMINATION_CAUSE_KEY, TERMINATION_CAUSE_STEP_LIMIT,
+    TERMINATION_CAUSE_USER_STOP, TERMINATION_CAUSE_PARENT_STOPPED,
+};
+
 pub struct SessionHandle {
     pub abort: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     pub active_run: Mutex<Option<String>>,
@@ -259,7 +271,9 @@ pub fn stop_session_ext(app: &AppHandle, session_id: &str, cascade_subagents: bo
     }
 
     // 1. 优先强杀该会话下全部正在运行的控制台进程树（必须在 abort 协程前强杀，防止协程终止后子进程孤立遗留）
+    //    同时清理命令作业注册表：仍在运行的作业按其 pid 精确终止，句柄一并移除。
     {
+        state.command_jobs.reap_session(session_id);
         let mut cmds = state.running_commands.lock();
         let to_cancel: Vec<String> = cmds
             .iter()
@@ -363,6 +377,16 @@ pub fn stop_session_ext(app: &AppHandle, session_id: &str, cascade_subagents: bo
             "run:status",
             &json!({"sessionId": session_id, "status": "idle"}),
         );
+        // 未读置位：用户手动停止走 abort 分支，run_loop 末尾的置位代码不会执行，
+        // 必须在此补记（否则「用户停止」这一最主要的被动中断场景会漏标黄点）。
+        // 终止归因已由 commands::stop_run 先行写入 user_stop，故此处固定按中断处理。
+        // ⚠️ 此时已释放 state.db 锁（上一代码块已结束），满足 mark_unread 的锁纪律。
+        crate::tray_badge::mark_unread_with_cause(
+            app,
+            session_id,
+            crate::tray_badge::UNREAD_ABORTED,
+            Some(TERMINATION_CAUSE_USER_STOP),
+        );
     } else {
         // 会话本就空闲（如前端状态漂移后误点停止）：补发空闲事件让前端复位
         state.emit(
@@ -418,15 +442,9 @@ pub fn stop_session_ext(app: &AppHandle, session_id: &str, cascade_subagents: bo
 // 目的：把「外部停止」与「步数预算耗尽」在数据层彻底分开，避免 wait_subagents / get_subagent_status
 // 把 cancelled 一律叙述成「步数耗尽」，进而让主模型做出错误的归因判断。
 // 契约详见 docs/SUBAGENT_TERMINATION_STATUS_SPEC.md
-
-/// session_kv 中的终止原因键；键不存在 = 非终止性结束（completed / failed / interrupted 等原有语义）
-pub const TERMINATION_CAUSE_KEY: &str = "termination_cause";
-/// 达到运行步数预算且未追加步数（唯一出口：run_loop 循环末尾的 max_steps 收尾分支）
-pub const TERMINATION_CAUSE_STEP_LIMIT: &str = "step_limit";
-/// 用户直接停止该会话（唯一出口：commands::stop_run）
-pub const TERMINATION_CAUSE_USER_STOP: &str = "user_stop";
-/// 随父会话级联停止所致（唯一出口：stop_session_ext 的 cascade 子会话分支）
-pub const TERMINATION_CAUSE_PARENT_STOPPED: &str = "parent_stopped";
+//
+// 注：常量与完整语义模型已迁至 `agent::termination`，此处仅保留存取函数。
+// （重导出见本文件顶部的 `pub use termination::{...}`）
 
 /// 持久化终止原因（幂等覆盖）。
 /// 铁律①：必须走 `with_session_db` —— session_kv 物理落在 `sessions/<id>/session.db`，
@@ -436,6 +454,20 @@ pub fn set_termination_cause(app: &AppHandle, session_id: &str, cause: &str) {
     let state = app.state::<crate::AppState>();
     let _ = state.with_session_db(session_id, |conn| {
         store::set_kv(conn, session_id, TERMINATION_CAUSE_KEY, cause)
+    });
+}
+
+/// 清除终止原因（让「键不存在 = 非终止性结束」契约重新成立）。
+///
+/// 只要某次 run 的终止结论是「非终止性」（`RunTermination::termination_cause()` 返回 None，
+/// 即正常交付），就必须在落库时同步清掉历史残留的 cause —— 否则上一次可恢复失败
+/// （如 `llm_transport`）留下的旧值会被后续读取误判成当前状态是中断。
+///
+/// 锁纪律与 `set_termination_cause` 完全一致：必须走 `with_session_db`，且调用方不得持有 `state.db`。
+pub fn clear_termination_cause(app: &AppHandle, session_id: &str) {
+    let state = app.state::<crate::AppState>();
+    let _ = state.with_session_db(session_id, |conn| {
+        store::del_kv(conn, session_id, TERMINATION_CAUSE_KEY)
     });
 }
 
@@ -894,6 +926,10 @@ pub fn extract_jev_intent(raw_text: &str) -> (bool, String) {
 async fn run_loop(app: AppHandle, session_id: String, mut trigger: Option<String>) {
     let state = app.state::<crate::AppState>();
     let mut last_outcome = RunOutcome::Done;
+    // 本次 run_loop 中**最后一次 run 自己的**终止归因。
+    // 绝不能另行回读 session_kv —— 那是跨 run 的持久通道，可能残留历史 run 的旧值
+    // （2026-12-11 bug：llm_transport 重试成功后旧值未被清除，导致正常完成被误判为中断）。
+    let mut last_cause: Option<&'static str> = None;
     loop {
         // 1. 取触发消息：显式指定，或从待执行队列取出最早一条
         let trigger_id = match trigger.take() {
@@ -943,8 +979,22 @@ async fn run_loop(app: AppHandle, session_id: String, mut trigger: Option<String
         );
 
         // 3. 运行一次 Agent 主循环
-        let (outcome, last_assistant_id, run_tokens) = run_once(&app, &session_id, &run_id, &trigger_id).await;
+        let (termination, last_assistant_id, run_tokens) = run_once(&app, &session_id, &run_id, &trigger_id).await;
+        let outcome = termination.outcome();
         last_outcome = outcome;
+        // 终止归因的唯一写入口：由 RunTermination 决定是否需要写入 session_kv。
+        // （Delivered 之类非终止性结束返回 None，绝不落库，保持「键不存在 = 非终止性结束」契约）
+        //
+        // ⚠️ 历史 bug（2026-12-11 修复）：此键只写不删。is_recoverable 的结束（如 llm_transport
+        // 首次失败）会先 mark 失败，随后 recovery 重试成功 → 最后一次 run 是 done，但 session_kv
+        // 里仍残留 `llm_transport`。后续任何正常完成都会被 `termination_cause()` 读成「中断」，
+        // 表现为本会话永远显示黄点。因此这里在非终止性结束时**必须清除残留键**。
+        match termination.termination_cause() {
+            Some(cause) => set_termination_cause(&app, &session_id, cause),
+            None => clear_termination_cause(&app, &session_id),
+        }
+        // 记录本次 run 自身的归因（供循环结束时置未读使用），与上面持久化的值同源
+        last_cause = termination.termination_cause();
         let run_duration_ms = run_start_instant.elapsed().as_millis() as u64;
         let status = match outcome {
             RunOutcome::Done => "done",
@@ -1176,6 +1226,23 @@ async fn run_loop(app: AppHandle, session_id: String, mut trigger: Option<String
         });
     }
 
+    // 未读标记置位（必须在所有 state.db 锁块之外执行：mark_unread 内部会取 data_dir 锁）。
+    // 口径统一按「本次 run 自身的终止结论」：
+    // - `last_cause == None`  → 正常完成（蓝点）
+    // - `last_cause == Some`  → 中断（黄点，含 user_stop / step_limit / llm_transport / fatal 等）
+    //
+    // ⚠️ 历史 bug（2026-12-11）：此处原先回读 `termination_cause(state, ...)`（即 session_kv），
+    // 而该键长期只写不删 → 一次可恢复失败（如 llm_transport 重试后成功）会把该会话永久标成
+    // 中断黄点。现在改为只用 run_loop 内累计的 `last_cause`，与本次 run 严格对齐。
+    //
+    // 子会话在此自动折算到父会话，故无需在子会话分支里重复调用。
+    let unread_kind = if last_cause.is_some() {
+        crate::tray_badge::UNREAD_ABORTED
+    } else {
+        crate::tray_badge::UNREAD_COMPLETED
+    };
+    crate::tray_badge::mark_unread_with_cause(&app, &session_id, unread_kind, last_cause);
+
     let _ = app.emit(
         "queue:update",
         json!({"sessionId": session_id, "items": queued_payload(&state, &session_id)}),
@@ -1325,7 +1392,11 @@ fn rescue_reasoning_deliverable(reasoning: &str) -> (String, String) {
 }
 
 /// Agent 单次运行主循环（§5.1）
-async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &str) -> (RunOutcome, Option<String>, RunTokenMetrics) {
+///
+/// 返回值第一项是 [`RunTermination`] 而非裸 [`RunOutcome`]：本函数内部**所有**结束路径
+/// 都必须通过终止语义统一模型表达（原因 + 可恢复性），由 `run_loop` 单点转译为
+/// `runs.status` 与 `session_kv.termination_cause`。这样「哪里结束、为什么结束」永远可枚举。
+async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &str) -> (RunTermination, Option<String>, RunTokenMetrics) {
     let mut last_assistant_id: Option<String> = None;
     let mut run_tokens = RunTokenMetrics::default();
     let state = app.state::<crate::AppState>();
@@ -1344,7 +1415,7 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
         )
     };
     let trigger_msg = state.with_session_db(session_id, |conn| store::get_message(conn, trigger_id)).ok().flatten();
-    let Some(session) = session else { return (RunOutcome::Failed, None, run_tokens); };
+    let Some(session) = session else { return (RunTermination::fatal(TerminationReason::Fatal), None, run_tokens); };
     let data_dir = state.data_dir.lock().clone();
     let workspace = if session.is_temp {
         if let Some(d) = &data_dir {
@@ -1359,13 +1430,13 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
     if session.is_temp {
         if let Err(e) = crate::temp::ensure_space(&state, app, &session) {
             emit_error(app, session_id, "temp", format!("临时空间准备失败: {e}"));
-            return (RunOutcome::Failed, None, run_tokens);
+            return (RunTermination::fatal(TerminationReason::Fatal), None, run_tokens);
         }
     }
     // 未绑定工作区（空字符串）的会话为纯对话模式，跳过存在性检查
     if !session.workspace_path.is_empty() && !workspace.exists() {
         emit_error(app, session_id, "workspace", format!("工作区不存在: {}", workspace.display()));
-        return (RunOutcome::Failed, None, run_tokens);
+        return (RunTermination::fatal(TerminationReason::Fatal), None, run_tokens);
     }
 
     // 动态向上继承模型配置（若当前会话未显式指定，且存在父会话，则继承父会话配置）
@@ -1401,7 +1472,7 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
             "no_model",
             "尚未配置模型厂商，请先在设置中添加厂商与模型并选择。".into(),
         );
-        return (RunOutcome::Failed, None, run_tokens);
+        return (RunTermination::fatal(TerminationReason::Fatal), None, run_tokens);
     };
     let main_has_vision = settings.has_capability(Some(&pc.id), &model, "vision");
     let effective_reasoning_effort = session
@@ -1669,6 +1740,13 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
     let mut sop_retry_count = 0usize;
     let mut tool_tracker = ToolErrorTracker::new(2);
     let mut created_plan_in_this_turn = false;
+    // ---- 交付判定所需的客观事实（每步递增，供 delivery::assess_delivery 使用）----
+    // turn_tool_success：本轮成功执行的工具次数（只读探索也算，用于识别「探索后停手」）
+    let mut turn_tool_success = 0usize;
+    // plan_updated_this_turn：本轮是否成功新建/更新方案（实质交付信号之一）
+    let mut plan_updated_this_turn = false;
+    // nudges_used：本次 run 内已注入的续跑提示次数（受 recovery::MAX_NUDGE_CONTINUATIONS 约束）
+    let mut nudges_used = 0u32;
     let mut _step = 0usize;
     let reached_max_steps;
     loop {
@@ -1836,7 +1914,7 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
             Ok(m) => m,
             Err(e) => {
                 emit_error(app, session_id, "context", e);
-                return (RunOutcome::Failed, last_assistant_id, run_tokens);
+                return (RunTermination::fatal(TerminationReason::Fatal), last_assistant_id, run_tokens);
             }
         };
 
@@ -1859,7 +1937,7 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
                 }
                 Err(e) => {
                     emit_error(app, session_id, "db", e);
-                    return (RunOutcome::Failed, last_assistant_id, run_tokens);
+                    return (RunTermination::fatal(TerminationReason::Fatal), last_assistant_id, run_tokens);
                 }
             }
         };
@@ -1882,8 +1960,14 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
         let rbuf2: std::sync::Arc<parking_lot::Mutex<String>> = std::sync::Arc::new(Mutex::new(String::new()));
 
         let mut retry_result: Option<llm::LlmResult> = None;
-        let max_stream_retries = 3u32;
-        for attempt in 1..=max_stream_retries {
+        // 若重试链最终仍失败，这里记录终止原因，交由环后统一返回（避免环内散落 return）
+        let mut llm_terminal: Option<TerminationReason> = None;
+        // 传输层与空回复各自独立计数：两类故障的上限互不挤占（策略由 recovery 表裁决）
+        let mut llm_failures: u32 = 0;
+        let mut empty_failures: u32 = 0;
+        // 硬保护上限：真正的重试策略由 recovery::recovery_for 决定，此上限只防失控死循环
+        let max_stream_attempts = 1 + recovery::MAX_TRANSIENT_RETRIES * 2;
+        for attempt in 1..=max_stream_attempts {
             if attempt > 1 {
                 // 回滚上一次尝试中刷入数据库与界面的半截内容
                 buf2.lock().clear();
@@ -1897,18 +1981,6 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
                     "message:reset",
                     json!({"sessionId": session_id, "messageId": assistant_id}),
                 );
-                let _ = app.emit(
-                    "run:retry",
-                    json!({
-                        "sessionId": session_id,
-                        "messageId": assistant_id,
-                        "attempt": attempt,
-                        "maxRetries": max_stream_retries,
-                        "reason": "网络波动断开连接，正在自动重试...",
-                    }),
-                );
-                let backoff_ms = 1000u64 * (1u64 << (attempt - 2));
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
 
             let app_text = app2.clone();
@@ -2047,6 +2119,37 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
                             },
                         );
                     }
+                    // 空回复（content / reasoning / tool_calls 全空）纳入同一恢复策略：
+                    // 与传输层故障共享「退避重发」额度，超过上限才真正终止，
+                    // 避免历史上「一次模型抖动就把整轮判 failed」。
+                    if r.tool_calls.is_empty()
+                        && r.content.trim().is_empty()
+                        && r.reasoning.trim().is_empty()
+                    {
+                        empty_failures += 1;
+                        match recovery::recovery_for(TerminationReason::EmptyResponse, empty_failures) {
+                            recovery::RecoveryAction::RetrySameStep { backoff_ms } => {
+                                let _ = app.emit(
+                                    "run:retry",
+                                    json!({
+                                        "sessionId": session_id,
+                                        "messageId": assistant_id,
+                                        "attempt": attempt,
+                                        "reason": TerminationReason::EmptyResponse.label(),
+                                    }),
+                                );
+                                // 清掉本次半截/空的内容，保证下一轮从干净状态重发
+                                buf2.lock().clear();
+                                rbuf2.lock().clear();
+                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                continue;
+                            }
+                            _ => {
+                                llm_terminal = Some(TerminationReason::EmptyResponse);
+                                break;
+                            }
+                        }
+                    }
                     retry_result = Some(r);
                     break;
                 }
@@ -2060,12 +2163,34 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
                         || e.contains("502")
                         || e.contains("503")
                         || e.contains("504");
-                    if is_network_error && attempt < max_stream_retries {
-                        eprintln!("[Agent LLM Retry] attempt {attempt}/{max_stream_retries} failed: {e}. Retrying...");
-                        continue;
+                    if is_network_error {
+                        llm_failures += 1;
+                        // 传输层故障是否值得重试，唯一由恢复策略表裁决
+                        match recovery::recovery_for(TerminationReason::LlmTransport, llm_failures) {
+                            recovery::RecoveryAction::RetrySameStep { backoff_ms } => {
+                                let _ = app.emit(
+                                    "run:retry",
+                                    json!({
+                                        "sessionId": session_id,
+                                        "messageId": assistant_id,
+                                        "attempt": attempt,
+                                        "reason": TerminationReason::LlmTransport.label(),
+                                        "detail": &e,
+                                    }),
+                                );
+                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                continue;
+                            }
+                            _ => {
+                                emit_error(app, session_id, "llm", e);
+                                llm_terminal = Some(TerminationReason::LlmTransport);
+                                break;
+                            }
+                        }
                     } else {
                         emit_error(app, session_id, "llm", e);
-                        return (RunOutcome::Failed, last_assistant_id, run_tokens);
+                        llm_terminal = Some(TerminationReason::LlmTransport);
+                        break;
                     }
                 }
             }
@@ -2074,7 +2199,9 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
         let mut result = match retry_result {
             Some(r) => r,
             None => {
-                return (RunOutcome::Failed, last_assistant_id, run_tokens);
+                // 重试链未产出结果：终止原因由环内已记录的 llm_terminal 决定（单一来源）
+                let reason = llm_terminal.unwrap_or(TerminationReason::LlmTransport);
+                return (RunTermination::recoverable(reason), last_assistant_id, run_tokens);
             }
         };
 
@@ -2084,7 +2211,9 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
             }
         }
 
-        // 空回复防护：模型不支持流式/工具或名称错误时给出明确提示
+        // 空回复兜底防护：环内的空回复已被恢复策略消化；
+        // 此处仍保留一层，用于处理「重试额度耗尽后仍拿到空回复」的最后一道口子，
+        // 并把终止语义统一交给 RunTermination。
         if result.tool_calls.is_empty() && result.content.trim().is_empty() {
             if !result.reasoning.trim().is_empty() {
                 // 推理思考模型（如 DeepSeek-R1、QwQ 等）可能将汇报输出在思考流中，精准切分，避免误杀与内外错位
@@ -2111,10 +2240,10 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
                     app,
                     session_id,
                     "empty_response",
-                    "模型返回了空回复。请检查设置中的模型名称是否正确、该模型是否支持工具调用（function calling），或更换模型后重试。"
+                    "模型多次返回空回复，已自动重试仍未恢复。请检查设置中的模型名称、是否支持工具调用，或更换模型后重试。"
                         .into(),
                 );
-                return (RunOutcome::Failed, last_assistant_id, run_tokens);
+                return (RunTermination::recoverable(TerminationReason::EmptyResponse), last_assistant_id, run_tokens);
             }
         }
 
@@ -2163,7 +2292,114 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
         });
 
         if result.tool_calls.is_empty() {
-            // ---- 步骤 4：纯文本回复，交付前检查 SOP 自检 ----
+            // ---- 步骤 4：纯文本回复 —— 先判定「这算不算交付」，再决定收尾还是续跑 ----
+            //
+            // 历史缺陷：旧实现只要 tool_calls 为空就直接落库并 return Done，
+            // 导致「模型说了一句过程性叙述就停手」被当成完成，且 CompleteTurn 还会
+            // 把本轮未完成待办强行置 done，把中断痕迹彻底抹掉。
+            // 现改为：客观事实驱动判定（见 agent::delivery），未通过则注入续跑提示后 continue。
+            let delivery_ctx = {
+                let todo_open = state
+                    .with_session_db(session_id, |conn| {
+                        Ok(crate::store::count_open_todos_in_turn(conn, session_id))
+                    })
+                    .unwrap_or(0);
+                let sub_report_present = if session.parent_session_id.is_some()
+                    || session.session_type == "subagent"
+                    || session.session_type == "subprocess"
+                    || session.session_type == "collaborator"
+                {
+                    let ws = std::path::Path::new(&session.workspace_path);
+                    let rep = ws
+                        .join(".harness")
+                        .join("subtasks")
+                        .join(format!("{}_report.md", session_id));
+                    Some(rep.exists() && std::fs::metadata(&rep).map(|m| m.len() > 10).unwrap_or(false))
+                } else {
+                    None
+                };
+                delivery::DeliveryContext {
+                    todo_open,
+                    turn_tool_success,
+                    wrote_files: files_modified,
+                    plan_updated: plan_updated_this_turn,
+                    sub_report_present,
+                    text: result.content.trim().to_string(),
+                }
+            };
+
+            let verdict = delivery::assess_delivery(&delivery_ctx);
+            if let delivery::DeliveryVerdict::NeedsContinuation(why) = verdict {
+                nudges_used += 1;
+                match recovery::recovery_for(TerminationReason::StalledTextReply, nudges_used) {
+                    recovery::RecoveryAction::ContinueWithNudge => {
+                        // 先把本条（未交付的）回复落库，保证对话记录完整可审计
+                        let _ = state.with_session_db(session_id, |conn| {
+                            let _ = store::update_message_content(conn, &assistant_id, &result.content, Some(&usage));
+                            if !result.reasoning.is_empty() {
+                                let _ = store::update_message_reasoning(conn, &assistant_id, &result.reasoning);
+                            }
+                            Ok::<(), String>(())
+                        });
+                        // 注入续跑提示（落库为一条 user 消息，模型下一轮必然能看到）
+                        let _ = state.with_session_db(session_id, |conn| {
+                            if let Ok(m) = store::new_message(conn, session_id, "user", Some(why.nudge().to_string()), false) {
+                                state.cache_message_session(&m.id, session_id);
+                                let _ = app.emit("message:final", &m);
+                            }
+                            Ok::<(), String>(())
+                        });
+                        let _ = app.emit(
+                            "run:continue_nudge",
+                            json!({
+                                "sessionId": session_id,
+                                "messageId": assistant_id,
+                                "reason": why.nudge(),
+                                "nudgeIndex": nudges_used,
+                            }),
+                        );
+                        state.snapshot.finish_step(session_id);
+                        _step += 1;
+                        continue;
+                    }
+                    _ => {
+                        // 续跑额度耗尽：按「中途停手」结案，原因写进 termination_cause，
+                        // 不再静默地伪装成正常交付。
+                        let final_msg = state.with_session_db(session_id, |conn| {
+                            let _ = store::update_message_content(conn, &assistant_id, &result.content, Some(&usage));
+                            if !result.reasoning.is_empty() {
+                                let _ = store::update_message_reasoning(conn, &assistant_id, &result.reasoning);
+                            }
+                            store::get_message(conn, &assistant_id)
+                        }).ok().flatten();
+                        if let Some(m) = final_msg {
+                            let _ = app.emit("message:final", &m);
+                        }
+                        {
+                            let db = state.db.lock();
+                            let _ = store::core::refresh_message_preview(&db, session_id, &store::now(), &result.content);
+                            let _ = store::touch_session(&db, session_id);
+                        }
+                        emit_error(
+                            app,
+                            session_id,
+                            "stalled_text_reply",
+                            format!(
+                                "模型连续 {} 次在任务未完成时停手，已按当前进度结案。可点击继续推进。",
+                                nudges_used
+                            ),
+                        );
+                        state.snapshot.finish_step(session_id);
+                        return (
+                            RunTermination::fatal(TerminationReason::StalledTextReply),
+                            last_assistant_id,
+                            run_tokens,
+                        );
+                    }
+                }
+            }
+
+            // ---- 判定为「已交付」：交付前检查 SOP 自检 ----
             if code_modified && !sop_verified && sop_retry_count < 2 {
                 let sop_opt = {
                     let db = state.db.lock();
@@ -2316,7 +2552,7 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
             let _ = files_modified;
             let _ = code_modified;
             state.snapshot.finish_step(session_id);
-            return (RunOutcome::Done, last_assistant_id, run_tokens);
+            return (RunTermination::delivered(), last_assistant_id, run_tokens);
         }
 
         // ---- 步骤 5：工具调用 ----
@@ -2597,6 +2833,13 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
                     "path": format!("{}/.harness/plans", session.workspace_path)
                 }));
             }
+            // 交付判定事实登记：本轮成功工具次数 + 方案是否被更新
+            if status == "success" {
+                turn_tool_success += 1;
+                if matches!(ctc.name.as_str(), "create_plan" | "update_plan" | "switch_plan") {
+                    plan_updated_this_turn = true;
+                }
+            }
             let _ = status;
         }
         // 回到下一轮循环
@@ -2604,16 +2847,20 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
     }
 
     let err_msg = format!("已达到最大步数（{reached_max_steps}）且未追加步数，任务以当前进度结案。可在会话设置或下方操作栏中调整「运行步数」并继续推进。");
-    // 终止归因：这是「步数预算耗尽」的唯一出口（未持有 state.db 锁）
-    set_termination_cause(app, session_id, TERMINATION_CAUSE_STEP_LIMIT);
+    // 终止归因：这是「步数预算耗尽」的唯一出口。
+    // 注意：归因落库由 run_loop 依据 RunTermination 统一写入，此处**不再**直接写 session_kv，
+    // 以保证「终止原因只有一个写入口」这一契约不被破坏。
     emit_error(
         app,
         session_id,
         "max_steps",
         err_msg,
     );
-    let outcome = RunOutcome::Done;
-    (outcome, last_assistant_id, run_tokens)
+    (
+        RunTermination::fatal(TerminationReason::StepBudgetExhausted),
+        last_assistant_id,
+        run_tokens,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

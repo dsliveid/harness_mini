@@ -7,6 +7,8 @@ import {
   resolveActiveModel,
   resolveSessionActiveModel,
   resolveModelContextLimit,
+  resolveModelContextLimitExplained,
+  contextLimitSourceLabel,
   type Message,
   type Session,
   type SessionCompaction,
@@ -44,6 +46,8 @@ export interface ContextUsageInfo {
   providerName: string;
   providerId: string;
   status: "safe" | "moderate" | "critical";
+  /** 生效上限的来源层级中文说明（如「模型配置表」），用于消除 28000 与 800000 的口径误导 */
+  limitSourceLabel: string;
 }
 
 /**
@@ -67,6 +71,17 @@ export function computeContextUsage(
     : settings.contextTokenLimit || 64_000;
 
   const limit = session?.contextTokenLimit ?? draftLimit ?? defaultLimit;
+  // 来源说明：会话显式指定 > 草稿指定 > 模型解析层级（如实标注，避免只给数字造成误判）
+  const limitSourceLabel =
+    session?.contextTokenLimit != null
+      ? "会话专属设置"
+      : draftLimit != null
+        ? "本次发送指定"
+        : active
+          ? contextLimitSourceLabel(
+              resolveModelContextLimitExplained(settings, providerId, modelName).source
+            )
+          : contextLimitSourceLabel("global_default");
   const compactionThreshold = Math.round(limit * 0.8);
 
   const maxCompactedSeq = compactions.reduce((max, c) => Math.max(max, c.endSeq), 0);
@@ -161,6 +176,7 @@ export function computeContextUsage(
     providerName,
     providerId,
     status,
+    limitSourceLabel,
   };
 }
 
@@ -372,6 +388,12 @@ export function ContextUsageGauge({ session, className = "" }: ContextUsageGauge
               </span>
               )
             </div>
+          </div>
+
+          {/* 上限来源层级：如实标注口径，避免只看到数字而误判「上下文是否被截断」 */}
+          <div className="mt-1 flex items-center gap-1 text-[10.5px] text-inkdim">
+            <span className="opacity-70">来源</span>
+            <span className="text-ink/80">{info.limitSourceLabel}</span>
           </div>
 
           {/* 线性水平进度条，附带 80% 压缩触发线 */}

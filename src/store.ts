@@ -538,6 +538,12 @@ interface Store {
   onCompactionTimeout: (eventId: string) => void;
   /** 拉取并全量替换某归属会话的侧栏待办（权威源） */
   loadSidebarPending: (ownerSessionId: string) => Promise<void>;
+  /** 未读变更（后端 unread:changed 事件）：同步侧栏蓝点/黄点 */
+  onUnreadChanged: (p: { sessionId?: string | null; unreadKind?: "completed" | "aborted" | null; anyUnread?: boolean }) => void;
+  /** 上报当前前台会话（窗口失焦传 null），使正在查看的会话不被点亮未读 */
+  setActiveSession: (sessionId: string | null) => Promise<void>;
+  /** 标记会话已读（清除后端点） */
+  markSessionRead: (sessionId: string) => Promise<void>;
   /** 暂停压缩倒计时（打开详情弹窗时调用），转手动模式：后端不再自动应用 */
   pauseCompaction: (eventId: string) => Promise<void>;
   /** 确认 settled（已自动应用/自动通过）条目，从侧栏移除 */
@@ -1810,6 +1816,10 @@ export const useStore = create<Store>((set, get) => ({
       };
     });
     localStorage.setItem(LAST_SESSION_KEY, id);
+    // 上报前台会话 + 清除该会话未读：用户点进来即视为「已查看」。
+    // 上报必须在清理之后仍保留（后续 run 完成时后端以此判定前置豁免）。
+    void get().setActiveSession(id);
+    void get().markSessionRead(id);
 
     // 2. 交互轮次语义分页：默认只拉取最后 2 轮对话
     try {
@@ -2394,6 +2404,57 @@ export const useStore = create<Store>((set, get) => ({
       }));
     } catch {
       // 容错：后端不可用时保留本地缓存
+    }
+  },
+
+  /**
+   * 未读变更同步：镜像后端 `sessions.unread_kind` 到本地 sessions 列表。
+   *
+   * `sessionId` 为 null 时（启动对账广播）不做增量处理 —— 启动时 `listSessions`
+   * 拉取的结果本身就带 unreadKind，无需额外拼装，避免重复渲染。
+   */
+  onUnreadChanged: (p) => {
+    const sid = p?.sessionId;
+    if (!sid) return;
+    const next = p.unreadKind ?? null;
+    set((st) => {
+      const idx = st.sessions.findIndex((s) => s.id === sid);
+      if (idx < 0) return {};
+      const cur = st.sessions[idx];
+      if ((cur.unreadKind ?? null) === next) return {};
+      const sessions = st.sessions.slice();
+      sessions[idx] = { ...cur, unreadKind: next };
+      return { sessions };
+    });
+  },
+
+  /**
+   * 上报前台会话：后端据此做「前置豁免」（正在查看的会话不被点亮未读）。
+   *
+   * 会话切换时上报 id，窗口失焦 / 离开会话时上报 null。
+   */
+  async setActiveSession(sessionId) {
+    try {
+      await ipc.setActiveSession(sessionId);
+    } catch {
+      // 静默失败：上报失败只影响单次置位判定，下一次切换会重新对齐
+    }
+  },
+
+  /**
+   * 标记会话已读（清除后端未读标记）。
+   *
+   * 本地同步清除以保证 UI 立即响应，随后由后端 `unread:changed` 事件对齐权威状态。
+   */
+  async markSessionRead(sessionId) {
+    if (!sessionId || sessionId === DRAFT_ID) return;
+    // 1. 本地乐观清除
+    get().onUnreadChanged({ sessionId, unreadKind: null });
+    // 2. 通知后端
+    try {
+      await ipc.markSessionRead(sessionId);
+    } catch {
+      // 忽略：后端不可用时保持本地清除态，下次拉取会纠正
     }
   },
 

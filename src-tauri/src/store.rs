@@ -363,6 +363,9 @@ fn init(conn: &Connection) -> Result<(), String> {
     ensure_column(conn, "sessions", "completion_tokens", "completion_tokens INTEGER DEFAULT 0")?;
     ensure_column(conn, "sessions", "cached_tokens", "cached_tokens INTEGER DEFAULT 0")?;
     ensure_column(conn, "sessions", "last_run_status", "last_run_status TEXT")?;
+    // 未读标记（单值三态）：NULL = 无未读；'completed' = 正常完成待查看；'aborted' = 中断待查看。
+    // 用单列而非「布尔 + 原因」两列：状态机更简洁，且写 'aborted' 天然覆盖 'completed'（黄点优先）。
+    ensure_column(conn, "sessions", "unread_kind", "unread_kind TEXT")?;
     ensure_column(conn, "daily_token_stats", "message_count", "message_count INTEGER NOT NULL DEFAULT 0")?;
 
     let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_trigger_tool ON sessions(trigger_tool_event_id)", []);
@@ -2392,6 +2395,7 @@ fn row_to_session(r: &rusqlite::Row) -> rusqlite::Result<Session> {
         bundle_bytes: r.get::<_, Option<i64>>(45)?.unwrap_or(0),
         schema_version: r.get::<_, Option<i64>>(46)?.unwrap_or(1),
         logical_deleted_at: r.get(47)?,
+        unread_kind: r.get(48)?,
     })
 }
 
@@ -2404,7 +2408,8 @@ const SESSION_COLS: &str =
      decision_provider_id, decision_model_id, \
      forked_from_session_id, forked_from_message_id, reasoning_effort, max_steps, \
      total_tokens, prompt_tokens, completion_tokens, cached_tokens, last_run_status, \
-     msg_count, tool_event_count, last_preview, storage_state, bundle_bytes, schema_version, logical_deleted_at";
+     msg_count, tool_event_count, last_preview, storage_state, bundle_bytes, schema_version, logical_deleted_at, \
+     unread_kind";
 
 pub fn get_session(conn: &Connection, id: &str) -> Result<Option<Session>, String> {
     conn.query_row(
@@ -2523,6 +2528,7 @@ fn row_to_session_summary(r: &rusqlite::Row) -> rusqlite::Result<Session> {
         bundle_bytes: 0,
         schema_version: 1,
         logical_deleted_at: None,
+        unread_kind: None,
         // 派生状态由应用层 `enrich_session_subagent_status` 后置填充
         subagent_status_code: None,
         subagent_status_label: None,
@@ -2540,6 +2546,176 @@ pub fn list_subagents(conn: &Connection, parent_session_id: &str) -> Result<Vec<
         .query_map(params![parent_session_id], row_to_session_summary)
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// 「本轮对话」协同引用解析结果（会话库侧，不跨库）。
+#[derive(Debug, Clone, Default)]
+pub struct RoundChildRefs {
+    /// 本轮工具事件显式派发/交互过的子会话 id（按出现顺序去重）
+    pub child_ids: Vec<String>,
+    /// 本轮起点时间戳：run 内最早消息时间；无 run 时取最后一条真实 user 消息时间
+    pub round_start_at: Option<String>,
+}
+
+/// 从**会话专属库**（messages / tool_events）解析「本轮对话」引用的子会话 id。
+///
+/// ⚠️ 本函数只读 messages / tool_events 两张表，**必须通过 `AppState::with_session_db` 调用**；
+/// `sessions` 表在 catalog 库，归属校验与兜底筛选请用 [`resolve_round_children_in_catalog`]。
+///
+/// 历史 bug 根因：`wait_subagents` 缺省取 `list_subagents(parent)` 全量历史子会话，
+/// 于是「本轮等待」把前几轮子任务的报告一并汇聚出来（`{id}_report.md` 永不清理、永久有效）。
+///
+/// 口径：`current_event_id` → 其所属消息的 `run_id` 圈定本轮全部消息 → 从这些消息的
+/// 协同类工具事件（spawn / resume / reject）中收集 `subprocess_id` 列与 params 内的
+/// `subagent_id` / `subprocess_id` / `subagent_ids[]` / `subprocess_ids[]`。
+pub fn round_child_refs(
+    conn: &Connection,
+    parent_session_id: &str,
+    current_event_id: Option<&str>,
+) -> Result<RoundChildRefs, String> {
+    fn push_unique(ids: &mut Vec<String>, cand: &str) {
+        let t = cand.trim();
+        if !t.is_empty() && !ids.iter().any(|x| x == t) {
+            ids.push(t.to_string());
+        }
+    }
+
+    // 1. 锚定本轮：优先用当前工具事件所属消息的 run_id
+    let run_id: Option<String> = current_event_id.and_then(|eid| {
+        conn.query_row(
+            "SELECT m.run_id FROM tool_events te JOIN messages m ON m.id = te.message_id WHERE te.id = ?1",
+            params![eid],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|r| !r.trim().is_empty())
+    });
+
+    let (msg_ids, round_start_at): (Vec<String>, Option<String>) = if let Some(ref rid) = run_id {
+        let mut stmt = conn
+            .prepare("SELECT id, created_at FROM messages WHERE session_id = ?1 AND run_id = ?2 ORDER BY seq ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![parent_session_id, rid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let start = rows.iter().map(|(_, ts)| ts.clone()).min();
+        (rows.into_iter().map(|(id, _)| id).collect(), start)
+    } else {
+        // 老库 / 非 run 上下文兜底：最后一条真实 user 消息之后即为本轮
+        let last_user_ts: Option<String> = conn
+            .query_row(
+                "SELECT MAX(created_at) FROM messages WHERE session_id = ?1 AND role = 'user' AND queued = 0",
+                params![parent_session_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM messages WHERE session_id = ?1 \
+                 AND seq > COALESCE((SELECT MAX(seq) FROM messages WHERE session_id = ?1 AND role = 'user' AND queued = 0), -1) \
+                 ORDER BY seq ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![parent_session_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        (rows, last_user_ts)
+    };
+
+    // 2. 从本轮消息的协同类工具事件中提取子会话 id
+    let mut ids: Vec<String> = Vec::new();
+    let events_map = tool_events_for_batch(conn, &msg_ids)?;
+    for (_, evs) in events_map {
+        for te in evs {
+            if !matches!(
+                te.tool_name.as_str(),
+                "spawn_subagent"
+                    | "spawn_subprocess"
+                    | "resume_subagent"
+                    | "resume_subprocess"
+                    | "reject_subagent"
+                    | "reject_subprocess"
+            ) {
+                continue;
+            }
+            if let Some(sid) = te.subprocess_id.as_deref() {
+                push_unique(&mut ids, sid);
+            }
+            for key in ["subagent_id", "subprocess_id"] {
+                if let Some(v) = te.params.get(key).and_then(|v| v.as_str()) {
+                    push_unique(&mut ids, v);
+                }
+            }
+            for key in ["subagent_ids", "subprocess_ids"] {
+                if let Some(arr) = te.params.get(key).and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            push_unique(&mut ids, s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(RoundChildRefs { child_ids: ids, round_start_at })
+}
+
+/// 在**catalog 库**（sessions 表）上完成本轮目标集的归属校验与兜底筛选。
+///
+/// - `candidates` 非空：逐个校验 `parent_session_id` 归属，只保留确实挂在当前父会话下的子会话；
+/// - `candidates` 为空（本轮无任何协同事件）：兜底为「本轮起点之后创建且尚未收敛」的子会话，
+///   绝不再回退到全量历史。
+pub fn resolve_round_children_in_catalog(
+    conn: &Connection,
+    parent_session_id: &str,
+    candidates: &[String],
+    round_start_at: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    if !candidates.is_empty() {
+        for id in candidates {
+            let ok = conn
+                .query_row(
+                    "SELECT 1 FROM sessions WHERE id = ?1 AND parent_session_id = ?2",
+                    params![id.as_str(), parent_session_id],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            if ok && !out.iter().any(|x| x == id) {
+                out.push(id.clone());
+            }
+        }
+        return Ok(out);
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM sessions WHERE parent_session_id = ?1 \
+             AND session_type IN ('subprocess', 'subagent') \
+             AND (?2 IS NOT NULL OR status NOT IN ('completed', 'cancelled', 'failed', 'interrupted', 'stopped')) \
+             AND (?2 IS NULL OR created_at >= ?2) \
+             ORDER BY created_at ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![parent_session_id, round_start_at], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    for r in rows {
+        let id = r.map_err(|e| e.to_string())?;
+        if !out.iter().any(|x| x == &id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
 }
 
 /// 统计指定父会话下「真正并行运行中」的子会话数量。
@@ -2722,6 +2898,7 @@ pub fn create_session_with_models(
         bundle_bytes: 0,
         schema_version: 1,
         logical_deleted_at: None,
+        unread_kind: None,
     };
     conn.execute(
         "INSERT INTO sessions(
@@ -2834,6 +3011,7 @@ pub fn create_collaborator_session(
         bundle_bytes: 0,
         schema_version: 1,
         logical_deleted_at: None,
+        unread_kind: None,
     };
     conn.execute(
         "INSERT INTO sessions(
@@ -3074,6 +3252,7 @@ pub fn create_subprocess_session(
         bundle_bytes: 0,
         schema_version: 1,
         logical_deleted_at: None,
+        unread_kind: None,
     };
     conn.execute(
         "INSERT INTO sessions(
@@ -4628,6 +4807,29 @@ pub fn current_turn_min_seq(conn: &Connection, session_id: &str) -> i64 {
     .unwrap_or(0)
 }
 
+/// 统计当前轮次内最新一条 todo 工具事件中仍处于 in_progress / pending 的条目数。
+///
+/// 用途：`agent::delivery::assess_delivery` 判定「本轮是否真的完成」的最强否决信号。
+/// 语义严格限定在当前轮（`seq >= current_turn_min_seq`），不会回扫历史轮次；
+/// 本轮未使用 todo 工具时返回 0（视为无待办约束）。
+pub fn count_open_todos_in_turn(conn: &Connection, session_id: &str) -> usize {
+    let min_seq = current_turn_min_seq(conn, session_id);
+    let Ok(Some((ev, _seq))) = latest_todo_tool_event(conn, session_id, Some(min_seq)) else {
+        return 0;
+    };
+    let Some(arr) = ev.params.get("todos").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    arr.iter()
+        .filter(|item| {
+            matches!(
+                item.get("status").and_then(|s| s.as_str()),
+                Some("in_progress") | Some("pending")
+            )
+        })
+        .count()
+}
+
 /// 查询指定 seq 下界内（默认全会话）最新一条未撤回且成功的 todo 工具事件及其宿主消息 seq
 pub fn latest_todo_tool_event(
     conn: &Connection,
@@ -4710,6 +4912,19 @@ pub fn get_kv(conn: &Connection, session_id: &str, key: &str) -> Result<Option<S
     )
     .optional()
     .map_err(|e| e.to_string())
+}
+
+/// 删除某个 session_kv 键（键不存在时静默成功）。
+///
+/// 用途：让「键不存在 = 非终止性结束」这一契约在正常完成后重新成立 ——
+/// 历史实现只写不删，导致可恢复失败（llm_transport 等）留下的旧归因永久污染后续判定。
+pub fn del_kv(conn: &Connection, session_id: &str, key: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM session_kv WHERE session_id = ?1 AND key = ?2",
+        params![session_id, key],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 // ---------- secrets（API Key 加密落库） ----------
@@ -7531,6 +7746,128 @@ pub fn set_session_last_run_status(conn: &Connection, session_id: &str, status: 
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+// ---------- 未读标记（unread_kind）----------
+//
+// 语义：NULL = 无未读；'completed' = 正常完成待查看（蓝点）；'aborted' = 中断待查看（黄点）。
+// 口径：只记顶层会话（parent_session_id 为空）；子会话结束一律折算到父会话。
+// 优先级：'aborted' 覆盖 'completed'，反向不覆盖 —— 同会话两种并存时以黄点（中断）为准。
+
+/// 置位未读。`kind` 只接受 "completed" / "aborted"。
+///
+/// 幂等与优先级规则：已为 'aborted' 的会话不会再被 'completed' 降级；
+/// 已是同一 kind 时直接返回（不重复写库）。
+/// 顶层会话判定在此内建：查不到对方 `parent_session_id` 或非空则直接跳过（返回 Ok(())）。
+pub fn mark_session_unread(conn: &Connection, session_id: &str, kind: &str) -> Result<bool, String> {
+    if kind != "completed" && kind != "aborted" {
+        return Err(format!("非法的未读类型: {kind}"));
+    }
+    // 单条 UPDATE 完成「顶层判定 + 优先级判定 + 写入」，避免先读后写的竞态与额外往返。
+    // parent_session_id 为 NULL 或空串都视作顶层（历史数据存在空串写法）。
+    // 返回 affected == 0 表示「目标非顶层会话」或「已是同等/更高级状态」，无需广播。
+    let affected = conn
+        .execute(
+            "UPDATE sessions SET unread_kind = ?2
+             WHERE id = ?1
+               AND (parent_session_id IS NULL OR parent_session_id = '')
+               AND (?2 = 'aborted' OR unread_kind IS NULL OR unread_kind <> 'aborted')",
+            params![session_id, kind],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(affected > 0)
+}
+
+/// 清除未读（用户点进该会话查看即调用）。
+///
+/// 返回 `true` 表示确实清掉了一条未读（用于避免无未读时也广播一次事件）。
+pub fn clear_session_unread(conn: &Connection, session_id: &str) -> Result<bool, String> {
+    let affected = conn
+        .execute(
+            "UPDATE sessions SET unread_kind = NULL WHERE id = ?1 AND unread_kind IS NOT NULL",
+            params![session_id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(affected > 0)
+}
+
+/// 是否存在任一未读的顶层会话（托盘/任务栏红点的唯一判定依据）。
+pub fn has_any_unread(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT count(*) FROM sessions
+         WHERE unread_kind IS NOT NULL
+           AND (parent_session_id IS NULL OR parent_session_id = '')",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|c| c > 0)
+    .unwrap_or(false)
+}
+
+/// 未读顶层会话总数（供日志/调试与未来数字角标复用）。
+pub fn count_unread(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT count(*) FROM sessions
+         WHERE unread_kind IS NOT NULL
+           AND (parent_session_id IS NULL OR parent_session_id = '')",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+}
+
+/// 崩溃对账候选：上次运行停在 running/pending 的顶层会话。
+///
+/// 进程崩溃（被杀 / panic / 断电）时收尾代码根本没有执行机会，这些 run 会永远留在
+/// running 状态；下次启动时它们必然不可能还活着，故一律视为「异常中断待查看」。
+pub fn list_crash_candidates(conn: &Connection) -> Vec<String> {
+    conn.prepare(
+        "SELECT id FROM sessions
+         WHERE last_run_status IN ('running', 'pending')
+           AND (parent_session_id IS NULL OR parent_session_id = '')",
+    )
+    .and_then(|mut stmt| {
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(|r| r.ok()).collect::<Vec<String>>())
+    })
+    .unwrap_or_default()
+}
+
+/// 未读标记纠正候选：`unread_kind = 'aborted'` 但 `last_run_status = 'done'` 的顶层会话。
+///
+/// 用于修复 2026-12-11 的历史脏数据：`session_kv.termination_cause` 早前只写不删，
+/// 一次可恢复失败（llm_transport 重试后成功）会让该会话被永久标成中断，而 run 实际是 done。
+pub fn list_aborted_but_done(conn: &Connection) -> Vec<String> {
+    conn.prepare(
+        "SELECT id FROM sessions
+         WHERE unread_kind = 'aborted'
+           AND last_run_status = 'done'
+           AND (parent_session_id IS NULL OR parent_session_id = '')",
+    )
+    .and_then(|mut stmt| {
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(|r| r.ok()).collect::<Vec<String>>())
+    })
+    .unwrap_or_default()
+}
+
+/// 把误标为中断的未读降级为已完成（历史脏数据纠正专用）。
+///
+/// 与 [`mark_session_unread`] 的区别：后者遵循「aborted 覆盖 completed、反向不覆盖」的优先级，
+/// 因此**无法**用它把 aborted 降级。本函数是唯一允许 aborted → completed 的通路，
+/// 仅限「last_run_status 已明确是 done」的会话，避免把真正中断的会话误降级。
+pub fn downgrade_aborted_unread(conn: &Connection, session_id: &str) -> Result<bool, String> {
+    let affected = conn
+        .execute(
+            "UPDATE sessions SET unread_kind = 'completed'
+             WHERE id = ?1
+               AND unread_kind = 'aborted'
+               AND last_run_status = 'done'
+               AND (parent_session_id IS NULL OR parent_session_id = '')",
+            params![session_id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(affected > 0)
 }
 
 /// 扫描全部分库（sessions/*/session.db），收集其中仍在引用的快照哈希，并入传入的哈希集。

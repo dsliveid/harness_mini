@@ -21,6 +21,8 @@ mod secrets;
 pub mod server;
 pub mod session_bundle;
 pub mod single_instance;
+/// 数据目录独占锁：崩溃未读对账的多实例防误判
+pub mod instance_lock;
 mod skills;
 pub mod snapshot;
 pub mod snapshot_fs;
@@ -32,7 +34,9 @@ mod store;
 pub mod task;
 mod temp;
 pub mod text;
-mod tools;
+/// 未读标记的视觉出口（托盘红点 / 任务栏 overlay）与未读状态统一入口
+pub mod tray_badge;
+pub(crate) mod tools;
 
 use agent::SessionHandle;
 use approval::Decision;
@@ -110,6 +114,9 @@ pub struct AppState {
     /// 会话级隔离：主会话与各子会话是不同的 key，主子互不影响。
     pub auto_step_ext_count: Mutex<HashMap<String, u32>>,
     pub running_commands: Mutex<HashMap<String, RunningCommand>>,
+    /// 命令作业注册表：长命令作业化后，作业句柄（job_id）与累积输出在此跨 run 存活，
+    /// 使「等待超时 → 转后台 → poll_command 续取」成为可能。会话结束时由 reap_session 清理。
+    pub command_jobs: std::sync::Arc<crate::tools::command_job::JobRegistry>,
     pub app: OnceLock<tauri::AppHandle>,
     pub snapshot: snapshot::SnapshotStore,
     pub event_bus: tokio::sync::broadcast::Sender<(String, serde_json::Value)>,
@@ -122,6 +129,10 @@ pub struct AppState {
     /// 存储模式开关（步骤14）：0=single（一律 catalog，回滚通路）| 1=hybrid（默认）| 2=split。
     /// 用原子量缓存，避免热路径 with_session_db 每次回查 settings 表；由 set_storage_mode 命令同步更新。
     pub storage_mode: std::sync::atomic::AtomicU8,
+    /// 当前用户正在前台查看的会话 ID（None = 窗口失焦或无会话）。
+    /// 用途：run 结束置未读前的「前台豁免」判定 —— 用户正盯着看的会话不该被点亮。
+    /// 由前端 set_active_session 命令在切换会话 / 窗口 focus·blur 时上报。
+    pub active_session: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -437,6 +448,89 @@ pub fn emit_event(app: &tauri::AppHandle, event: &str, payload: &impl serde::Ser
     }
 }
 
+/// 崩溃未读对账：把「上次停在 running/pending」的顶层会话标记为中断待查看。
+///
+/// 为什么必须由启动时对账补记：进程被杀 / panic / 断电时，run 收尾代码根本没有执行机会，
+/// 这些会话会永远停留在 running；下次启动它们必然不可能还活着。
+///
+/// 多实例保护：先抢数据目录独占锁，抢不到说明有活实例在用同一数据目录，
+/// 此时那些 running 会话可能正是对方在跑的 → 必须整体跳过，绝不误标。
+///
+/// ⚠️ 锁纪律：本函数内部只做短锁（`db.lock()` 取候选 + 逐个 UPDATE），
+/// 不得在持有 `st.db` 的代码块内调用 `mark_unread` 那类会取 `data_dir` 锁的函数。
+fn reconcile_crash_unread(app: &tauri::AppHandle, data_dir: &std::path::Path) {
+    let t0 = std::time::Instant::now();
+    let Some((marked, total)) = crate::instance_lock::run_if_exclusive(data_dir, || {
+        let state = app.state::<AppState>();
+        // 1. 短锁取候选列表
+        let candidates = {
+            let db = state.db.lock();
+            store::list_crash_candidates(&db)
+        };
+        if candidates.is_empty() {
+            return (0usize, 0usize);
+        }
+        // 2. 逐个标记：先补 runs 表的 interrupted 兜底，再置未读
+        let mut marked = 0usize;
+        for sid in &candidates {
+            // fail_open_runs 走会话分库（内部会取 data_dir 锁），必须先释放 catalog 锁
+            let _ = state.with_session_db(sid, |conn| store::fail_open_runs(conn, sid));
+            // 同步把 catalog 的 last_run_status 修正为 interrupted，避免前端一直显示「运行中」
+            {
+                let db = state.db.lock();
+                let _ = store::set_session_last_run_status(&db, sid, "interrupted");
+                if store::mark_session_unread(&db, sid, tray_badge::UNREAD_ABORTED).unwrap_or(false) {
+                    marked += 1;
+                }
+            }
+        }
+        // 3. 历史脏数据纠正：`unread_kind='aborted'` 但 run 实际是 done 的会话 →
+        //    说明是旧版「termination_cause 只写不删」遗留的误标，降级为 completed（蓝点）。
+        //    只降不升：绝不把已完成会话改成中断，避免二次污染。
+        let mut corrected = 0usize;
+        {
+            let to_fix = {
+                let db = state.db.lock();
+                store::list_aborted_but_done(&db)
+            };
+            for sid in &to_fix {
+                let db = state.db.lock();
+                if store::downgrade_aborted_unread(&db, sid).unwrap_or(false) {
+                    corrected += 1;
+                }
+            }
+        }
+        if corrected > 0 {
+            eprintln!("[Unread] 已纠正 {} 个误标为中断、实际已完成的会话（旧版归因残留）", corrected);
+        }
+        let db = state.db.lock();
+        let total = store::count_unread(&db);
+        (marked, total as usize)
+    }) else {
+        // 抢锁失败/判定失败：只做角标初始化（依据既有持久化状态），不对账
+        tray_badge::init_badge(app);
+        return;
+    };
+    if total == 0 && marked == 0 {
+        eprintln!("[Unread] 崩溃对账: 无候选会话（{} ms）", t0.elapsed().as_millis());
+    } else {
+        eprintln!(
+            "[Unread] 崩溃对账完成: {} 个会话标记为中断未读 | 当前未读总数 {} | 总计 {} ms",
+            marked,
+            total,
+            t0.elapsed().as_millis()
+        );
+    }
+    // 3. 依据最终状态点亮/熄灭托盘与任务栏红点
+    tray_badge::init_badge(app);
+    // 4. 广播一次让前端侧栏同步（含 persisted 的未读状态）
+    let _ = tauri::Emitter::emit(app, "unread:changed", serde_json::json!({
+        "sessionId": null,
+        "unreadKind": null,
+        "anyUnread": total > 0,
+    }));
+}
+
 /// 显示并聚焦主窗口
 pub fn show_main_window(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -599,6 +693,7 @@ pub fn run() {
                 compactions: Mutex::new(HashMap::new()),
                 auto_step_ext_count: Mutex::new(HashMap::new()),
                 running_commands: Mutex::new(HashMap::new()),
+                command_jobs: std::sync::Arc::new(crate::tools::command_job::JobRegistry::new()),
                 app: OnceLock::new(),
                 data_dir: Mutex::new(data_dir.clone()),
                 data_pending: AtomicBool::new(pending),
@@ -616,6 +711,7 @@ pub fn run() {
                     None => store::logs::LogWriter::disabled(),
                 }),
                 storage_mode: std::sync::atomic::AtomicU8::new(storage_mode),
+                active_session: Mutex::new(None),
             };
             app.manage(state);
             let handle = app.handle().clone();
@@ -781,6 +877,8 @@ pub fn run() {
                 let Some(data_dir) = data_dir_opt else { return };
                 if stale_ids.is_empty() {
                     eprintln!("[Core] 启动对账: 无异常退出会话需修复（候选查询 {} ms）", query_ms);
+                    // 即使无元数据需修复，也要补做崩溃未读对账与角标初始化
+                    reconcile_crash_unread(&rec_handle, &data_dir);
                     return;
                 }
 
@@ -821,6 +919,8 @@ pub fn run() {
                     apply_ms.load(std::sync::atomic::Ordering::Relaxed),
                     t_start.elapsed().as_millis()
                 );
+                // 元数据对账结束后补做崩溃未读对账（复用同一异步时机，不新起定时器）
+                reconcile_crash_unread(&rec_handle, &data_dir);
             });
 
             // 启动 60s 后做一次静默 WAL 回收（2026-12-04 新增）。
@@ -870,6 +970,8 @@ pub fn run() {
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
             let tray_id = format!("main-tray-{}", dir_hash_for_tray);
+            // 把实际托盘 ID 登记到 tray_badge 模块，供角标刷新时精确定位托盘图标
+            let _ = tray_badge::TRAY_ID.set(tray_id.clone());
             TrayIconBuilder::with_id(tray_id)
                 .icon(app.default_window_icon().expect("missing app icon").clone())
                 .tooltip("harness_mini")
@@ -964,6 +1066,8 @@ pub fn run() {
             commands::delete_queued_message,
             commands::stop_run,
             commands::retry_turn,
+            commands::mark_session_read,
+            commands::set_active_session,
             commands::continue_turn,
             commands::list_subagents,
             commands::list_collaborators,

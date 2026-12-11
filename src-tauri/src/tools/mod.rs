@@ -1,4 +1,5 @@
 pub mod command;
+pub mod command_job;
 pub mod file;
 pub mod helpers;
 pub mod registry;
@@ -53,6 +54,9 @@ pub(crate) async fn dispatch_static(
         "write_file" => file::write_file(args, ctx).await,
         "edit_file" => file::edit_file(args, ctx).await,
         "run_command" => command::run_command(args, ctx, on_partial).await,
+        "poll_command" => command::poll_command(args, ctx).await,
+        "kill_command" => command::kill_command(args, ctx).await,
+        "list_command_jobs" => command::list_command_jobs(ctx).await,
         "fetch_web_page" => web::fetch_web_page(args, ctx).await,
         "browser_navigate" => crate::browser::browser_navigate(args, ctx).await,
         "browser_batch" => crate::browser::browser_batch(args, ctx).await,

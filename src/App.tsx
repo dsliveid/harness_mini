@@ -68,6 +68,26 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 窗口聚焦状态直接驱动「前台会话」上报：
+  // - 窗口聚焦且有会话 → 上报会话 ID（后端据此做前置豁免，正在看的会话不被点亮）
+  // - 窗口失焦 / 无会话 → 上报 null（此后完成的 run 会被标记未读）
+  // 用 DOM 的 focus/blur 而非 Tauri window 事件，跨平台一致且无需额外 API 权限。
+  useEffect(() => {
+    const sessionId = hasValidParent ? currentParentId : null;
+    const report = (active: boolean) => {
+      useStore.getState().setActiveSession(active ? sessionId : null);
+    };
+    report(true);
+    const onFocus = () => report(true);
+    const onBlur = () => report(false);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [hasValidParent, currentParentId]);
+
   if (!ready) {
     return (
       <div className="h-full flex flex-col text-[14px]">

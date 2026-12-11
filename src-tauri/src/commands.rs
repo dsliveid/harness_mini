@@ -1307,6 +1307,35 @@ pub fn retry_turn(app: AppHandle, session_id: String) -> Result<(), String> {
     agent::retry_turn(&app, &session_id)
 }
 
+/// 标记会话已读：清除未读标记并广播（前端点进会话时调用）。
+///
+/// 同时把该会话设为「前台会话」，使得本次停留期间新完成的 run 不会点亮未读。
+#[tauri::command]
+pub fn mark_session_read(app: AppHandle, session_id: String) -> Result<(), String> {
+    crate::tray_badge::clear_unread(&app, &session_id);
+    Ok(())
+}
+
+/// 上报当前前台会话（前端在切换会话 / 窗口 focus·blur 时调用）。
+///
+/// `session_id` 为 None 表示窗口失焦或未进入任何会话 —— 此后完成的 run 都会被点亮。
+#[tauri::command]
+pub fn set_active_session(app: AppHandle, session_id: Option<String>) -> Result<(), String> {
+    let state = app.state::<crate::AppState>();
+    let normalized = session_id.filter(|s| !s.trim().is_empty());
+    let mut cur = state.active_session.lock();
+    if *cur == normalized {
+        return Ok(());
+    }
+    *cur = normalized.clone();
+    drop(cur);
+    // 切到某个会话即视为查看它 → 顺手清除该会话的未读（幂等，无未读时什么都不做）
+    if let Some(sid) = normalized {
+        crate::tray_badge::clear_unread(&app, &sid);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn continue_turn(app: AppHandle, session_id: String) -> Result<(), String> {
     agent::continue_turn(&app, &session_id)

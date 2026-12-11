@@ -45,6 +45,8 @@ export function useAppEvents() {
       listen<any>("session:plans", (e) => s.onSessionPlans(e.payload)),
       listen<any>("board:updated", (e) => s.onBoardUpdated(e.payload)),
       listen<any>("sessions:changed", (e) => s.onSessionsChanged(e.payload)),
+      // 未读标记变更：侧栏蓝点/黄点与项目琥珀胶囊数量随之刷新
+      listen<any>("unread:changed", (e) => s.onUnreadChanged(e.payload)),
       listen<any>("projects:changed", () => s.onProjectsChanged()),
       listen<any>("temp:update", (e) => s.onTempUpdate(e.payload)),
       listen<any>("messages:changed", (e) => {

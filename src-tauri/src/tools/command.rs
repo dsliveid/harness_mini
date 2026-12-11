@@ -4,7 +4,6 @@ use super::types::*;
 use crate::models::truncate_result;
 use serde_json::Value;
 use std::path::Path;
-use tokio::io::AsyncBufReadExt;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -161,6 +160,20 @@ impl Drop for ProcessTreeGuard {
     }
 }
 
+/// 从宿主上下文取出作业注册表（None = 非 run_once 执行期间，无法作业化）。
+fn job_registry(ctx: &ToolCtx) -> Option<std::sync::Arc<super::command_job::JobRegistry>> {
+    let host = ctx.host.as_ref()?;
+    let state = host.app.state::<crate::AppState>();
+    Some(state.command_jobs.clone())
+}
+
+/// `run_command`：作业化执行。
+///
+/// 与历史行为的**关键差异**：
+/// - 等待超时不再「强杀 + 返回空输出」，而是**把作业转后台存活**，返回 job_id + 已收集输出尾
+///   与续取指引（模型因此不会再误判「构建成功但产物没变」）；
+/// - 显式 `background: true` 或命中长构建启发式的命令，**立即返回** job_id；
+/// - 真实退出码通过 `poll_command` 获取，不再被超时掩盖。
 pub(crate) async fn run_command(
     args: &Value,
     ctx: &ToolCtx,
@@ -173,6 +186,183 @@ pub(crate) async fn run_command(
         .map(|c| resolve(ctx, c))
         .unwrap_or_else(|| ctx.workspace.clone());
 
+    // 无宿主上下文（理论上不应出现）：回退到一次性阻塞执行，保持旧行为但明确告知
+    let Some(registry) = job_registry(ctx) else {
+        return legacy_blocking_run(command, &cwd, ctx, on_partial).await;
+    };
+
+    let policy = super::command_job::decide_wait_policy(args, command, ctx.command_timeout);
+    // 输出回调：tools 层的 PartialCb 是裸引用，这里需要把它转成可跨协程持有的 Arc。
+    // 安全性：spawn_job 内部仅在本次调用作用域内的监控任务里使用该回调，
+    // 且调用方 await 的时长受 WaitPolicy 约束；为避免悬垂引用，采用「行级转发通道」方式
+    // 而非直接跨任务持有引用。
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let cb: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>> =
+        Some(std::sync::Arc::new(move |line: &str| {
+            let _ = line_tx.send(line.to_string());
+        }));
+
+    let job = super::command_job::spawn_job(
+        registry,
+        ctx.host.as_ref().map(|h| h.session_id.clone()).unwrap_or_default().as_str(),
+        command,
+        &cwd,
+        ctx.proxy_url.as_deref(),
+        cb,
+    )
+    .await?;
+
+    // 注册到 running_commands（保持既有「手动关闭控制台进程」能力）
+    let event_id_opt = ctx.event_id.clone();
+    let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+    if let Some(eid) = event_id_opt.as_ref() {
+        if let Some(host) = ctx.host.as_ref() {
+            let state = host.app.state::<crate::AppState>();
+            state.running_commands.lock().insert(
+                eid.clone(),
+                crate::RunningCommand {
+                    session_id: host.session_id.clone(),
+                    pid: job.pid,
+                    tx: kill_tx,
+                },
+            );
+        }
+    }
+    // 外部强杀信号 → 转发给作业
+    {
+        let job_for_kill = job.clone();
+        tokio::spawn(async move {
+            if kill_rx.await.is_ok() {
+                job_for_kill.request_kill();
+            }
+        });
+    }
+
+    // 等待期间把子进程输出行实时转发给调用方的 on_partial（保持既有流式体验）
+    let pump = async {
+        while let Some(line) = line_rx.recv().await {
+            on_partial(&line);
+        }
+    };
+
+    let final_status = match policy {
+        super::command_job::WaitPolicy::Block(dur) => {
+            tokio::select! {
+                st = job.wait(dur) => st,
+                _ = pump => job.status(),
+            }
+        }
+        super::command_job::WaitPolicy::Background => job.status(),
+    };
+
+    // 注销 running_commands（作业若已终态则无需外部强杀入口）
+    if let Some(eid) = event_id_opt.as_ref() {
+        if final_status.is_terminal() {
+            let state = ctx.host.as_ref().unwrap().app.state::<crate::AppState>();
+            state.running_commands.lock().remove(eid);
+        }
+    }
+
+    let output = job.output_snapshot();
+    match final_status {
+        super::command_job::JobStatus::Exited(code) => {
+            Ok(truncate_result(&format!("{output}\n[exit code: {code}]")))
+        }
+        super::command_job::JobStatus::Killed => {
+            Err(format!("{output}\n[控制台进程已由用户手动关闭]"))
+        }
+        super::command_job::JobStatus::TimedOut => {
+            let tail = super::command_job::tail_lines(&output, 40);
+            Ok(super::command_job::background_hint(&job, &tail))
+        }
+        super::command_job::JobStatus::SpawnFailed => {
+            Err(format!("{output}\n[命令启动失败]"))
+        }
+        super::command_job::JobStatus::Running => {
+            // Block 等待未在时长内结束 / 显式后台：作业存活，返回句柄与续取指引
+            let tail = super::command_job::tail_lines(&output, 40);
+            Ok(super::command_job::background_hint(&job, &tail))
+        }
+    }
+}
+
+/// `poll_command`：取增量输出与真实退出码。
+pub(crate) async fn poll_command(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
+    let job_id = args
+        .get("job_id")
+        .and_then(|v| v.as_str())
+        .ok_or("缺少 job_id")?;
+    let tail_n = args.get("tail_lines").and_then(|v| v.as_u64()).unwrap_or(80) as usize;
+    let registry = job_registry(ctx).ok_or("当前上下文无法访问作业注册表")?;
+    let job = registry.get(job_id).ok_or_else(|| {
+        format!("未找到作业 `{job_id}`。可用 list_command_jobs 查看当前会话的作业列表。")
+    })?;
+
+    let status = job.status();
+    let out = job.output_snapshot();
+    let tail = super::command_job::tail_lines(&out, tail_n);
+    let mut body = format!(
+        "[作业状态] job_id={} 状态={} 已运行={}ms\n[输出尾部 {tail_n} 行]\n{tail}",
+        job.id,
+        status.label(),
+        job.elapsed_ms()
+    );
+    if status.is_terminal() {
+        if let super::command_job::JobStatus::Exited(code) = status {
+            body.push_str(&format!("\n[exit code: {code}]"));
+        }
+    } else {
+        body.push_str(&format!(
+            "\n作业仍在运行。可再次 poll_command 获取增量，或 kill_command 终止。"
+        ));
+    }
+    Ok(truncate_result(&body))
+}
+
+/// `kill_command`：定向终止某个作业（严格遵守「仅按 PID 精确终止自身派生子进程」红线）。
+pub(crate) async fn kill_command(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
+    let job_id = args
+        .get("job_id")
+        .and_then(|v| v.as_str())
+        .ok_or("缺少 job_id")?;
+    let registry = job_registry(ctx).ok_or("当前上下文无法访问作业注册表")?;
+    let job = registry.get(job_id).ok_or_else(|| format!("未找到作业 `{job_id}`"))?;
+    if job.status().is_terminal() {
+        return Ok(format!(
+            "作业 {} 已是终态（{}），无需终止。",
+            job.id,
+            job.status().label()
+        ));
+    }
+    // 精确终止：优先用作业自身 pid 强杀进程树，再发停止信号确保状态收敛
+    if let Some(pid) = job.pid {
+        kill_process_tree(pid);
+    }
+    job.request_kill();
+    let st = job.wait(std::time::Duration::from_secs(3)).await;
+    Ok(format!(
+        "已请求终止作业 {}（{}）。当前状态：{}",
+        job.id,
+        super::command_job::tail_lines(&job.output_snapshot(), 5),
+        st.label()
+    ))
+}
+
+/// `list_command_jobs`：列出当前会话的所有命令作业。
+pub(crate) async fn list_command_jobs(ctx: &ToolCtx) -> Result<String, String> {
+    let registry = job_registry(ctx).ok_or("当前上下文无法访问作业注册表")?;
+    let session_id = ctx.host.as_ref().map(|h| h.session_id.clone()).unwrap_or_default();
+    let jobs = registry.list_for_session(&session_id);
+    Ok(super::command_job::render_job_table(&jobs))
+}
+
+/// 无宿主上下文时的回退执行路径（保留旧的一次性阻塞语义，但输出不再被静默丢弃）。
+async fn legacy_blocking_run(
+    command: &str,
+    cwd: &Path,
+    ctx: &ToolCtx,
+    on_partial: PartialCb<'_>,
+) -> Result<String, String> {
     #[cfg(windows)]
     let mut cmd = {
         let mut c = tokio::process::Command::new("powershell");
@@ -195,17 +385,14 @@ pub(crate) async fn run_command(
     if let Some(ref proxy) = ctx.proxy_url {
         let norm = crate::llm::normalize_proxy_url(proxy);
         if !norm.is_empty() {
-            cmd.env("HTTP_PROXY", &norm);
-            cmd.env("HTTPS_PROXY", &norm);
-            cmd.env("ALL_PROXY", &norm);
-            cmd.env("http_proxy", &norm);
-            cmd.env("https_proxy", &norm);
-            cmd.env("all_proxy", &norm);
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+                cmd.env(k, &norm);
+            }
             cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
             cmd.env("no_proxy", "localhost,127.0.0.1,::1");
         }
     }
-    cmd.current_dir(&cwd)
+    cmd.current_dir(cwd)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -220,51 +407,21 @@ pub(crate) async fn run_command(
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
 
-    let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
-    let event_id_opt = ctx.event_id.clone();
-    if let (Some(host), Some(eid)) = (&ctx.host, &event_id_opt) {
-        let state = host.app.state::<crate::AppState>();
-        state.running_commands.lock().insert(
-            eid.clone(),
-            crate::RunningCommand {
-                session_id: host.session_id.clone(),
-                pid,
-                tx: kill_tx,
-            },
-        );
-    }
-
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let tx_err = tx.clone();
-    tokio::spawn(async move {
-        pipe_lines(stdout, tx).await;
-    });
-    tokio::spawn(async move {
-        pipe_lines(stderr, tx_err).await;
-    });
+    tokio::spawn(async move { pipe_lines(stdout, tx).await });
+    tokio::spawn(async move { pipe_lines(stderr, tx_err).await });
 
     let mut output = String::new();
     let deadline = tokio::time::Instant::now() + ctx.command_timeout;
-    let mut timed_out = false;
-    let mut killed_by_user = false;
     loop {
         tokio::select! {
-            _ = &mut kill_rx => {
-                killed_by_user = true;
-                if let Some(p) = pid {
-                    kill_process_tree(p);
-                }
-                let _ = child.start_kill();
-                break;
-            }
             line = rx.recv() => {
                 match line {
                     Some(l) => {
                         use std::fmt::Write;
                         let _ = writeln!(output, "{l}");
-                        if output.len() < 64 * 1024 {
-                            on_partial(&l);
-                        }
+                        on_partial(&l);
                         if output.len() > 512 * 1024 {
                             output.push_str("\n[输出过长，已停止收集]");
                             let _ = child.start_kill();
@@ -275,18 +432,11 @@ pub(crate) async fn run_command(
                 }
             }
             _ = tokio::time::sleep_until(deadline) => {
-                timed_out = true;
                 let _ = child.start_kill();
                 break;
             }
         }
     }
-
-    if let (Some(host), Some(eid)) = (&ctx.host, &event_id_opt) {
-        let state = host.app.state::<crate::AppState>();
-        state.running_commands.lock().remove(eid);
-    }
-
     let wait_res = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
     let status = match wait_res {
         Ok(s) => s,
@@ -296,15 +446,6 @@ pub(crate) async fn run_command(
         }
     };
     tree_guard.defuse();
-    if killed_by_user {
-        return Err(format!("{output}\n[控制台进程已由用户手动关闭]"));
-    }
-    if timed_out {
-        return Ok(truncate_result(&format!(
-            "{output}\n[命令超时（{}s），已强制终止]",
-            ctx.command_timeout.as_secs()
-        )));
-    }
     let code = match status {
         Ok(s) => s.code().unwrap_or(-1),
         Err(_) => -1,

@@ -306,6 +306,13 @@ export const ipc = {
   /** 用户确认「已自动应用/自动通过」的 settled 条目，移除并广播 resolved */
   acknowledgeSettled: (eventId: string) => invoke<void>("acknowledge_settled", { eventId }),
 
+  /** 标记会话已读：清除后端未读标记（蓝点/黄点消失，托盘红点同步熄灭） */
+  markSessionRead: (sessionId: string) => invoke<void>("mark_session_read", { sessionId }),
+
+  /** 上报当前前台会话；传 null 表示窗口失焦或未进入会话（此后完成的 run 会点亮未读） */
+  setActiveSession: (sessionId: string | null) =>
+    invoke<void>("set_active_session", { sessionId }),
+
   triggerCompaction: (sessionId: string, focus?: string) =>
     invoke<boolean>("trigger_compaction", { sessionId, focus: focus ?? null }),
 
