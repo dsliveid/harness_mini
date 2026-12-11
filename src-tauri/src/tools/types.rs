@@ -92,6 +92,7 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "write_file",
     "edit_file",
     "run_command",
+    "wait_command",
     "poll_command",
     "kill_command",
     "list_command_jobs",

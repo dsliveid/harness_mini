@@ -14,6 +14,7 @@ use tauri::{AppHandle, Emitter, Manager};
 // 关注点分离：终止语义 / 交付判定 / 恢复策略各自独立成模块，均为纯函数、可独立单测。
 // 主流程（run_loop / run_once）只负责编排，不再内联散落的终止分支。
 pub mod delivery;
+pub mod llm_error;
 pub mod recovery;
 pub mod termination;
 
@@ -2154,18 +2155,17 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
                     break;
                 }
                 Err(e) => {
-                    let is_network_error = e.contains("流读取失败")
-                        || e.contains("请求失败")
-                        || e.contains("error decoding response body")
-                        || e.contains("timed out")
-                        || e.contains("connection reset")
-                        || e.contains("429")
-                        || e.contains("502")
-                        || e.contains("503")
-                        || e.contains("504");
-                    if is_network_error {
+                    // 错误分类唯一入口（见 agent::llm_error）：
+                    // 反转判定方向——**默认按可重试处理**，只有明确的永久性故障
+                    // （鉴权失败、模型不存在、请求非法、额度耗尽）才直接终止。
+                    //
+                    // 历史缺陷（会话 2f78d6db 实证）：旧实现要求错误文本命中 8 个关键词
+                    // 之一才算"网络错误"，DNS/代理类瞬态故障不命中就被判为不可恢复，
+                    // 表现为「1 次请求、0 token、1.7 秒即 failed」，退避重试表形同虚设。
+                    let class = llm_error::classify_llm_error(&e);
+                    if class.is_retryable() {
                         llm_failures += 1;
-                        // 传输层故障是否值得重试，唯一由恢复策略表裁决
+                        // 是否真正重试、退避多久，唯一由恢复策略表裁决（含次数上限）
                         match recovery::recovery_for(TerminationReason::LlmTransport, llm_failures) {
                             recovery::RecoveryAction::RetrySameStep { backoff_ms } => {
                                 let _ = app.emit(
@@ -2174,7 +2174,7 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
                                         "sessionId": session_id,
                                         "messageId": assistant_id,
                                         "attempt": attempt,
-                                        "reason": TerminationReason::LlmTransport.label(),
+                                        "reason": class.label(),
                                         "detail": &e,
                                     }),
                                 );
@@ -2182,14 +2182,29 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
                                 continue;
                             }
                             _ => {
-                                emit_error(app, session_id, "llm", e);
+                                // 重试额度耗尽：如实告知已重试多次
+                                emit_error(
+                                    app,
+                                    session_id,
+                                    "llm",
+                                    format!(
+                                        "模型调用连续失败 {} 次，已停止重试。最后错误：{e}",
+                                        llm_failures
+                                    ),
+                                );
                                 llm_terminal = Some(TerminationReason::LlmTransport);
                                 break;
                             }
                         }
                     } else {
-                        emit_error(app, session_id, "llm", e);
-                        llm_terminal = Some(TerminationReason::LlmTransport);
+                        // 永久性故障：重试无意义，立即终止并引导用户检查配置
+                        emit_error(
+                            app,
+                            session_id,
+                            "llm",
+                            format!("{}：{e}", class.label()),
+                        );
+                        llm_terminal = Some(TerminationReason::Fatal);
                         break;
                     }
                 }

@@ -4,6 +4,7 @@ use super::types::*;
 use crate::models::truncate_result;
 use serde_json::Value;
 use std::path::Path;
+use std::time::Duration;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -167,13 +168,16 @@ fn job_registry(ctx: &ToolCtx) -> Option<std::sync::Arc<super::command_job::JobR
     Some(state.command_jobs.clone())
 }
 
-/// `run_command`：作业化执行。
+/// `run_command`：**同步优先**执行命令。
 ///
-/// 与历史行为的**关键差异**：
-/// - 等待超时不再「强杀 + 返回空输出」，而是**把作业转后台存活**，返回 job_id + 已收集输出尾
-///   与续取指引（模型因此不会再误判「构建成功但产物没变」）；
-/// - 显式 `background: true` 或命中长构建启发式的命令，**立即返回** job_id；
-/// - 真实退出码通过 `poll_command` 获取，不再被超时掩盖。
+/// 设计原则（本轮重构的核心）：
+/// - **默认同步阻塞到命令结束**，返回完整输出 + 真实退出码。这就是旧实现稳定性的来源，
+///   多数命令（几秒~一分钟）应当**1 次调用、0 次额外等待**。
+/// - 只有真正超过等待预算（默认取全局 `command_timeout`，120s）时，才**转后台存活**
+///   （不杀进程、不丢输出），返回 job_id + 已收集输出尾 + 「用 wait_command 等它结束」的指引。
+/// - 刻意**取消了 `looks_like_long_build` 的隐式后台化**：它会让构建命令不打招呼就转异步，
+///   模型拿到 job_id 后只能自己去轮询，等于从另一个入口复活短轮询。
+///   `background: true` 现在只作**显式**选择。
 pub(crate) async fn run_command(
     args: &Value,
     ctx: &ToolCtx,
@@ -186,16 +190,24 @@ pub(crate) async fn run_command(
         .map(|c| resolve(ctx, c))
         .unwrap_or_else(|| ctx.workspace.clone());
 
-    // 无宿主上下文（理论上不应出现）：回退到一次性阻塞执行，保持旧行为但明确告知
+    // 无宿主上下文（理论上不应出现）：回退到一次性阻塞执行
     let Some(registry) = job_registry(ctx) else {
         return legacy_blocking_run(command, &cwd, ctx, on_partial).await;
     };
 
-    let policy = super::command_job::decide_wait_policy(args, command, ctx.command_timeout);
-    // 输出回调：tools 层的 PartialCb 是裸引用，这里需要把它转成可跨协程持有的 Arc。
-    // 安全性：spawn_job 内部仅在本次调用作用域内的监控任务里使用该回调，
-    // 且调用方 await 的时长受 WaitPolicy 约束；为避免悬垂引用，采用「行级转发通道」方式
-    // 而非直接跨任务持有引用。
+    // 等待策略：显式 background=true 才后台；否则按 timeout_secs（缺省用全局命令超时）同步等待
+    let wait_budget = match super::command_job::parse_wait_secs(args) {
+        Some(secs) => Duration::from_secs(secs.clamp(1, super::command_job::MAX_WAIT_SECS)),
+        None => ctx.command_timeout,
+    };
+    let explicit_background = args
+        .get("background")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // 输出回调：tools 层的 PartialCb 是裸引用（非 'static），
+    // 无法移入 tokio::spawn。因此用行级通道把它转成可跨任务持有的 Arc，
+    // 同时由本函数在等待期间用 `select!` 把行泵给 on_partial（保留既有流式体验）。
     let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let cb: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>> =
         Some(std::sync::Arc::new(move |line: &str| {
@@ -228,41 +240,58 @@ pub(crate) async fn run_command(
             );
         }
     }
-    // 外部强杀信号 → 转发给作业
+    // 外部强杀信号 → 转发给作业（意图为用户终止）
     {
         let job_for_kill = job.clone();
         tokio::spawn(async move {
             if kill_rx.await.is_ok() {
-                job_for_kill.request_kill();
+                job_for_kill.request_kill(super::command_job::StopKind::User);
             }
         });
     }
 
-    // 等待期间把子进程输出行实时转发给调用方的 on_partial（保持既有流式体验）
-    let pump = async {
-        while let Some(line) = line_rx.recv().await {
-            on_partial(&line);
-        }
-    };
-
-    let final_status = match policy {
-        super::command_job::WaitPolicy::Block(dur) => {
+    // ★ 等待与泵送合并：用一个 select 循环同时做「等终态」和「转发输出行」。
+    //
+    // 关键约束（本方案的核心）：**返回值只由作业终态/等待预算决定**，
+    // 绝不因为"有新输出"或"行通道关闭"而提前返回。
+    // spawn_job 已保证「终态信号发出时输出必已完整」，所以拿到终态后读取快照必然完整。
+    let final_status: super::command_job::JobStatus = if explicit_background {
+        job.status()
+    } else {
+        let deadline = tokio::time::Instant::now() + wait_budget;
+        loop {
+            // 终态优先判定：一旦终态成立，立即收敛
+            let st = job.status();
+            if st.is_terminal() {
+                break st;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                // 预算耗尽：交给 wait_until_terminal 生成统一的 TimedOut 语义
+                break job.wait_until_terminal(Duration::from_millis(0)).await.status;
+            }
             tokio::select! {
-                st = job.wait(dur) => st,
-                _ = pump => job.status(),
+                // 有新行 → 转发给前端后继续等（不返回）
+                maybe_line = line_rx.recv() => {
+                    if let Some(line) = maybe_line {
+                        on_partial(&line);
+                    }
+                }
+                // 终态到达 → 立即收敛
+                _ = job.wait_until_terminal(Duration::from_millis(200)) => continue,
             }
         }
-        super::command_job::WaitPolicy::Background => job.status(),
     };
 
-    // 注销 running_commands（作业若已终态则无需外部强杀入口）
     if let Some(eid) = event_id_opt.as_ref() {
         if final_status.is_terminal() {
-            let state = ctx.host.as_ref().unwrap().app.state::<crate::AppState>();
-            state.running_commands.lock().remove(eid);
+            if let Some(host) = ctx.host.as_ref() {
+                let state = host.app.state::<crate::AppState>();
+                state.running_commands.lock().remove(eid);
+            }
         }
     }
 
+    // 关键：此处读取输出发生在「终态之后」（串行不变式保证其完整）
     let output = job.output_snapshot();
     match final_status {
         super::command_job::JobStatus::Exited(code) => {
@@ -272,6 +301,7 @@ pub(crate) async fn run_command(
             Err(format!("{output}\n[控制台进程已由用户手动关闭]"))
         }
         super::command_job::JobStatus::TimedOut => {
+            // 等待预算耗尽：作业仍在后台存活（未被杀），如实告知并给出续等指引
             let tail = super::command_job::tail_lines(&output, 40);
             Ok(super::command_job::background_hint(&job, &tail))
         }
@@ -279,44 +309,92 @@ pub(crate) async fn run_command(
             Err(format!("{output}\n[命令启动失败]"))
         }
         super::command_job::JobStatus::Running => {
-            // Block 等待未在时长内结束 / 显式后台：作业存活，返回句柄与续取指引
+            // 池式等待未在预算内结束 / 显式后台：作业存活，返回句柄与续取指引
             let tail = super::command_job::tail_lines(&output, 40);
             Ok(super::command_job::background_hint(&job, &tail))
         }
     }
 }
 
-/// `poll_command`：取增量输出与真实退出码。
-pub(crate) async fn poll_command(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
+/// `wait_command`：**等待命令作业结束**（仿 `wait_subagents` 的服务端自旋）。
+///
+/// 设计要点（这是"不浪费 token"的真正保证）：
+/// 1. **服务端自旋**：一次调用内部 500ms tick 循环，模型只调用一次即可覆盖整段等待。
+/// 2. **只在「终态」或「等待预算耗尽」时返回** —— 绝不因"有新输出"提前返回。
+///    因此调用次数**与命令产出多少行输出完全无关**（编译型命令持续刷屏也不会被高频唤醒）。
+/// 3. **返回完整输出 + 真实退出码**：因为 spawn_job 保证「终态时输出必已完整」（串行不变式），
+///    这里直接读快照即可，无需任何游标或增量对齐。
+///
+/// 与历史实现的区别（已修缺陷）：
+/// - 旧 `poll_command` 把「有新输出」也当返回条件 → 长轮询名存实亡，退化为短轮询。
+/// - 旧实现要求模型携带 `since_offset` 游标 → 心智负担高、易错。
+///
+/// 超时语义：`wait_command` 的 `timeout_secs` 到期**不代表命令被杀**，
+/// 只是"本次不等了"，作业仍在后台存活，可再次调用本工具继续等。
+pub(crate) async fn wait_command(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
     let job_id = args
         .get("job_id")
         .and_then(|v| v.as_str())
         .ok_or("缺少 job_id")?;
-    let tail_n = args.get("tail_lines").and_then(|v| v.as_u64()).unwrap_or(80) as usize;
+    let tail_n = args.get("tail_lines").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+    let timeout_secs = super::command_job::resolve_wait_timeout(args);
+
     let registry = job_registry(ctx).ok_or("当前上下文无法访问作业注册表")?;
     let job = registry.get(job_id).ok_or_else(|| {
         format!("未找到作业 `{job_id}`。可用 list_command_jobs 查看当前会话的作业列表。")
     })?;
 
-    let status = job.status();
-    let out = job.output_snapshot();
-    let tail = super::command_job::tail_lines(&out, tail_n);
+    // 服务端自旋等待：只在终态 / 超时时返回
+    let outcome = job
+        .wait_until_terminal(Duration::from_secs(timeout_secs))
+        .await;
+
+    let status = outcome.status;
+    let output = job.output_snapshot();
+    let tail = super::command_job::tail_lines(&output, tail_n);
+
     let mut body = format!(
-        "[作业状态] job_id={} 状态={} 已运行={}ms\n[输出尾部 {tail_n} 行]\n{tail}",
+        "[作业状态] job_id={} 状态={} 已运行={}ms 本次等待={}ms\n[输出（末 {tail_n} 行，共 {} 行）]\n{}",
         job.id,
         status.label(),
-        job.elapsed_ms()
+        job.elapsed_ms(),
+        outcome.waited_ms,
+        output.lines().count(),
+        if tail.is_empty() { "(该作业暂无输出)" } else { tail.as_str() }
     );
-    if status.is_terminal() {
-        if let super::command_job::JobStatus::Exited(code) = status {
-            body.push_str(&format!("\n[exit code: {code}]"));
-        }
-    } else {
+
+    if outcome.timed_out {
         body.push_str(&format!(
-            "\n作业仍在运行。可再次 poll_command 获取增量，或 kill_command 终止。"
+            "\n[等待超时] 命令仍在后台运行，输出未丢失。\
+可再次调用 wait_command(job_id=\"{}\", timeout_secs={}) 继续等待它结束，\
+或用 kill_command 终止。",
+            job.id, super::command_job::DEFAULT_WAIT_SECS
         ));
+    } else {
+        match status {
+            super::command_job::JobStatus::Exited(code) => {
+                body.push_str(&format!("\n[exit code: {code}]\n[作业已结束] 无需再等待。"));
+            }
+            super::command_job::JobStatus::Killed => {
+                body.push_str("\n[作业已结束（被手动终止）]");
+            }
+            super::command_job::JobStatus::SpawnFailed => {
+                body.push_str("\n[作业已结束（启动失败）]");
+            }
+            _ => {
+                body.push_str("\n[作业已结束]");
+            }
+        }
     }
     Ok(truncate_result(&body))
+}
+
+/// `poll_command` 兼容别名：映射到 `wait_command` 语义。
+///
+/// 保留该名字的原因：历史会话与系统提示词中可能已出现 `poll_command`，
+/// 直接报「未知工具」会造成可避免的失败。行为完全等同 `wait_command`。
+pub(crate) async fn poll_command(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
+    wait_command(args, ctx).await
 }
 
 /// `kill_command`：定向终止某个作业（严格遵守「仅按 PID 精确终止自身派生子进程」红线）。
@@ -338,7 +416,7 @@ pub(crate) async fn kill_command(args: &Value, ctx: &ToolCtx) -> Result<String, 
     if let Some(pid) = job.pid {
         kill_process_tree(pid);
     }
-    job.request_kill();
+    job.request_kill(super::command_job::StopKind::User);
     let st = job.wait(std::time::Duration::from_secs(3)).await;
     Ok(format!(
         "已请求终止作业 {}（{}）。当前状态：{}",

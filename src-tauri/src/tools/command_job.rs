@@ -62,13 +62,13 @@ impl JobStatus {
     }
 }
 
-/// 等待策略：由 `run_command` 的 schema 参数决定。
+/// 终止意图：决定作业终态是 `Killed`（用户）还是 `TimedOut`（等待超时）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum WaitPolicy {
-    /// 最多等待指定时长；超时后作业转后台存活（不丢输出）
-    Block(Duration),
-    /// 立即返回作业句柄
-    Background,
+pub enum StopKind {
+    /// 用户/调用方显式终止（kill_command、控制台手动关闭）
+    User,
+    /// 等待预算耗尽后由服务端主动终止
+    Timeout,
 }
 
 /// 一个命令作业的句柄。克隆无副作用（内部共享状态）。
@@ -83,6 +83,8 @@ pub struct CommandJob {
     status: watch::Receiver<JobStatus>,
     /// 终止信号发送端；只在需要强杀时使用（消费后置 None）
     stop: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    /// 终止意图（None = 尚未请求终止）；供监控任务判定终态类别
+    stop_kind: Arc<Mutex<Option<StopKind>>>,
     started_at: Instant,
     created_seq: u64,
 }
@@ -103,7 +105,15 @@ impl CommandJob {
     }
 
     /// 请求终止该作业（幂等：重复调用不会 panic）。
-    pub fn request_kill(&self) {
+    ///
+    /// 语义收紧：终止动作必须**声明意图**（用户终止 or 超时终止），
+    /// 否则监控任务无法区分终态该记为 `Killed` 还是 `TimedOut`
+    /// （历史缺陷：TerminateProcess 的退出码常为 1，被一律当成 `Exited(1)`，超时伪装成正常退出）。
+    pub fn request_kill(&self, kind: StopKind) {
+        let mut guard = self.stop_kind.lock();
+        if guard.is_none() {
+            *guard = Some(kind);
+        }
         if let Some(tx) = self.stop.lock().take() {
             let _ = tx.send(());
         }
@@ -128,6 +138,75 @@ impl CommandJob {
         .await;
         *self.status.borrow()
     }
+
+    /// 等待作业进入终态，或等到 `max_wait` 耗尽——**仅在终态/超时退出**，绝不因"有新输出"提前返回。
+    ///
+    /// 这是本方案的等待核心，结构**刻意对齐 `wait_subagents_tool`**（那个已验证长期稳定）：
+    /// - 服务端自己 500ms 自旋，模型只调用一次即可覆盖整段等待；
+    /// - 退出条件只有两个：终态 / 超时。**与命令产出多少行输出完全解耦**。
+    ///
+    /// 历史缺陷（已修）：旧实现把「有新输出（len > since_offset）」也作为退出条件，
+    /// 而编译型命令是持续输出的，于是每次 200ms 就返回一次 —— 长轮询名存实亡，
+    /// 效果退化为短轮询（会话 08f0f459 中 9 次 poll 全部 waited_ms=0）。
+    ///
+    /// 返回体的 `waited_ms` 为本次真实阻塞时长，便于调用方与审计判断是否真的等住了。
+    pub async fn wait_until_terminal(&self, max_wait: Duration) -> PollOutcome {
+        let started = Instant::now();
+        let deadline = started + max_wait;
+        let mut rx = self.status.clone();
+        loop {
+            let status = *rx.borrow();
+            if status.is_terminal() {
+                return PollOutcome {
+                    status,
+                    output_len: self.output_len(),
+                    waited_ms: started.elapsed().as_millis() as u64,
+                    timed_out: false,
+                };
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return PollOutcome {
+                    status: JobStatus::TimedOut,
+                    output_len: self.output_len(),
+                    waited_ms: started.elapsed().as_millis() as u64,
+                    timed_out: true,
+                };
+            }
+            // 500ms 自旋（与 wait_subagents 同频），不作死等，保证能及时感知终态
+            let tick = remaining.min(Duration::from_millis(500));
+            match tokio::time::timeout(tick, rx.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) => {
+                    // 状态通道关闭：以当前状态收敛返回，避免死等
+                    let st = self.status();
+                    return PollOutcome {
+                        status: st,
+                        output_len: self.output_len(),
+                        waited_ms: started.elapsed().as_millis() as u64,
+                        timed_out: !st.is_terminal(),
+                    };
+                }
+                Err(_) => continue,
+            }
+        }
+    }
+
+    /// 当前累积输出的字节长度（用于判断「是否有新内容」）。
+    pub fn output_len(&self) -> usize {
+        self.output.lock().len()
+    }
+}
+
+/// 等待结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollOutcome {
+    pub status: JobStatus,
+    pub output_len: usize,
+    /// 本次阻塞时长（毫秒）；0 表示「一问就有结果，未等待」
+    pub waited_ms: u64,
+    /// 是否因**等待预算耗尽**而返回（true 表示作业可能仍在后台运行）
+    pub timed_out: bool,
 }
 
 /// 作业注册表：随 `AppState` 存活，跨 run 保留（这正是「后台作业」能续取结果的前提）。
@@ -176,7 +255,8 @@ impl JobRegistry {
         for id in ids {
             if let Some(job) = map.get(&id) {
                 if !job.status().is_terminal() {
-                    job.request_kill();
+                    // 会话被停止时终止其残留作业，意图归属「用户终止」
+                    job.request_kill(StopKind::User);
                 }
             }
             map.remove(&id);
@@ -214,64 +294,33 @@ pub fn tail_lines(output: &str, tail_lines: usize) -> String {
     lines[lines.len() - tail_lines..].join("\n")
 }
 
-/// 长构建命令启发式（纯函数，独立可测）。
+/// 等待命令结束的默认预算（秒），与 `wait_subagents` 的默认值对齐（同频 500ms 自旋）。
+pub const DEFAULT_WAIT_SECS: u64 = 600;
+/// 等待预算下限（秒）。
+pub const MIN_WAIT_SECS: u64 = 5;
+/// 等待预算上限（秒），与 `wait_subagents` 的 clamp 上限一致。
+pub const MAX_WAIT_SECS: u64 = 3600;
+
+/// 解析并钳制 `wait_command` 的等待预算（纯函数，独立可测）。
 ///
-/// 用途：模型未显式指定 `wait` 时，把已知会超过默认命令超时的构建类命令**默认转后台**，
-/// 从源头避免「撞 120s 被掐断 → 看空输出误判成功」。
-pub fn looks_like_long_build(command: &str) -> bool {
-    let lower = command.to_lowercase();
-    // 先排除明显只读/快速的子命令（cargo check 也慢，故不排除；但 `cargo --version` 之类要排除）
-    const LONG_MARKERS: &[&str] = &[
-        "cargo build",
-        "cargo test",
-        "cargo run",
-        "cargo check",
-        "cargo clippy",
-        "tauri build",
-        "tauri dev",
-        "npm run build",
-        "npm run tauri",
-        "npm install",
-        "npm ci",
-        "yarn build",
-        "pnpm build",
-        "dotnet build",
-        "msbuild",
-    ];
-    LONG_MARKERS.iter().any(|m| lower.contains(m))
+/// 与旧 `clamp_wait_secs` 的关键差别：
+/// - 旧版把下限设成 15s，是为了压制"短轮询"这个病态行为；
+/// - 新版**根本不再有短间隔轮询概念**（工具自身只在终态/超时返回），
+///   因此下限回到 `wait_subagents` 的 5s，语义是"最小有效等待"，而不是"最小轮询间隔"。
+pub fn resolve_wait_timeout(args: &serde_json::Value) -> u64 {
+    let raw = args
+        .get("timeout_secs")
+        .or_else(|| args.get("wait_secs"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_WAIT_SECS);
+    raw.clamp(MIN_WAIT_SECS, MAX_WAIT_SECS)
 }
 
 /// 解析调用方给的等待时长（秒）；缺省返回 None（由调用方套用全局默认）。
 pub fn parse_wait_secs(args: &serde_json::Value) -> Option<u64> {
-    args.get("wait_secs").and_then(|v| v.as_u64())
-}
-
-/// 决定本工具的等待策略（纯函数，独立可测）。
-///
-/// 优先级：
-/// 1. 显式 `background: true` → 后台
-/// 2. 显式 `background: false` 或给出 `wait_secs` → 阻塞（时长取 wait_secs）
-/// 3. 未显式指定 + 命令命中长构建启发式 → 后台（避免撞超时被掐断）
-/// 4. 其余 → 阻塞（默认时长）
-pub fn decide_wait_policy(
-    args: &serde_json::Value,
-    command: &str,
-    default_timeout: Duration,
-) -> WaitPolicy {
-    let explicit_bg = args.get("background").and_then(|v| v.as_bool());
-    if explicit_bg == Some(true) {
-        return WaitPolicy::Background;
-    }
-    if let Some(secs) = parse_wait_secs(args) {
-        return WaitPolicy::Block(Duration::from_secs(secs.max(1)));
-    }
-    if explicit_bg == Some(false) {
-        return WaitPolicy::Block(default_timeout);
-    }
-    if looks_like_long_build(command) {
-        return WaitPolicy::Background;
-    }
-    WaitPolicy::Block(default_timeout)
+    args.get("timeout_secs")
+        .or_else(|| args.get("wait_secs"))
+        .and_then(|v| v.as_u64())
 }
 
 /// 拉起一个命令作业。
@@ -306,8 +355,37 @@ pub async fn spawn_job(
     let output = Arc::new(Mutex::new(String::new()));
     let (status_tx, status_rx) = watch::channel(JobStatus::Running);
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let stop_kind: Arc<Mutex<Option<StopKind>>> = Arc::new(Mutex::new(None));
     let job_id = uuid::Uuid::new_v4().to_string();
     let seq = registry.seq.fetch_add(1, Ordering::Relaxed);
+
+    // 两路输出读取器：**必须立刻 spawn 成独立任务开始运行**。
+    //
+    // 历史缺陷（本次修复）：旧实现把 reader 包进 `async move { ... }` 块，而该 future 直到
+    // monitor 任务里 `drain.await` 才被**首次 poll**（select! 的另一个分支不 poll 它）。
+    // 后果有二：
+    //  ① 从 spawn 到首次 poll 之间没有任何人读管道 → `output` 缓冲恒为空，
+    //     运行期 `wait_command` / `kill_command` 回显永远是「共 0 行」；
+    //  ② 子进程输出超过 OS 管道缓冲区（约 4~64KB）即被写阻塞，而它的退出又排在写完之后
+    //     → 双方互等，命令永久挂死（实测 `1..8000` 输出 47s 仍零进展，只能强杀）。
+    let stdout_task = {
+        let output = output.clone();
+        let cb = on_partial.clone();
+        tokio::spawn(async move {
+            if let Some(s) = child_stdout {
+                collect_stream(s, output, cb).await;
+            }
+        })
+    };
+    let stderr_task = {
+        let output = output.clone();
+        let cb = on_partial.clone();
+        tokio::spawn(async move {
+            if let Some(s) = child_stderr {
+                collect_stream(s, output, cb).await;
+            }
+        })
+    };
 
     let job = CommandJob {
         id: job_id.clone(),
@@ -317,46 +395,70 @@ pub async fn spawn_job(
         output: output.clone(),
         status: status_rx,
         stop: Arc::new(Mutex::new(Some(stop_tx))),
+        stop_kind: Arc::clone(&stop_kind),
         started_at: Instant::now(),
         created_seq: seq,
     };
 
-    // 监控任务：行流收集 + 退出/终止判定（独立于调用方的等待，因此超时不会丢输出）
+    // 监控任务：**严格串行**地收集输出 → 取退出码 → 广播终态。
+    //
+    // 【串行不变式 · 本模块的地基】
+    // 顺序必须是：先 join 读完 stdout/stderr（读到 EOF）→ 再 child.wait() → 最后 status_tx.send。
+    // 因为 stdout/stderr 读到 EOF 本身就意味着子进程已关闭管道，此时所有行都已写入 output 缓冲。
+    // 于是可以保证：**任何观察到终态的调用方，读到的 output_snapshot() 必然是完整的**。
+    //
+    // 历史缺陷（已修）：旧实现用 `tokio::select!` 让"等待退出"与"收集输出"并发，
+    // 收集任务先返回时输出尚未写完，导致结果只剩一个 `[exit code]`（会话 08f0f459 有 3 例）。
     {
-        let output = output.clone();
-        let job_id_for_log = job_id.clone();
         let status_tx = status_tx.clone();
-        // child_stdout / child_stderr 已在 spawn 之后立即 take，故这里直接移交
+        // 记录"是谁把它终止的"，用于区分 Killed（用户）与 TimedOut（等待超时）
+        let stop_kind = Arc::clone(&stop_kind);
         tokio::spawn(async move {
             let mut child = child;
-            let stdout_reader = async {
-                if let Some(s) = child_stdout {
-                    collect_stream(s, output.clone(), on_partial.clone()).await;
-                }
+
+            // ① 先把两路输出读干净（EOF 即进程已关闭管道）
+            //    注意：读取器已在 spawn_job 里作为独立任务启动，这里只需 await 它们的句柄。
+            //    （不能把 reader 包成 future 留到这里才首次 poll，否则 spawn 到首次 poll 之间
+            //     无人读管道，会导致输出缓冲恒空 + 子进程写满管道后永久挂死。）
+            let drain = async {
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
             };
-            let stderr_reader = async {
-                if let Some(s) = child_stderr {
-                    collect_stream(s, output.clone(), on_partial.clone()).await;
-                }
-            };
-            let waiter = async {
-                tokio::select! {
-                    st = child.wait() => st,
-                    _ = stop_rx => {
-                        if let Some(p) = child.id() { super::command::kill_process_tree(p); }
-                        let _ = child.start_kill();
-                        let _ = child.wait().await;
-                        Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "killed"))
+
+            // ② 等待退出，同时允许外部强杀信号打断
+            let mut killed = false;
+            let exit_status = tokio::select! {
+                st = child.wait() => Some(st),
+                _ = stop_rx => {
+                    killed = true;
+                    if let Some(p) = child.id() {
+                        super::command::kill_process_tree(p);
                     }
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    None
                 }
             };
-            let (_, res) = tokio::join!(async { tokio::join!(stdout_reader, stderr_reader) }, waiter);
-            let st = match res {
-                Ok(s) => JobStatus::Exited(s.code().unwrap_or(-1)),
-                Err(_) => JobStatus::Killed,
+
+            // ③ 收尾：确保输出读尽（强杀后管道会关闭，drain 必然结束）
+            drain.await;
+
+            // ④ 判定终态：区分超时 / 用户终止 / 正常退出
+            let st = if killed {
+                match stop_kind.lock().take() {
+                    Some(StopKind::Timeout) => JobStatus::TimedOut,
+                    _ => JobStatus::Killed,
+                }
+            } else {
+                match exit_status {
+                    Some(Ok(s)) => JobStatus::Exited(s.code().unwrap_or(-1)),
+                    Some(Err(_)) => JobStatus::Killed,
+                    None => JobStatus::Killed,
+                }
             };
+
+            // ⑤ 最后一步才广播终态（保证不变式）
             let _ = status_tx.send(st);
-            let _ = job_id_for_log;
         });
     }
 
@@ -364,19 +466,27 @@ pub async fn spawn_job(
     Ok(job)
 }
 
-/// 构造跨平台 shell 命令（与历史行为保持一致：Windows 走 powershell 且强制 UTF-8）。
+/// 构造跨平台 shell 命令（Windows 走 PowerShell 并强制 UTF-8 输出）。
+///
+/// 【退出码采集的可靠性修复】
+/// 旧实现把脚本作为 `-Command` 的**普通字符串参数**传入，其中包含 `$LASTEXITCODE`。
+/// 若本进程是由 bash/msys 之类的外层 shell 拉起的，`$LASTEXITCODE` 会在**到达 PowerShell 之前**
+/// 就被外层 shell 展开成空字符串，脚本因此变成 `if ( -ne )` 这种语法错误 ——
+/// **命令根本没执行，退出码恒为 1**，而模型会把它当成"命令失败"。
+///
+/// 现改为 `-EncodedCommand`：把整段脚本 base64(UTF-16LE) 编码后传入，
+/// PowerShell 收到的是不含任何 shell 元字符的纯 ASCII，
+/// 外层 shell 完全无法展开其中的 `$变量`，退出码与 `$_` 等语法都能正确到达。
 fn build_command(command: &str) -> tokio::process::Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+
+        let script = build_powershell_script(command);
+
         let mut c = tokio::process::Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]);
-        c.arg(format!(
-            "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;\n\
-             $PSDefaultParameterValues = @{{ 'Out-File:Encoding' = 'utf8'; '*:Encoding' = 'utf8' }};\n\
-             {command}\n\
-             if ($LASTEXITCODE -ne $null) {{ exit $LASTEXITCODE }}"
-        ));
+        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"]);
+        c.arg(encode_powershell_command(&script));
         c.creation_flags(super::command::CREATE_NO_WINDOW);
         c
     }
@@ -386,6 +496,86 @@ fn build_command(command: &str) -> tokio::process::Command {
         c.arg("-c").arg(command);
         c
     }
+}
+
+/// 构造交给 PowerShell `-EncodedCommand` 执行的完整脚本（纯函数，独立可测）。
+///
+/// ## 三条关键设计（每一条都对应一次踩坑）
+///
+/// ### ① 用 `2>&1` 把错误流并入管道并转成纯文本（抑制 CLIXML）
+/// `-EncodedCommand` + `-NonInteractive` 模式下，PowerShell 会把 **stderr** 序列化为
+/// CLIXML（`#< CLIXML ... <Objs Version="1.1.0.1" ...>`），中文报错被 `_x000D__x000A_` 转义包住，
+/// 模型读到大量 XML 噪声（会话 b3976c96 实证）。
+///
+/// 实测结论：**`trap` 捕获不了 `Get-Item` 这类非终止性错误**，也不能靠
+/// `[Console]::Error.WriteLine` 绕开（它写入的正是被序列化的 stderr）。
+/// 唯一可靠做法是把整个命令块 `2>&1` 重定向进管道，并用 `ForEach-Object { $_.ToString() }`
+/// 把错误对象降级为单行纯文本，再由 stdout 统一输出。
+///
+/// ### ② 用 `$Error.Count` 差值判断失败，而不是 `$?`
+/// `$?` 只反映**紧邻的上一条语句**是否成功。若用户命令末尾是 `Write-Output`（正常成功），
+/// 那么即使中间 `Get-Item` 报错，`$?` 仍为 True，最终会 `exit 0` ——
+/// 表现为「命令明明失败了却报成功」（会话 b3976c96 实证）。
+///
+/// ### ③ 外部命令退出码优先
+/// 若用户命令调用了外部 exe（cargo/go/npm 等），`$LASTEXITCODE` 才是权威结论，
+/// 优先级高于 `$Error.Count`（构建输出 warning 时 `$Error.Count` 可能增长，
+/// 但进程本身成功，此时必须以退出码为准）。
+pub fn build_powershell_script(command: &str) -> String {
+    format!(
+        "$ErrorActionPreference = 'Continue'\n\
+         $ErrorView = 'ConciseView'\n\
+         $OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+         $PSDefaultParameterValues = @{{ 'Out-File:Encoding' = 'utf8'; '*:Encoding' = 'utf8' }}\n\
+         $ProgressPreference = 'SilentlyContinue'\n\
+         $__errBefore = $Error.Count\n\
+         $__exitCode = $null\n\
+         $__lines = & {{\n\
+         {command}\n\
+         }} 2>&1 | ForEach-Object {{ $_.ToString() }}\n\
+         $__lines | ForEach-Object {{ Write-Output $_ }}\n\
+         if ($null -ne $LASTEXITCODE) {{ $__exitCode = $LASTEXITCODE }}\n\
+         $__errDelta = $Error.Count - $__errBefore\n\
+         if ($null -ne $__exitCode) {{ exit $__exitCode }}\n\
+         if ($__errDelta -gt 0) {{ exit 1 }}\n\
+         exit 0"
+    )
+}
+
+/// 把 PowerShell 脚本编码为 `-EncodedCommand` 所需的 base64(UTF-16LE)（纯函数，独立可测）。
+///
+/// 这是规避外层 shell 预展开 `$变量` 的关键：编码后的字符串只含 ASCII 字符，
+/// 不含 `$`、引号、`;`、`|` 等任何元字符，外层 shell 无从下手。
+pub fn encode_powershell_command(script: &str) -> String {
+    // 11 = UTF-16LE（Windows 代码页形式），符合 PowerShell -EncodedCommand 规范
+    let utf16: Vec<u16> = script.encode_utf16().collect();
+    let mut bytes = Vec::with_capacity(utf16.len() * 2);
+    for unit in utf16 {
+        bytes.push((unit & 0xFF) as u8);
+        bytes.push((unit >> 8) as u8);
+    }
+    base64_encode(&bytes)
+}
+
+/// 标准 base64 编码（仅用于上面的 EncodedCommand，避免引入额外依赖）。
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let idx0 = (b0 >> 2) & 0x3F;
+        let idx1 = ((b0 & 0x03) << 4 | (b1 >> 4)) & 0x3F;
+        let idx2 = ((b1 & 0x0F) << 2 | (b2 >> 6)) & 0x3F;
+        let idx3 = b2 & 0x3F;
+        out.push(TABLE[idx0 as usize] as char);
+        out.push(TABLE[idx1 as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[idx2 as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[idx3 as usize] as char } else { '=' });
+    }
+    out
 }
 
 /// 代理环境注入（与历史行为一致，含 no_proxy 白名单）。
@@ -433,13 +623,18 @@ async fn collect_stream<T>(
 }
 
 /// 生成「作业仍在后台运行」的续取指引（单一来源，避免提示语散落）。
+///
+/// 语义已随重构更新：指向 `wait_command`（一次调用覆盖整段等待，只在终态/超时返回），
+/// 不再要求模型维护 `since_offset` 游标，也不再需要点名"每 2 秒"的短轮询禁令——
+/// 因为工具本身已经不可能退化成短轮询。
 pub fn background_hint(job: &CommandJob, tail: &str) -> String {
     format!(
         "{tail}\n\
          [作业尚未结束] job_id={} 状态={} 已运行={}ms\n\
-         该命令已转入后台继续执行（输出不会丢失）。\
-         请调用 poll_command(job_id=\"{}\") 获取增量输出与真实退出码，\
-         或调用 kill_command(job_id=\"{}\") 终止它。",
+         该命令已转入后台继续执行（输出不会丢失，进程未被终止）。\n\
+         取结果方式：调用 wait_command(job_id=\"{}\")，它会阻塞等待直到命令结束才返回\
+         （默认最多等 {DEFAULT_WAIT_SECS} 秒），一次调用即可覆盖整段等待，无需反复轮询。\n\
+         若要中止该作业，调用 kill_command(job_id=\"{}\")。",
         job.id,
         job.status().label(),
         job.elapsed_ms(),
@@ -495,61 +690,136 @@ mod tests {
     }
 
     #[test]
-    fn long_build_heuristic_matches_real_offenders() {
-        // 实证：这 4 条都是撞满 120s 的构建命令
-        assert!(looks_like_long_build("cd F:\\x; $env:CARGO_BUILD_JOBS=1; cargo build -p hd-host --features gui"));
-        assert!(looks_like_long_build("cargo test --all"));
-        assert!(looks_like_long_build("npm run build"));
-        assert!(looks_like_long_build("cargo tauri build"));
-        // 快速命令不应被误判为长构建
-        assert!(!looks_like_long_build("git status"));
-        assert!(!looks_like_long_build("dir src"));
-        assert!(!looks_like_long_build("cargo --version"));
+    fn wait_timeout_is_clamped_to_floor_and_ceiling() {
+        // 下限 5s（对齐 wait_subagents），上限 3600s；缺省 600s。
+        assert_eq!(resolve_wait_timeout(&json!({"timeout_secs": 1})), MIN_WAIT_SECS);
+        assert_eq!(resolve_wait_timeout(&json!({"timeout_secs": 0})), MIN_WAIT_SECS);
+        assert_eq!(resolve_wait_timeout(&json!({})), DEFAULT_WAIT_SECS);
+        assert_eq!(resolve_wait_timeout(&json!({"timeout_secs": 99999})), MAX_WAIT_SECS);
+        assert_eq!(resolve_wait_timeout(&json!({"timeout_secs": 60})), 60);
+        // 兼容旧参数名 wait_secs
+        assert_eq!(resolve_wait_timeout(&json!({"wait_secs": 30})), 30);
+        assert_eq!(parse_wait_secs(&json!({"wait_secs": 30})), Some(30));
+        assert_eq!(parse_wait_secs(&json!({})), None);
     }
 
     #[test]
-    fn explicit_background_wins() {
-        let args = json!({"command": "cargo build", "background": true});
-        assert_eq!(
-            decide_wait_policy(&args, "cargo build", Duration::from_secs(120)),
-            WaitPolicy::Background
-        );
+    fn background_hint_points_to_wait_command() {
+        // 提示语必须指向 wait_command（终态返回语义），且不再出现「轮询/since_offset」这类旧概念
+        let job = fake_job_for_hint();
+        let hint = background_hint(&job, "(tail)");
+        assert!(hint.contains("wait_command"));
+        assert!(hint.contains("job_id"));
+        assert!(hint.contains("kill_command"));
+        assert!(!hint.contains("since_offset"), "不应再要求模型维护增量游标");
+        assert!(!hint.contains("每 2 秒"), "不再需要点名短轮询：工具本身只在终态返回");
+    }
+
+    /// 构造一个仅用于文案断言的最小作业句柄（不启动真实进程）。
+    fn fake_job_for_hint() -> CommandJob {
+        let (_tx, rx) = watch::channel(JobStatus::Running);
+        CommandJob {
+            id: "job-test".to_string(),
+            session_id: "s-test".to_string(),
+            command: "cargo build".to_string(),
+            pid: None,
+            output: Arc::new(Mutex::new(String::new())),
+            status: rx,
+            stop: Arc::new(Mutex::new(None)),
+            stop_kind: Arc::new(Mutex::new(None)),
+            started_at: Instant::now(),
+            created_seq: 1,
+        }
     }
 
     #[test]
-    fn explicit_wait_secs_forces_block_with_that_duration() {
-        let args = json!({"command": "cargo build", "wait_secs": 5});
-        assert_eq!(
-            decide_wait_policy(&args, "cargo build", Duration::from_secs(120)),
-            WaitPolicy::Block(Duration::from_secs(5))
-        );
+    fn stop_kind_distinguishes_timeout_from_user_kill() {
+        // 这是"超时伪装成正常退出"的根治点：必须能区分两种终止意图
+        assert_ne!(StopKind::User, StopKind::Timeout);
+        assert_eq!(JobStatus::TimedOut.label(), "等待超时（已转后台）");
+        assert!(JobStatus::TimedOut.is_terminal());
     }
 
     #[test]
-    fn unspecified_long_build_defaults_to_background() {
-        let args = json!({"command": "cargo build -p hd-host --features gui"});
-        assert_eq!(
-            decide_wait_policy(&args, "cargo build -p hd-host --features gui", Duration::from_secs(120)),
-            WaitPolicy::Background
-        );
+    fn wait_until_terminal_reports_timeout_flag() {
+        // 已处于终态的作业：立即返回且 timed_out=false
+        let (tx, rx) = watch::channel(JobStatus::Exited(0));
+        let job = CommandJob {
+            id: "j".into(),
+            session_id: "s".into(),
+            command: "echo".into(),
+            pid: None,
+            output: Arc::new(Mutex::new("hello\n".to_string())),
+            status: rx,
+            stop: Arc::new(Mutex::new(None)),
+            stop_kind: Arc::new(Mutex::new(None)),
+            started_at: Instant::now(),
+            created_seq: 0,
+        };
+        let _ = tx;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let out = rt.block_on(job.wait_until_terminal(Duration::from_secs(5)));
+        assert!(!out.timed_out);
+        assert_eq!(out.status, JobStatus::Exited(0));
+        assert_eq!(out.output_len, 6);
     }
 
     #[test]
-    fn unspecified_fast_command_defaults_to_block() {
-        let args = json!({"command": "git status"});
-        assert_eq!(
-            decide_wait_policy(&args, "git status", Duration::from_secs(120)),
-            WaitPolicy::Block(Duration::from_secs(120))
-        );
+    fn powershell_encoded_command_is_ascii_and_roundtrips() {
+        // 核心：编码结果必须只含 ASCII（不含 $ 等元字符），否则外层 bash 仍会展开
+        let script = "Write-Output 'A'; exit 3";
+        let enc = encode_powershell_command(script);
+        assert!(enc.is_ascii(), "编码结果必须是纯 ASCII");
+        assert!(!enc.contains('$'), "编码结果不得含 $（这是被外层 shell 展开的元字符）");
+        assert!(!enc.contains('-'), "标准 base64 不含 '-'（不是 urlsafe 变体）");
+        assert!(!enc.contains(' '));
+
+        // base64 基本正确性：长度必须是 4 的倍数，且能解码回 UTF-16LE
+        assert_eq!(enc.len() % 4, 0);
+        // 用已知答案校验：UTF-16LE 的 "A" = 0x41 0x00 -> base64 "QQA="
+        assert_eq!(encode_powershell_command("A"), "QQA=");
+        // 空脚本 -> 空串
+        assert_eq!(encode_powershell_command(""), "");
     }
 
     #[test]
-    fn explicit_false_background_forces_block_even_for_long_build() {
-        let args = json!({"command": "cargo build", "background": false});
-        assert_eq!(
-            decide_wait_policy(&args, "cargo build", Duration::from_secs(120)),
-            WaitPolicy::Block(Duration::from_secs(120))
+    fn base64_encode_matches_known_vectors() {
+        // RFC 4648 标准向量，证明自实现编码器正确
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn powershell_script_suppresses_clixml_and_forbids_dollar_question() {
+        let script = build_powershell_script("Get-Item 'missing'");
+        // ① 必须把命令块输出并入管道并降级为纯文本（这是抑制 CLIXML 的唯一可靠手段）
+        assert!(script.contains("2>&1"), "必须把 stderr 并入管道，否则会被序列化成 CLIXML");
+        assert!(script.contains("ToString()"), "必须把错误对象降级为纯文本");
+        assert!(script.contains("ConciseView"), "错误视图必须是单行简洁模式");
+        // ② 绝不能用 $? 判断失败：它只反映最后一条语句
+        assert!(
+            !script.contains("-not $?"),
+            "严禁使用 $? 判断失败：末尾是 Write-Output 时会漏判中间的错误"
         );
+        // ③ 用 $Error 计数差值判断失败
+        assert!(script.contains("$Error.Count"), "必须用 $Error.Count 差值判断失败");
+        assert!(script.contains("$LASTEXITCODE"), "外部 exe 退出码必须透传");
+        // 用户命令必须原样注入
+        assert!(script.contains("Get-Item 'missing'"));
+    }
+
+    #[test]
+    fn powershell_script_puts_stderr_through_pipeline_before_exit() {
+        // 顺序约束：重定向必须在 exit 判定之前，否则错误输出会先被序列化
+        let script = build_powershell_script("Write-Output 'hi'");
+        let redir_pos = script.find("2>&1").expect("缺少 2>&1 重定向");
+        let exit0_pos = script.rfind("exit 0").expect("缺少最终 exit 0");
+        assert!(redir_pos < exit0_pos, "2>&1 重定向必须发生在退出码判定之前");
     }
 
     #[test]

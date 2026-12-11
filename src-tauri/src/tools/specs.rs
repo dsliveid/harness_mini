@@ -106,10 +106,11 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "run_command",
             description: "在工作区目录执行 shell 命令（构建、测试、git 等）。禁止破坏性命令。\
-【重要·长命令必须后台化】构建/测试类命令（cargo build、cargo test、cargo check、cargo clippy、\
-tauri build、npm run build、npm install、msbuild 等）耗时常超过一分钟，请优先传 background=true 立即拿 job_id，\
-随后用 poll_command 轮询真实输出与退出码；切勿用同步阻塞方式死等，也绝不要把「没有输出」当成「构建成功」。\
-未显式指定时，命中长构建特征命令会自动转后台（输出不会丢失）。",
+【默认同步执行】该工具会一直等到命令结束，返回**完整输出与真实退出码**，\
+因此绝大多数命令（几秒到一分钟）只需调用一次，不需要任何后续等待。\
+若命令超过等待预算（默认取全局命令超时，通常 120 秒），会自动转入后台继续执行\
+（进程不被终止、输出不丢失），并返回 job_id；此时请调用 **wait_command** 等待它结束。\
+⚠️ 绝不要把「没有输出」当成「命令成功」——务必以返回的 exit code 为准。",
             risk: Risk::Execute,
             scope: ToolScope::Universal,
             schema: json!({
@@ -117,22 +118,43 @@ tauri build、npm run build、npm install、msbuild 等）耗时常超过一分�
                 "properties": {
                     "command": {"type": "string", "description": "要在工作区执行的 shell 命令"},
                     "cwd": {"type": "string", "description": "相对工作区的子目录（默认工作区根目录）"},
-                    "background": {"type": "boolean", "description": "true = 立即返回 job_id 并在后台继续执行（长构建推荐）；false = 同步等待至多 wait_secs。缺省时按命令特征自动判定"},
-                    "wait_secs": {"type": "integer", "description": "同步等待的最长秒数；超时后作业自动转后台并返回 job_id，输出不会丢失"}
+                    "timeout_secs": {"type": "integer", "description": "同步等待的最长秒数（缺省取全局命令超时）。超时后命令转后台继续运行并返回 job_id"},
+                    "background": {"type": "boolean", "description": "true = 立即返回 job_id 并在后台运行（仅在明确需要并行时使用）。缺省且命令未超时则同步等待完成"}
                 },
                 "required": ["command"]
             }),
         },
         ToolSpec {
-            name: "poll_command",
-            description: "轮询一个命令作业的当前状态、累积输出尾部与真实退出码。用于查看 background 命令的进展。",
+            name: "wait_command",
+            description: "等待命令作业结束并返回**完整输出与真实退出码**（服务端阻塞等待，非轮询）。\
+一次调用会一直阻塞到命令结束或 timeout_secs 到期，默认最多等 600 秒，\
+期间**不会**因命令产生输出而提前返回，所以**调用次数与命令输出多少行完全无关**。\
+请在一次 wait_command 返回后再决定是否继续，切勿用短间隔反复调用。\
+若返回「等待超时」，说明命令仍在后台运行（未被杀），可再次调用本工具继续等待。",
             risk: Risk::ReadOnly,
             scope: ToolScope::Universal,
             schema: json!({
                 "type": "object",
                 "properties": {
                     "job_id": {"type": "string", "description": "run_command 返回的作业 ID"},
-                    "tail_lines": {"type": "integer", "description": "仅返回输出末尾多少行（默认 80）"}
+                    "timeout_secs": {"type": "integer", "description": "本次最长等待秒数：默认 600，最小 5，最大 3600。命令结束即立即返回"},
+                    "tail_lines": {"type": "integer", "description": "返回体最多展示输出末尾多少行（默认 200），仅影响展示体积"}
+                },
+                "required": ["job_id"]
+            }),
+        },
+        ToolSpec {
+            name: "poll_command",
+            description: "【兼容别名，行为等同 wait_command】等待命令作业结束。\
+新代码请优先使用 wait_command。",
+            risk: Risk::ReadOnly,
+            scope: ToolScope::Universal,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string", "description": "run_command 返回的作业 ID"},
+                    "timeout_secs": {"type": "integer", "description": "本次最长等待秒数：默认 600，最小 5，最大 3600"},
+                    "tail_lines": {"type": "integer", "description": "返回体最多展示输出末尾多少行（默认 200）"}
                 },
                 "required": ["job_id"]
             }),

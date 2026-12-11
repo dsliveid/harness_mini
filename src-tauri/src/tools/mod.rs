@@ -54,6 +54,7 @@ pub(crate) async fn dispatch_static(
         "write_file" => file::write_file(args, ctx).await,
         "edit_file" => file::edit_file(args, ctx).await,
         "run_command" => command::run_command(args, ctx, on_partial).await,
+        "wait_command" => command::wait_command(args, ctx).await,
         "poll_command" => command::poll_command(args, ctx).await,
         "kill_command" => command::kill_command(args, ctx).await,
         "list_command_jobs" => command::list_command_jobs(ctx).await,
