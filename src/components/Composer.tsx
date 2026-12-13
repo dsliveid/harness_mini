@@ -122,8 +122,8 @@ const SLASH_COMMANDS: SlashCommand[] = [
     emptyHint: "",
     buildMessage: (body) =>
       body
-        ? `请调用 compact_context 工具压缩当前上下文历史，重点关注：${body}`
-        : "请调用 compact_context 工具压缩当前上下文历史，提炼技术备忘录并释放 Token 空间",
+        ? `请通过 call_extended_tool(tool_name: "compact_context", tool_params: {"focus": "${body.replace(/"/g, "'")}"}) 压缩当前上下文历史，重点关注上述聚焦要求`
+        : '请通过 call_extended_tool(tool_name: "compact_context") 压缩当前上下文历史，提炼技术备忘录并释放 Token 空间',
     badgeClass: "bg-emerald-500/15 border-emerald-500/35 text-emerald-300",
     iconClass: "text-emerald-400",
     closeClass: "hover:bg-emerald-500/25 text-emerald-400 hover:text-emerald-100",
