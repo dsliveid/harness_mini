@@ -1,16 +1,23 @@
 //! 运行恢复策略表（Recovery Policy）
 //!
-//! ## 设计意图：把「出错后怎么办」从分散分支收敛成一张可读的表
-//! 历史实现的恢复逻辑散落三处：流式重试环内联的 attempt 判断（原 `agent.rs:2086`）、
-//! 空回复分支里就地 `emit_error + return Failed`（原 `agent.rs:2133`）、
-//! 以及根本没有的「假交付续跑」。新增一种故障就得再插一个 if。
+//! ## 设计意图：把「出错后怎么办」收敛成一张可读的表
+//! 历史实现的恢复逻辑散落三处：流式重试环内联的 attempt 判断、空回复分支里就地
+//! `emit_error + return Failed`、以及完全没有的「假交付续跑」。新增一种故障就得再插一个 if。
 //!
 //! 本模块用**单一纯函数** [`recovery_for`] 把「终止原因 + 已尝试次数」映射为动作：
 //! - [`RecoveryAction::RetrySameStep`]：同一步内退避重发（不消耗用户输入）
-//! - [`RecoveryAction::ContinueWithNudge`]：注入续跑提示后 `continue`（等价一次自动续跑）
 //! - [`RecoveryAction::StopRun`]：真正终止本 run
 //!
-//! 调用方只需 `match` 三个分支，新增故障类型只需在表格里加一行。
+//! ## 为什么没有「注入提示自动续跑」这个动作了（2026-12-14 移除）
+//! 曾经的 [`RecoveryAction::ContinueWithNudge`] 会在模型停手时自动推一条
+//! 「请继续推进剩余待办」的 user 消息再把模型拉起来。该机制本质是**掩盖**而非修复：
+//! 它依赖「todo 状态 / 正文长度」这类间接信号猜测模型是否完成，误判率高，
+//! 并造成了续跑提示污染轮次窗口、正常收尾被判假交付、用户主动停止仍被催活等新问题。
+//!
+//! 真正该修的是**判断能力**（典型如 `finish_reason=length` 截断被当成正常完成），
+//! 而不是在猜错之后反复催prompt。因此本表收缩为「重试」与「停止」两态。
+//!
+//! 调用方只需 `match` 两个分支，新增故障类型只需在表格里加一行。
 
 use super::termination::TerminationReason;
 
@@ -19,16 +26,12 @@ use super::termination::TerminationReason;
 pub enum RecoveryAction {
     /// 同一步内重发请求，先退避指定毫秒
     RetrySameStep { backoff_ms: u64 },
-    /// 注入续跑提示并继续循环（已把提示落库为一条 user 消息，可被模型看到）
-    ContinueWithNudge,
     /// 停止本 run
     StopRun,
 }
 
 /// 瞬态故障的最大自动重试次数（不含首次尝试）。
 pub const MAX_TRANSIENT_RETRIES: u32 = 2;
-/// 中途停手（假交付）的最大自动续跑次数。
-pub const MAX_NUDGE_CONTINUATIONS: u32 = 2;
 
 /// 重试退避基数（毫秒）；第 n 次重试等待 `base * 2^(n-1)`。
 const BACKOFF_BASE_MS: u64 = 800;
@@ -46,16 +49,9 @@ pub fn recovery_for(reason: TerminationReason, attempt: u32) -> RecoveryAction {
                 RecoveryAction::StopRun
             }
         }
-        // 假交付/中途停手：注入续跑提示，超过上限才停
-        TerminationReason::StalledTextReply => {
-            if attempt <= MAX_NUDGE_CONTINUATIONS {
-                RecoveryAction::ContinueWithNudge
-            } else {
-                RecoveryAction::StopRun
-            }
-        }
-        // 业务性停止与致命错误：一律不恢复
+        // 业务性停止与致命错误：一律不恢复（含 StalledTextReply —— 自动续跑已移除）
         TerminationReason::Delivered
+        | TerminationReason::StalledTextReply
         | TerminationReason::StepBudgetExhausted
         | TerminationReason::UserStopped
         | TerminationReason::ParentStopped
@@ -100,21 +96,22 @@ mod tests {
     }
 
     #[test]
-    fn stalled_text_reply_gets_nudge_up_to_limit() {
-        assert_eq!(
-            recovery_for(TerminationReason::StalledTextReply, 1),
-            RecoveryAction::ContinueWithNudge
-        );
-        assert_eq!(
-            recovery_for(TerminationReason::StalledTextReply, 2),
-            RecoveryAction::ContinueWithNudge
-        );
-        assert_eq!(recovery_for(TerminationReason::StalledTextReply, 3), RecoveryAction::StopRun);
+    fn stalled_text_reply_no_longer_nudges() {
+        // 自动续跑已移除：中途停手属于业务性停止，任何尝试次数下都不得再恢复
+        for attempt in 1..=5u32 {
+            assert_eq!(
+                recovery_for(TerminationReason::StalledTextReply, attempt),
+                RecoveryAction::StopRun,
+                "StalledTextReply 在 attempt={} 时不应触发任何恢复动作",
+                attempt
+            );
+        }
     }
 
     #[test]
     fn business_stops_never_recover() {
         for r in [
+            TerminationReason::StalledTextReply,
             TerminationReason::StepBudgetExhausted,
             TerminationReason::UserStopped,
             TerminationReason::ParentStopped,

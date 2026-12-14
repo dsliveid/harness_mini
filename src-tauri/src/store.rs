@@ -4807,29 +4807,6 @@ pub fn current_turn_min_seq(conn: &Connection, session_id: &str) -> i64 {
     .unwrap_or(0)
 }
 
-/// 统计当前轮次内最新一条 todo 工具事件中仍处于 in_progress / pending 的条目数。
-///
-/// 用途：`agent::delivery::assess_delivery` 判定「本轮是否真的完成」的最强否决信号。
-/// 语义严格限定在当前轮（`seq >= current_turn_min_seq`），不会回扫历史轮次；
-/// 本轮未使用 todo 工具时返回 0（视为无待办约束）。
-pub fn count_open_todos_in_turn(conn: &Connection, session_id: &str) -> usize {
-    let min_seq = current_turn_min_seq(conn, session_id);
-    let Ok(Some((ev, _seq))) = latest_todo_tool_event(conn, session_id, Some(min_seq)) else {
-        return 0;
-    };
-    let Some(arr) = ev.params.get("todos").and_then(|v| v.as_array()) else {
-        return 0;
-    };
-    arr.iter()
-        .filter(|item| {
-            matches!(
-                item.get("status").and_then(|s| s.as_str()),
-                Some("in_progress") | Some("pending")
-            )
-        })
-        .count()
-}
-
 /// 查询指定 seq 下界内（默认全会话）最新一条未撤回且成功的 todo 工具事件及其宿主消息 seq
 pub fn latest_todo_tool_event(
     conn: &Connection,

@@ -11,9 +11,12 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 // ---------- 运行生命周期子模块 ----------
-// 关注点分离：终止语义 / 交付判定 / 恢复策略各自独立成模块，均为纯函数、可独立单测。
+// 关注点分离：终止语义 / 恢复策略各自独立成模块，均为纯函数、可独立单测。
 // 主流程（run_loop / run_once）只负责编排，不再内联散落的终止分支。
-pub mod delivery;
+//
+// 【2026-12-14 移除 agent::delivery】原「交付就绪判定 + 自动续跑提示」整模块退役，
+// 该机制靠 todo 状态 / 正文长度猜测模型是否停手，本质是掩盖判断缺陷而非修复，
+// 并引入了续跑提示污染轮次窗口、主动停止仍被催活等新问题。判断缺陷应在信号层修复。
 pub mod llm_error;
 pub mod recovery;
 pub mod termination;
@@ -349,8 +352,9 @@ pub fn stop_session_ext(app: &AppHandle, session_id: &str, cascade_subagents: bo
         }
     };
     if let Some(run_id) = aborted_run {
-        // 用户主动停止任务：收尾本轮残留的 in_progress 任务为 pending，避免界面继续转圈
-        settle_turn_todos(&state, app, session_id, TodoSettleMode::InterruptTurn);
+        // 用户主动停止任务：仅广播看板刷新，不改写任何 todo 状态
+        // （todo 是模型对自身进度的记录，程序无权改写；in_progress 保持原样即真实进度）
+        settle_turn_todos(&state, app, session_id);
         // starting = 任务尚未拿到 run_id；无论哪种情况都把库中残留的 running 记录收尾，
         // 避免停止后数据库里留下永久“运行中”的 run（运行状态恢复以数据库为准）
         {
@@ -1741,13 +1745,6 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
     let mut sop_retry_count = 0usize;
     let mut tool_tracker = ToolErrorTracker::new(2);
     let mut created_plan_in_this_turn = false;
-    // ---- 交付判定所需的客观事实（每步递增，供 delivery::assess_delivery 使用）----
-    // turn_tool_success：本轮成功执行的工具次数（只读探索也算，用于识别「探索后停手」）
-    let mut turn_tool_success = 0usize;
-    // plan_updated_this_turn：本轮是否成功新建/更新方案（实质交付信号之一）
-    let mut plan_updated_this_turn = false;
-    // nudges_used：本次 run 内已注入的续跑提示次数（受 recovery::MAX_NUDGE_CONTINUATIONS 约束）
-    let mut nudges_used = 0u32;
     let mut _step = 0usize;
     let reached_max_steps;
     loop {
@@ -2307,114 +2304,24 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
         });
 
         if result.tool_calls.is_empty() {
-            // ---- 步骤 4：纯文本回复 —— 先判定「这算不算交付」，再决定收尾还是续跑 ----
+            // ---- 步骤 4：纯文本回复 —— 直接收尾 ----
             //
-            // 历史缺陷：旧实现只要 tool_calls 为空就直接落库并 return Done，
-            // 导致「模型说了一句过程性叙述就停手」被当成完成，且 CompleteTurn 还会
-            // 把本轮未完成待办强行置 done，把中断痕迹彻底抹掉。
-            // 现改为：客观事实驱动判定（见 agent::delivery），未通过则注入续跑提示后 continue。
-            let delivery_ctx = {
-                let todo_open = state
-                    .with_session_db(session_id, |conn| {
-                        Ok(crate::store::count_open_todos_in_turn(conn, session_id))
-                    })
-                    .unwrap_or(0);
-                let sub_report_present = if session.parent_session_id.is_some()
-                    || session.session_type == "subagent"
-                    || session.session_type == "subprocess"
-                    || session.session_type == "collaborator"
-                {
-                    let ws = std::path::Path::new(&session.workspace_path);
-                    let rep = ws
-                        .join(".harness")
-                        .join("subtasks")
-                        .join(format!("{}_report.md", session_id));
-                    Some(rep.exists() && std::fs::metadata(&rep).map(|m| m.len() > 10).unwrap_or(false))
-                } else {
-                    None
-                };
-                delivery::DeliveryContext {
-                    todo_open,
-                    turn_tool_success,
-                    wrote_files: files_modified,
-                    plan_updated: plan_updated_this_turn,
-                    sub_report_present,
-                    text: result.content.trim().to_string(),
-                }
-            };
+            // 【2026-12-14 决策】此处原有的一套「交付就绪判定 + 自动续跑提示」已整体移除。
+            // 历史做法：用「todo 是否收敛 / 正文是否超过 400 字符 / 是否有写入痕迹」等
+            // **间接信号**猜测模型是不是中途停手，猜中「未交付」就自动落库一条
+            // 「请继续推进剩余待办」的 user 消息并把模型拉起来。
+            //
+            // 该机制本质是**掩盖**而非修复，实测造成三类新问题：
+            // 1. 正常收尾（如看板演示只停在 3）被判假交付，程序反复催活；
+            // 2. 续跑提示以 role=user 落库，污染 current_turn_min_seq，导致同一批待办
+            //    时判时不判，且会把本轮 todo 事件挤出统计窗口；
+            // 3. 用户主动停止 / 拒绝审批后仍被自动催活，违背用户意志。
+            //
+            // 真正缺的是**判断能力**（典型如 `finish_reason=length` 截断被当成正常完成），
+            // 应在信号层修复（见后续 Phase 2），而不是在猜错之后反复催prompt。
+            // 因此这里恢复为「拿到纯文本回复即落库收尾」，不再注入任何自动续跑。
 
-            let verdict = delivery::assess_delivery(&delivery_ctx);
-            if let delivery::DeliveryVerdict::NeedsContinuation(why) = verdict {
-                nudges_used += 1;
-                match recovery::recovery_for(TerminationReason::StalledTextReply, nudges_used) {
-                    recovery::RecoveryAction::ContinueWithNudge => {
-                        // 先把本条（未交付的）回复落库，保证对话记录完整可审计
-                        let _ = state.with_session_db(session_id, |conn| {
-                            let _ = store::update_message_content(conn, &assistant_id, &result.content, Some(&usage));
-                            if !result.reasoning.is_empty() {
-                                let _ = store::update_message_reasoning(conn, &assistant_id, &result.reasoning);
-                            }
-                            Ok::<(), String>(())
-                        });
-                        // 注入续跑提示（落库为一条 user 消息，模型下一轮必然能看到）
-                        let _ = state.with_session_db(session_id, |conn| {
-                            if let Ok(m) = store::new_message(conn, session_id, "user", Some(why.nudge().to_string()), false) {
-                                state.cache_message_session(&m.id, session_id);
-                                let _ = app.emit("message:final", &m);
-                            }
-                            Ok::<(), String>(())
-                        });
-                        let _ = app.emit(
-                            "run:continue_nudge",
-                            json!({
-                                "sessionId": session_id,
-                                "messageId": assistant_id,
-                                "reason": why.nudge(),
-                                "nudgeIndex": nudges_used,
-                            }),
-                        );
-                        state.snapshot.finish_step(session_id);
-                        _step += 1;
-                        continue;
-                    }
-                    _ => {
-                        // 续跑额度耗尽：按「中途停手」结案，原因写进 termination_cause，
-                        // 不再静默地伪装成正常交付。
-                        let final_msg = state.with_session_db(session_id, |conn| {
-                            let _ = store::update_message_content(conn, &assistant_id, &result.content, Some(&usage));
-                            if !result.reasoning.is_empty() {
-                                let _ = store::update_message_reasoning(conn, &assistant_id, &result.reasoning);
-                            }
-                            store::get_message(conn, &assistant_id)
-                        }).ok().flatten();
-                        if let Some(m) = final_msg {
-                            let _ = app.emit("message:final", &m);
-                        }
-                        {
-                            let db = state.db.lock();
-                            let _ = store::core::refresh_message_preview(&db, session_id, &store::now(), &result.content);
-                            let _ = store::touch_session(&db, session_id);
-                        }
-                        emit_error(
-                            app,
-                            session_id,
-                            "stalled_text_reply",
-                            format!(
-                                "模型连续 {} 次在任务未完成时停手，已按当前进度结案。可点击继续推进。",
-                                nudges_used
-                            ),
-                        );
-                        state.snapshot.finish_step(session_id);
-                        return (
-                            RunTermination::fatal(TerminationReason::StalledTextReply),
-                            last_assistant_id,
-                            run_tokens,
-                        );
-                    }
-                }
-            }
-
-            // ---- 判定为「已交付」：交付前检查 SOP 自检 ----
+            // ---- 交付前检查 SOP 自检 ----
             if code_modified && !sop_verified && sop_retry_count < 2 {
                 let sop_opt = {
                     let db = state.db.lock();
@@ -2561,8 +2468,8 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
                     let _ = app.emit("session:update", &s);
                 }
             }
-            // 对话正常完成交付时仅将本轮内的未完 todo 置为 done，绝不跨轮修改历史事件
-            settle_turn_todos(&state, app, session_id, TodoSettleMode::CompleteTurn);
+            // 轮次结束：仅广播看板刷新，绝不改写 todo 状态（程序对 todo 只读不写）
+            settle_turn_todos(&state, app, session_id);
             let _ = sop_verified;
             let _ = files_modified;
             let _ = code_modified;
@@ -2847,13 +2754,6 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
                 let _ = app.emit("file_viewer:file_changed", serde_json::json!({
                     "path": format!("{}/.harness/plans", session.workspace_path)
                 }));
-            }
-            // 交付判定事实登记：本轮成功工具次数 + 方案是否被更新
-            if status == "success" {
-                turn_tool_success += 1;
-                if matches!(ctc.name.as_str(), "create_plan" | "update_plan" | "switch_plan") {
-                    plan_updated_this_turn = true;
-                }
             }
             let _ = status;
         }
@@ -3451,81 +3351,51 @@ async fn handle_tool_call(
     (status, text)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TodoSettleMode {
-    /// 对话正常完成：将本轮尚未完成的 in_progress / pending 标记为 done
-    CompleteTurn,
-    /// 用户手动中止：将本轮正在执行的 in_progress 重置为 pending
-    InterruptTurn,
-}
-
-/// 严格限定在当前轮次（seq >= current_turn_min_seq）内结算最近一条未撤回且成功的 todo 工具事件。
-/// 若本轮未使用 todo 工具（如本轮只调用了 create_plan/update_plan），返回 Ok(None)，绝不回扫或篡改历史轮次。
-pub fn settle_turn_todos_in_conn(
+/// 取本轮最近一条 `todo` 工具事件（只读，绝不改写任何 todo 状态）。
+///
+/// ## 契约：程序对 todo 只读不写（2026-12-14 决策）
+/// todo 状态是**模型对自身进度的记录**，唯一合法的写入方是模型的 `todo` 工具调用。
+/// 程序在任何收尾路径（正常交付 / 用户停止 / 中断）都不得改写它。
+///
+/// 历史缺陷：本函数曾按 `TodoSettleMode` 无条件把 `pending`/`in_progress` 改写为 `done`
+/// （CompleteTurn）或把 `in_progress` 回退为 `pending`（InterruptTurn）。实测后果：
+/// 会话 423697c7 中模型明确宣称「todo 五项全程保持 pending」，落库却是全 `done` ——
+/// 看板从此不可信；甚至直接违背用户「不更新todo」的明确指令。
+///
+/// 因此现在只做**查询**：用于取回本轮 todo 事件以广播看板刷新，
+/// 状态如何完全由模型自己决定（它能在下一轮上下文里看到 pending 列表并自行继续或收尾）。
+///
+/// 严格限定当前轮（seq >= current_turn_min_seq）；本轮未使用 todo 工具时返回 Ok(None)，
+/// 绝不回扫或触碰历史轮次。
+pub fn latest_turn_todo_event(
     conn: &rusqlite::Connection,
     session_id: &str,
-    mode: TodoSettleMode,
 ) -> Result<Option<(ToolEvent, i64)>, String> {
     let min_seq = store::current_turn_min_seq(conn, session_id);
-    let Some((ev, msg_seq)) = store::latest_todo_tool_event(conn, session_id, Some(min_seq))? else {
-        return Ok(None);
-    };
-
-    let mut params = ev.params.clone();
-    let Some(todos_arr) = params.get_mut("todos").and_then(|v| v.as_array_mut()) else {
-        return Ok(None);
-    };
-
-    let mut changed = false;
-    for item in todos_arr.iter_mut() {
-        let st = item.get("status").and_then(|s| s.as_str());
-        match mode {
-            TodoSettleMode::CompleteTurn => {
-                if st == Some("in_progress") || st == Some("pending") {
-                    item["status"] = json!("done");
-                    changed = true;
-                }
-            }
-            TodoSettleMode::InterruptTurn => {
-                if st == Some("in_progress") {
-                    item["status"] = json!("pending");
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    if !changed {
-        return Ok(None);
-    }
-
-    let new_raw = params.to_string();
-    store::update_tool_event_full(
-        conn,
-        &ev.id,
-        "success",
-        None,
-        None,
-        None,
-        Some(&new_raw),
-    )?;
-    Ok(store::get_tool_event_with_session(conn, &ev.id)?.map(|(updated_ev, _)| (updated_ev, msg_seq)))
+    store::latest_todo_tool_event(conn, session_id, Some(min_seq))
 }
 
-/// 轮次结束或中止时的统一待办结算与看板刷新入口（物理方案文档拥有独立生命周期，严禁在此批量标完成）
+/// 轮次结束或中止时的统一刷新入口。
+///
+/// ## 契约：程序对 todo 只读不写（2026-12-14 决策）
+/// 本函数**绝不改写 todo 状态** —— todo 是模型对自身进度的记录，唯一写入方是模型的
+/// `todo` 工具调用。这里只做两件事：
+/// 1. 广播看板刷新（让前端展示 todo 的**真实**状态）
+/// 2. 物理方案文档（`.harness/plans/*.md`）的自动结案：仅当 steps 全部 done 时才置 completed，
+///    有客观依据，与「无脑批量标完成」性质不同，故保留。
 pub fn settle_turn_todos(
     state: &crate::AppState,
     app: &AppHandle,
     session_id: &str,
-    mode: TodoSettleMode,
 ) {
+    // 广播本轮 todo 事件（纯粹刷新看板，params 原样转发，不做任何状态改写）
     if let Ok(Some((ev, msg_seq))) = state.with_session_db(session_id, |conn| {
-        settle_turn_todos_in_conn(conn, session_id, mode)
+        latest_turn_todo_event(conn, session_id)
     }) {
         emit_tool(app, session_id, &ev, Some(msg_seq));
     }
 
-    if mode == TodoSettleMode::CompleteTurn {
+    {
         let sess_opt = {
             let db = state.db.lock();
             store::get_session(&db, session_id).ok().flatten()
@@ -4457,7 +4327,7 @@ mod tests {
     }
 
     #[test]
-    fn test_settle_turn_todos_heals_current_turn_and_isolates_history() {
+    fn test_turn_todo_is_readonly_and_isolates_history() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         store::init_schema(&conn).unwrap();
         let s = store::create_session(&conn, "", None, "test", "confirm").unwrap();
@@ -4491,28 +4361,34 @@ mod tests {
         // 验证意图门禁：未结案 todo 应满足意图门禁
         assert!(evaluate_intent_gate(&conn, &s.id, None).has_todo);
 
-        // 模拟第一轮用户中止：in_progress -> pending，pending 保留
-        let interrupted = settle_turn_todos_in_conn(&conn, &s.id, TodoSettleMode::InterruptTurn).unwrap();
-        assert!(interrupted.is_some());
-        let (ev_after_interrupt, seq1) = interrupted.unwrap();
+        // 轮次收尾：程序只读不写 —— 能取到本轮 todo 事件（用于广播），但状态一字不改
+        let fetched = latest_turn_todo_event(&conn, &s.id).unwrap();
+        assert!(fetched.is_some());
+        let (ev_after, seq1) = fetched.unwrap();
         assert_eq!(seq1, msg1.seq);
-        assert_eq!(ev_after_interrupt.params["todos"][1]["status"].as_str(), Some("pending"));
-        assert_eq!(ev_after_interrupt.params["todos"][2]["status"].as_str(), Some("pending"));
+        // 关键断言：in_progress 仍是 in_progress，pending 仍是 pending（严禁改写）
+        assert_eq!(ev_after.params["todos"][1]["status"].as_str(), Some("in_progress"));
+        assert_eq!(ev_after.params["todos"][2]["status"].as_str(), Some("pending"));
 
-        // 开启 Turn 2：新的用户提问 + 仅做普通/Plan 工具调用（无 todo 工具）
+        // 数据库中同样保持原状
+        let (ev1_db, _) = store::get_tool_event_with_session(&conn, &ev1_id).unwrap().unwrap();
+        assert_eq!(ev1_db.params["todos"][1]["status"].as_str(), Some("in_progress"));
+        assert_eq!(ev1_db.params["todos"][2]["status"].as_str(), Some("pending"));
+
+        // 开启 Turn 2：新的用户提问 + 仅做普通调用（无 todo 工具）
         let _u2 = store::new_message(&conn, &s.id, "user", Some("第二轮仅改用方案".into()), false).unwrap();
         let msg2 = store::new_message(&conn, &s.id, "assistant", Some("第二轮结果".into()), false).unwrap();
         let _ = msg2;
 
-        // Turn 2 完成交付结算：绝不跨越 Turn 2 起点去修改 Turn 1 的 todo 事件！
-        let settled_turn2 = settle_turn_todos_in_conn(&conn, &s.id, TodoSettleMode::CompleteTurn).unwrap();
-        assert!(settled_turn2.is_none(), "本轮未使用 todo，严禁篡改或广播上一轮的 todo 事件");
+        // Turn 2 没有任何 todo 事件 → 查询返回 None，绝不跨越起点回扫 Turn 1
+        let turn2 = latest_turn_todo_event(&conn, &s.id).unwrap();
+        assert!(turn2.is_none(), "本轮未使用 todo，严禁回扫或广播上一轮的 todo 事件");
 
-        // Turn 1 的 todo 事件在数据库中保持原状未被刷成 done
-        let (ev1_db, _) = store::get_tool_event_with_session(&conn, &ev1_id).unwrap().unwrap();
-        assert_eq!(ev1_db.params["todos"][1]["status"].as_str(), Some("pending"));
+        // Turn 1 的 todo 事件在数据库中依然保持原状
+        let (ev1_db2, _) = store::get_tool_event_with_session(&conn, &ev1_id).unwrap().unwrap();
+        assert_eq!(ev1_db2.params["todos"][1]["status"].as_str(), Some("in_progress"));
 
-        // 模拟在 Turn 2 内部调用 todo 并正常交付：当轮 todo 全部被收口为 done
+        // Turn 2 内部调用 todo 后收尾：仍不改写，模型写什么就是什么
         let msg2_todo = store::new_message(&conn, &s.id, "assistant", Some("".into()), false).unwrap();
         let ev2_id = uuid::Uuid::new_v4().to_string();
         let ev2 = ToolEvent {
@@ -4530,13 +4406,20 @@ mod tests {
         };
         store::insert_tool_event(&conn, &ev2).unwrap();
 
-        let settled = settle_turn_todos_in_conn(&conn, &s.id, TodoSettleMode::CompleteTurn).unwrap().unwrap();
-        assert_eq!(settled.1, msg2_todo.seq);
-        for t in settled.0.params["todos"].as_array().unwrap() {
-            assert_eq!(t["status"].as_str(), Some("done"));
-        }
-        // 当轮全部完成后，意图门禁不再因该已结案 todo 误放行
-        assert!(!evaluate_intent_gate(&conn, &s.id, None).has_todo);
+        let fetched2 = latest_turn_todo_event(&conn, &s.id).unwrap().unwrap();
+        assert_eq!(fetched2.1, msg2_todo.seq);
+        // 模型原样写的状态：done / in_progress / pending，程序不得把后两项改成 done
+        assert_eq!(fetched2.0.params["todos"][0]["status"].as_str(), Some("done"));
+        assert_eq!(fetched2.0.params["todos"][1]["status"].as_str(), Some("in_progress"));
+        assert_eq!(fetched2.0.params["todos"][2]["status"].as_str(), Some("pending"));
+
+        // 落库校验：与模型输出完全一致
+        let (ev2_db, _) = store::get_tool_event_with_session(&conn, &ev2_id).unwrap().unwrap();
+        assert_eq!(ev2_db.params["todos"][1]["status"].as_str(), Some("in_progress"));
+        assert_eq!(ev2_db.params["todos"][2]["status"].as_str(), Some("pending"));
+
+        // 未结案 todo 仍被意图门禁识别（不会被程序伪造的 done 掩盖）
+        assert!(evaluate_intent_gate(&conn, &s.id, None).has_todo);
     }
 
     #[test]
