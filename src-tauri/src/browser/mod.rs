@@ -56,51 +56,84 @@ impl BrowserManager {
         headless: bool,
         workspace: Option<std::path::PathBuf>,
     ) -> Result<Arc<BrowserSession>, String> {
-        {
+        // 【2026-12-14】关键：存活探测必须在**释放 sessions 锁之后**进行。
+        //
+        // is_alive 的探测超时从 500ms 放宽到 2s（根因⑤防误杀），若仍持着读锁去 await 它，
+        // 一次探测最坏会把**所有会话**的 get()/close() 全部串行阻塞 2s。
+        // 因此这里只在校内 `clone()` 出 Arc 就立即释放锁，判定放到锁外。
+        let existing = {
             let map = self.sessions.read().await;
-            if let Some(s) = map.get(session_id) {
-                if s.is_alive().await {
-                    if let Some(ref ws) = workspace {
-                        s.set_workspace(ws.clone()).await;
-                    }
-                    return Ok(s.clone());
-                }
-            }
-        }
+            map.get(session_id).cloned()
+        };
 
-        // 若旧会话已断开或失效，先安全清理
-        {
-            let mut map = self.sessions.write().await;
-            if let Some(s) = map.remove(session_id) {
-                s.close().await;
+        if let Some(s) = existing {
+            if s.is_alive().await {
+                if let Some(ref ws) = workspace {
+                    s.set_workspace(ws.clone()).await;
+                }
+                return Ok(s.clone());
+            }
+
+            // 确认已死：先清理旧实例（写锁内只做 remove，close 放到锁外）
+            let removed = {
+                let mut map = self.sessions.write().await;
+                // 二次确认：可能已被其它请求换成了新的健康实例
+                if map.get(session_id).map(|cur| Arc::ptr_eq(cur, &s)).unwrap_or(false) {
+                    map.remove(session_id)
+                } else {
+                    None
+                }
+            };
+            if let Some(old) = removed {
+                old.close().await;
             }
         }
 
         let session = Arc::new(BrowserSession::launch(headless, workspace).await?);
-        let mut map = self.sessions.write().await;
-        map.insert(session_id.to_string(), session.clone());
-        Ok(session)
+        // 写锁内只做「插入或让位」，不做任何 await 的重活。
+        // 并发保护：launch 可能耗时数秒，期间另一个请求可能已经建好了健康实例。
+        // 那种情况下不要再覆盖它（否则刚建好的浏览器立刻被遗弃），让位并关掉自己这个。
+        let (winner, loser) = {
+            let mut map = self.sessions.write().await;
+            match map.get(session_id).cloned() {
+                Some(existing) => (existing, Some(session.clone())),
+                None => {
+                    map.insert(session_id.to_string(), session.clone());
+                    (session.clone(), None)
+                }
+            }
+        };
+        if let Some(orphan) = loser {
+            orphan.close().await;
+        }
+        Ok(winner)
     }
 
     pub async fn get(&self, session_id: &str) -> Option<Arc<BrowserSession>> {
-        let map = self.sessions.read().await;
-        // 严格按 session_id 命中。
-        //
-        // 历史缺陷：此处曾在未命中时「回退到任意存活实例」，导致 A 会话的 Agent 可能
-        // 操作到 B 会话的浏览器（人多会话/父子会话场景下表现为「界面上看到的是 A，
-        // 实际在动的是 B」）。多会话隔离优先于容错便利，故删除该回退。
-        if let Some(s) = map.get(session_id) {
-            if s.is_alive().await {
-                return Some(s.clone());
-            }
+        // 同样先把 Arc 取出来并释放锁，再做存活探测（见 get_or_create 的说明）
+        let candidate = {
+            let map = self.sessions.read().await;
+            // 严格按 session_id 命中。
+            //
+            // 历史缺陷：此处曾在未命中时「回退到任意存活实例」，导致 A 会话的 Agent 可能
+            // 操作到 B 会话的浏览器（人多会话/父子会话场景下表现为「界面上看到的是 A，
+            // 实际在动的是 B」）。多会话隔离优先于容错便利，故删除该回退。
+            map.get(session_id).cloned()
+        };
+        match candidate {
+            Some(s) if s.is_alive().await => Some(s),
+            _ => None,
         }
-        None
     }
 
     /// 当前是否有任意存活会话（供错误提示区分「没开过」与「标识不匹配」）
     pub async fn has_any_alive(&self) -> bool {
-        let map = self.sessions.read().await;
-        for s in map.values() {
+        // 先快照所有候选并释放锁，再逐个判定（探测可能耗时 2s，不能持锁）
+        let candidates: Vec<Arc<BrowserSession>> = {
+            let map = self.sessions.read().await;
+            map.values().cloned().collect()
+        };
+        for s in candidates {
             if s.is_alive().await {
                 return true;
             }
@@ -109,8 +142,13 @@ impl BrowserManager {
     }
 
     pub async fn close(&self, session_id: &str) {
-        let mut map = self.sessions.write().await;
-        if let Some(session) = map.remove(session_id) {
+        // 写锁内只做 remove，close（含 CDP 关闭 await）放到锁外，
+        // 避免单个会话的关闭流程阻塞其它会话的 get()/get_or_create()。
+        let removed = {
+            let mut map = self.sessions.write().await;
+            map.remove(session_id)
+        };
+        if let Some(session) = removed {
             session.close().await;
         }
     }
@@ -181,8 +219,30 @@ async fn browser_navigate_inner(args: &Value, ctx: &ToolCtx) -> Result<String, S
     match res {
         Ok(debug_state) => Ok(debug_state.to_markdown()),
         Err(e) => {
-            // 若导航发生严重异常（如超时或通道断开），清理此异常会话，保障下次自动重试或新操作自动拉起健康实例
-            manager.close(&session_key).await;
+            // 【2026-12-14 附带A修复】原实现无论什么错误都 `manager.close()`。
+            //
+            // 后果：模型某轮写错 URL、或本地服务还没起（连接被拒）、或页面 5xx，
+            // 都会被当成「会话坏了」→ 整个浏览器会话被摘除 → 前端面板此后持续收到
+            // 「暂无活动的浏览器调试实例」并定格，用户得手动重新启动一次浏览器。
+            // 而这些错误**与会话健康度无关**，页面和 target 都还好好的。
+            //
+            // 现在只在「通道级不可恢复错误」时关闭 —— 那才是真的需要重建的场合。
+            // 配合 is_alive 的宽松判定（根因⑤），不会出现「死会话被永久复用」：
+            // 真死了 write_tx 会关闭，下一次 get() 立刻判死并自动重建。
+            let channel_broken = e.contains("channel closed")
+                || e.contains("CDP 连接已断开");
+            if channel_broken {
+                diag::log(
+                    "navigate",
+                    format!("通道级错误，关闭会话以便下次重建: {e}"),
+                );
+                manager.close(&session_key).await;
+            } else {
+                diag::log(
+                    "navigate",
+                    format!("导航失败但通道仍健康，保留会话（不摘除）: {e}"),
+                );
+            }
 
             // 联动前端诊断总线：自动探测目标本地服务状态，辅助 Agent 精准归因
             let probe_info = match crate::diagnostics::probe_dev_server(url).await {

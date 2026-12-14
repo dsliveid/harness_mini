@@ -286,6 +286,12 @@ pub struct BrowserSession {
     /// 实测（会话 6e9127f0）：模型在日期控件上连续试探 18 轮才換路，
     /// 有了它能提前在 2 次失败时就被明确劝阻。
     field_fail_counts: Arc<tokio::sync::Mutex<std::collections::HashMap<String, u32>>>,
+    /// 存活探测结果缓存（2026-12-14 根因⑤）
+    ///
+    /// 为什么需要：一次前端轮询会调 `manager.get()` **两次**（命令入口一次、
+    /// get_or_create 内部一次），每次都探测 CDP 就等于每次轮询打两次探测包，
+    /// 在 CDP 繁忙时雪上加霜。缓存 1s 可把重复探测合并掉。
+    alive_cache: tokio::sync::Mutex<Option<(std::time::Instant, bool)>>,
 }
 
 impl BrowserSession {
@@ -400,6 +406,7 @@ impl BrowserSession {
                 field_fail_counts: Arc::new(tokio::sync::Mutex::new(
                     std::collections::HashMap::new(),
                 )),
+                alive_cache: tokio::sync::Mutex::new(None),
             });
         }
 
@@ -591,6 +598,7 @@ impl BrowserSession {
             field_fail_counts: Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            alive_cache: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -611,32 +619,86 @@ impl BrowserSession {
         &self.target_session_id
     }
 
+    /// 会话存活判定（2026-12-14 根因⑤重写：从「探测成功」改为「无确定性死亡证据即存活」）
+    ///
+    /// 【历史缺陷】原实现对无头会话发一次 `Target.getTargetInfo`，超时 **500ms**，
+    /// 直接 `return check.is_ok()`。Agent 跑大批次 / CDP 事件洪水时，一次探测慢于 500ms
+    /// 就会被判定「会话已死」：
+    ///   · `manager.get()` 返回 None → 前端收到「暂无活动的浏览器调试实例」→ **面板定格**
+    ///   · `get_or_create()` 认为旧会话已死 → close 掉 → **正在用的页面被强杀重建**
+    /// 后者尤其恶劣：用户看着页面好好的，却被一次探测超时清掉。
+    ///
+    /// 【新语义】只有拿到**确定性死亡证据**才返回 false：
+    ///   ① `write_tx` 已关闭 —— 通道真断了，这是唯一可靠的死信号
+    ///   ② 有头实例的子进程已退出（try_wait 拿到退出码）
+    ///   ③ 无头实例探测**明确被拒绝**（CDP 返回 error，说明 target 真的不存在了）
+    /// 探测**超时 / 网络抖动一律视为存活** —— 宁可让一次操作自己失败并带上真实错误，
+    /// 也不要凭一次探测超时就把健康会话判死。真死了的会话由操作失败路径显式清理（见 mod.rs）。
     pub async fn is_alive(&self) -> bool {
+        // ① 确定性死亡证据：写通道已关闭（CDP WebSocket 断开）
         if !self.cdp.is_alive() {
+            *self.alive_cache.lock().await = Some((std::time::Instant::now(), false));
             return false;
         }
-        if self.context_id.is_some() {
-            let check = self
+
+        // 缓存命中：1s 内重复调用不再探测（一次轮询会调 get() 两次）
+        {
+            let cache = self.alive_cache.lock().await;
+            if let Some((at, val)) = *cache {
+                if at.elapsed() < Duration::from_secs(1) {
+                    return val;
+                }
+            }
+        }
+
+        let alive = if self.context_id.is_some() {
+            // ② 无头实例：探测超时放宽到 2s，且**探不通不判死**
+            match self
                 .cdp
                 .send(
                     "Target.getTargetInfo",
                     Some(json!({ "targetId": self.target_id })),
                     None,
-                    Duration::from_millis(500),
+                    Duration::from_secs(2),
                 )
-                .await;
-            return check.is_ok();
-        }
-
-        let mut child = self._child.lock().await;
-        if let Some(ref mut c) = *child {
-            match c.try_wait() {
-                Ok(None) => true,
-                _ => false,
+                .await
+            {
+                Ok(_) => true,
+                // CDP 明确回错误（如 "No target with given id"）→ target 真的没了
+                Err(e) => {
+                    let msg = e.to_lowercase();
+                    let really_gone = msg.contains("no target")
+                        || msg.contains("target closed")
+                        || msg.contains("not found")
+                        || msg.contains("连接已断开")
+                        || msg.contains("channel closed");
+                    if really_gone {
+                        super::diag::log(
+                            "session.is_alive",
+                            format!("探测确认 target 已消失，判定会话死亡: {e}"),
+                        );
+                    } else {
+                        // 超时 / 队列繁忙 / 其它抖动 → 视为存活（不误杀）
+                        super::diag::log(
+                            "session.is_alive",
+                            format!("探测未成功但非确定性死亡，暂判存活: {e}"),
+                        );
+                    }
+                    !really_gone
+                }
             }
         } else {
-            false
-        }
+            // ③ 有头实例：子进程退出码是最强证据
+            let mut child = self._child.lock().await;
+            match child.as_mut() {
+                Some(c) => !matches!(c.try_wait(), Ok(Some(_))),
+                // 没有子进程句柄但通道仍在 → 宽松判活
+                None => true,
+            }
+        };
+
+        *self.alive_cache.lock().await = Some((std::time::Instant::now(), alive));
+        alive
     }
 
     pub async fn start_screencast(&self) -> Result<(), String> {
@@ -1922,13 +1984,29 @@ impl BrowserSession {
         if full_page {
             params["captureBeyondViewport"] = json!(true);
         }
+        // 【2026-12-14 超时对齐】超时必须按「视口 / 全页」分档，不能一刀切。
+        //
+        // 背景（定格根因 L1）：前端轮询一次调用本函数时给的是 **8s** 超时，
+        // 而这里统一要 20s —— 后端永远晚于前端返回，于是**每次轮询都留下一个悬空请求**，
+        // 与 Agent 的 browser_batch 抢同一条 WebSocket 读循环，越轮询越堵直到界面定格。
+        //
+        // 但压成 7s 会连带打死全页长截图：前端给长图的是 **30s**（BrowserInspector.tsx 全页长图按钮），
+        // 长图本身就慢得多，7s 必然失败。因此必须分档：
+        //   · 视口截图 7s — 必须**小于**前端 8s，保证后端先返回、前端永不悬空；
+        //   · 全页长图 28s — 必须**小于**前端 30s，同理。
+        // 两档都留了 1~2s 余量给 IPC 序列化与跨进程传输。
+        let timeout = if full_page {
+            Duration::from_secs(28)
+        } else {
+            Duration::from_secs(7)
+        };
         let res = self
             .cdp
             .send(
                 "Page.captureScreenshot",
                 Some(params),
                 sid,
-                Duration::from_secs(20),
+                timeout,
             )
             .await?;
 
