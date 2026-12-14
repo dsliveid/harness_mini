@@ -98,6 +98,13 @@ pub struct BrowserDebugState {
     pub dom_overlays: Vec<String>,
     #[serde(default)]
     pub page_state: super::evaluator::PageHealthState,
+    /// 【2026-12-14 新增】本次读取周期内被自动取消的 JS 原生弹窗
+    ///
+    /// 与 `notices` 分开的原因：notices 是页面内 DOM 提示（可点可查），
+    /// 而这里记录的是**浏览器级模态框**，页面自身完全感知不到它被挡过。
+    /// Agent 必须知道「你上一次操作可能因为弹窗被取消而被静默跳过」。
+    #[serde(default)]
+    pub js_dialogs: Vec<String>,
 }
 
 impl BrowserDebugState {
@@ -151,6 +158,19 @@ impl BrowserDebugState {
                 md.push('\n');
             }
             md.push_str("```\n\n");
+        }
+
+        // 【2026-12-14 新增】JS 原生弹窗回执 —— 放在页面状态之后、正文之前，
+        // 因为它会直接影响 Agent 对「上一步操作到底成没成」的判断，必须显眼。
+        if !self.js_dialogs.is_empty() {
+            md.push_str("> 🔔 **浏览器弹窗拦截记录**（已自动取消，不会误确认）:\n");
+            for d in &self.js_dialogs {
+                md.push_str(&format!("> - {d}\n"));
+            }
+            md.push_str(
+                "> \n> ⚠️ 若上一步操作本该触发确认（如「确认删除」），它**已被本系统按取消处理**，\
+                 实际并未执行。需要真正确认时请改用页面内的自定义按钮，或明确告知用户人工处理。\n\n",
+            );
         }
 
         if !self.notices.is_empty() {
@@ -1951,6 +1971,35 @@ impl BrowserSession {
             net.clone()
         };
 
+        // 【2026-12-14 新增】取走近期弹窗记录（**取后即清**）。
+        //
+        // 为什么取后即清：这是一条「一次性告知」通道，不是历史查询。
+        // 若不清空，Agent 每次 get_debug_state 都会看到同一个老弹窗，
+        // 误以为页面还在被它挡着，反复尝试处理。
+        // 面板轮询也一样 —— 弹窗已被自动 dismiss，提示只需出现一轮。
+        let js_dialogs = {
+            let mut dialogs = self.cdp.dialog_events.lock().await;
+            if dialogs.is_empty() {
+                Vec::new()
+            } else {
+                let taken = std::mem::take(&mut *dialogs);
+                taken
+                    .into_iter()
+                    .map(|d| {
+                        let extra = if d.dialog_type == "prompt" && !d.default_prompt.is_empty() {
+                            format!("，默认输入值: {:?}", d.default_prompt)
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "【已被自动取消】类型={}，内容={:?}{}。页面曾因此阻塞，请判断是否需重新触发该操作。",
+                            d.dialog_type, d.message, extra
+                        )
+                    })
+                    .collect()
+            }
+        };
+
         let page_state = super::evaluator::evaluate_page_state(self).await;
 
         let viewport = val
@@ -1975,6 +2024,7 @@ impl BrowserSession {
             notices,
             dom_overlays,
             page_state,
+            js_dialogs,
         })
     }
 
@@ -2331,6 +2381,7 @@ mod tests {
             notices: Vec::new(),
             dom_overlays: Vec::new(),
             page_state: Default::default(),
+            js_dialogs: Vec::new(),
         }
     }
 
@@ -2351,6 +2402,25 @@ mod tests {
         let dlg_pos = md.find("**弹窗内元素**").unwrap();
         let page_pos = md.find("**页面元素**").unwrap();
         assert!(dlg_pos < page_pos, "弹窗内元素应优先展示");
+    }
+
+    /// 【2026-12-14】JS 原生弹窗回执必须出现在 markdown 里，且措辞要让 Agent
+    /// 明白「操作被取消了、并未执行」。这是防止 Agent 误判「删除成功」的关键。
+    #[test]
+    fn test_js_dialogs_surface_in_markdown() {
+        let mut st = state_with(Vec::new());
+        assert!(!st.to_markdown().contains("浏览器弹窗拦截记录"), "无弹窗时不应出现该区块");
+
+        st.js_dialogs = vec![
+            "【已被自动取消】类型=confirm，内容=\"确认删除该条记录？\"。页面曾因此阻塞，请判断是否需重新触发该操作。".to_string(),
+        ];
+        let md = st.to_markdown();
+        assert!(md.contains("浏览器弹窗拦截记录"), "应出现弹窗拦截区块: {md}");
+        assert!(md.contains("确认删除该条记录？"), "应回显弹窗正文: {md}");
+        // 必须明确告知「实际并未执行」，否则 Agent 会以为操作成功了
+        assert!(md.contains("实际并未执行"), "必须说明操作未执行: {md}");
+        // 不能误导 Agent 去「点确认」
+        assert!(md.contains("已自动取消"), "必须说明已被取消: {md}");
     }
 
     #[test]

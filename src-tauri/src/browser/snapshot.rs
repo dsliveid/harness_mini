@@ -370,6 +370,7 @@ mod tests {
             dom_overlays: Vec::new(),
             tables: Vec::new(),
             page_state: Default::default(),
+            js_dialogs: Vec::new(),
         }
     }
 

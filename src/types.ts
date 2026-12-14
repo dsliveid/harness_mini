@@ -2160,6 +2160,13 @@ export interface BrowserDebugState {
   tables?: string[];
   notices?: string[];
   page_state?: PageHealthState;
+  /**
+   * 【2026-12-14 新增】被自动取消的 JS 原生弹窗（alert / confirm / prompt / beforeunload）。
+   *
+   * 后端「取后即清」，所以这里出现即代表「刚刚发生过一次」。面板据此提示用户
+   * 「页面弹了确认框但被自动按取消处理」—— 否则用户会看到操作没生效却不知为何。
+   */
+  js_dialogs?: string[];
 }
 
 /**

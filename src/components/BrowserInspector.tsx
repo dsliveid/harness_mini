@@ -1931,6 +1931,30 @@ export function BrowserInspector({ api }: { api: BrowserPanelApi }) {
                     </div>
                   )}
 
+                  {/* 【2026-12-14 新增】JS 原生弹窗拦截提示。
+                      被测页面的 alert / confirm / prompt 会阻塞整个 target 的 JS 执行，
+                      后端已自动按「取消」处理（绝不自动确认，避免误删数据）。
+                      这里必须告知用户，否则会出现「点了删除却没反应，不知道为什么」。
+                      因为后端是「取后即清」，这条提示只会出现一轮，随后自动消失。 */}
+                  {!!debugState?.js_dialogs?.length && (
+                    <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-start gap-2 text-[12px]">
+                      <AlertTriangle size={15} className="shrink-0 text-amber-400 mt-[1px]" />
+                      <div className="flex-1 min-w-0">
+                        <div className="text-amber-300 font-medium mb-1">
+                          页面弹出了原生对话框，已被自动按「取消」处理
+                        </div>
+                        <ul className="text-amber-200/85 space-y-0.5">
+                          {debugState.js_dialogs.map((d, i) => (
+                            <li key={i} className="break-words">{d}</li>
+                          ))}
+                        </ul>
+                        <div className="text-[11px] text-amber-200/60 mt-1">
+                          若该操作本应确认执行，请改用页面内的自定义按钮，或人工处理。
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* 人工接管 + 视窗操作：合并为单行，右侧收敛为「设置」下拉菜单 */}
                   <div className="flex items-center justify-between gap-3 bg-panel2 px-3 py-2 rounded-xl border border-edge">
                     <div className="flex items-center gap-2 flex-1 min-w-0">

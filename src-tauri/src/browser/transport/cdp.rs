@@ -8,6 +8,30 @@ use std::time::Duration;
 use tokio::sync::{broadcast, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 
+/// 一次被自动处理的 JS 原生对话框（2026-12-14）
+///
+/// 为什么需要记录：`Page.javascriptDialogOpening` 会**阻塞该 target 的整个 JS 执行**，
+/// 不处理的话面板轮询的 `Runtime.evaluate` 和 Agent 的 `browser_batch` 都会挂起到超时，
+/// 且这种卡在 CDP 协议层的死锁**前端抢救也救不回**。
+///
+/// 策略：默认 `accept=false`（等同用户点「取消」）—— 绝不自动确认，
+/// 否则被测页面的「确认删除？」会被静默通过，可能造成数据误删。
+/// 同时把弹窗文案记录下来，由 `get_debug_state` 回执给 Agent，
+/// 让它知道「这里被一个什么内容的弹窗挡住过」。
+#[derive(Debug, Clone)]
+pub struct JsDialogEvent {
+    /// 弹窗类型：alert / confirm / prompt / beforeunload
+    pub dialog_type: String,
+    /// 弹窗正文
+    pub message: String,
+    /// prompt 的默认输入值（非 prompt 为空串）
+    pub default_prompt: String,
+    /// 是否被自动接受（当前恒为 false，保留字段供将来显式确认用）
+    pub accepted: bool,
+    /// 发生时刻（Unix 毫秒）
+    pub at_ms: u64,
+}
+
 pub struct CdpClient {
     write_tx: tokio::sync::mpsc::UnboundedSender<Message>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
@@ -18,6 +42,8 @@ pub struct CdpClient {
     pub structured_network_errors: Arc<Mutex<Vec<NetworkErrorItem>>>,
     pub requests_map: Arc<Mutex<HashMap<String, (String, String)>>>,
     pub screencast_tx: broadcast::Sender<String>,
+    /// 被自动 dismiss 的 JS 原生对话框（最多保留最近 20 条）
+    pub dialog_events: Arc<Mutex<Vec<JsDialogEvent>>>,
 }
 
 /// 在无代理干扰的连接上下文中执行 WebSocket 连接
@@ -119,6 +145,7 @@ impl CdpClient {
         let structured_network_errors = Arc::new(Mutex::new(Vec::new()));
         let requests_map: Arc<Mutex<HashMap<String, (String, String)>>> = Arc::new(Mutex::new(HashMap::new()));
         let (screencast_tx, _) = broadcast::channel(64);
+        let dialog_events: Arc<Mutex<Vec<JsDialogEvent>>> = Arc::new(Mutex::new(Vec::new()));
 
         let pending_clone = pending.clone();
         let logs_clone = console_logs.clone();
@@ -128,6 +155,7 @@ impl CdpClient {
         let reqs_clone = requests_map.clone();
         let cast_clone = screencast_tx.clone();
         let write_tx_clone = write_tx.clone();
+        let dialogs_clone = dialog_events.clone();
 
         // 后台读取与事件调度循环
         tokio::spawn(async move {
@@ -364,6 +392,81 @@ impl CdpClient {
                                         }
                                     }
                                 }
+                                "Page.javascriptDialogOpening" => {
+                                    /* 【2026-12-14 新增】JS 原生对话框自动处理
+                                     *
+                                     * 不处理的后果：`alert` / `confirm` / `prompt` / `beforeunload`
+                                     * 会**阻塞该 target 的整个 JS 执行**，于是面板轮询的
+                                     * `Runtime.evaluate` 与 Agent 的 `browser_batch` 全部挂起到超时。
+                                     * 这种卡在 CDP 协议层的死锁，前端「抢救快照」也救不回来
+                                     * （因为它绕不过浏览器侧的模态阻塞）。
+                                     *
+                                     * 关键决策：**默认 reject（等同点「取消」），绝不 accept**。
+                                     * 若自动 accept，被测页面的「确认删除？」会被静默通过，
+                                     * 可能造成真实数据误删 —— 那是比卡死更严重的事故。
+                                     * 需要确认时由 Agent 显式决定（后续可加工具）。
+                                     *
+                                     * 回复的 sessionId 处理：`Page.handleJavaScriptDialog`
+                                     * 在 target 会话上下文中才有效，因此优先复用事件自带的
+                                     * `sessionId`；缺失时退化为 browser 级命令（CDP 同样接受）。
+                                     */
+                                    let target_sid = v.get("sessionId").and_then(|s| s.as_str());
+                                    let dialog_type = params
+                                        .and_then(|p| p.get("type"))
+                                        .and_then(|t| t.as_str())
+                                        .unwrap_or("alert")
+                                        .to_string();
+                                    let message = params
+                                        .and_then(|p| p.get("message"))
+                                        .and_then(|m| m.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let default_prompt = params
+                                        .and_then(|p| p.get("defaultPrompt"))
+                                        .and_then(|m| m.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+
+                                    let at_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as u64)
+                                        .unwrap_or(0);
+
+                                    {
+                                        let mut list = dialogs_clone.lock().await;
+                                        if list.len() > 20 {
+                                            list.remove(0);
+                                        }
+                                        list.push(JsDialogEvent {
+                                            dialog_type: dialog_type.clone(),
+                                            message: message.clone(),
+                                            default_prompt: default_prompt.clone(),
+                                            accepted: false,
+                                            at_ms,
+                                        });
+                                    }
+
+                                    super::super::diag::log(
+                                        "cdp.dialog",
+                                        format!(
+                                            "检测到 JS 原生弹窗并已自动取消: type={dialog_type}, message={message:?}"
+                                        ),
+                                    );
+
+                                    let mut reply = json!({
+                                        "id": 0,
+                                        "method": "Page.handleJavaScriptDialog",
+                                        "params": { "accept": false }
+                                    });
+                                    // 事件若带 sessionId，则把回复挂到同一 target 会话上；
+                                    // 否则作为 browser 级命令发送（两者 CDP 均接受）。
+                                    if let Some(tsid) = target_sid {
+                                        if !tsid.is_empty() {
+                                            reply["sessionId"] = json!(tsid);
+                                        }
+                                    }
+                                    let _ = write_tx_clone.send(Message::Text(reply.to_string()));
+                                }
                                 "Page.screencastFrame" => {
                                     let target_sid = v.get("sessionId").and_then(|s| s.as_str());
                                     if let Some(p) = params {
@@ -401,6 +504,7 @@ impl CdpClient {
             structured_network_errors,
             requests_map,
             screencast_tx,
+            dialog_events,
         })
     }
 
