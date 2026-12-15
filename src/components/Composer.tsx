@@ -726,7 +726,9 @@ export function Composer() {
         if (isDraftLike || !targetSessionId) {
           const s = await ipc.createSession({
             workspacePath: draft?.workspacePath ?? undefined,
-            projectId: draft?.projectId ?? st.currentProjectId ?? undefined,
+            // 纯对话（draft 存在但 projectId 为空）绝不回退到 currentProjectId，
+            // 否则会把残留的项目归属带进落库结果
+            projectId: draft ? draft.projectId ?? undefined : st.currentProjectId ?? undefined,
             title: `长任务: ${goalBody.slice(0, 20)}`,
             accessMode: draft?.accessMode ?? undefined,
             contextTokenLimit: draft?.contextTokenLimit ?? undefined,
@@ -805,7 +807,9 @@ export function Composer() {
         isDraftLike ? null : currentId,
         messageToSend,
         isDraftLike ? draft?.workspacePath ?? undefined : undefined,
-        isDraftLike ? draft?.projectId ?? st.currentProjectId ?? undefined : undefined,
+        // 纯对话（draft 存在但 projectId 已清空）绝不回退到 currentProjectId：
+        // 否则「清除工作区」后落库仍带旧 projectId，侧栏会把这条纯对话归回原项目组。
+        isDraftLike ? (draft ? draft.projectId ?? undefined : st.currentProjectId ?? undefined) : undefined,
         isDraftLike ? draft?.temp ?? undefined : undefined,
         isDraftLike ? draft?.accessMode ?? undefined : undefined,
         isDraftLike ? draft?.contextTokenLimit ?? undefined : undefined,

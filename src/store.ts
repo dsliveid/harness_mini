@@ -1692,6 +1692,10 @@ export const useStore = create<Store>((set, get) => ({
         temp: null,
         ...config,
       },
+      // 草稿的项目归属必须回写 currentProjectId，保持二者恒等。
+      // 否则「新建纯对话 / 清除工作区」后 currentProjectId 仍留着上一个进入的项目，
+      // 会成为发送消息时错误的项目归属来源。
+      currentProjectId: boundProjectId,
       currentId: DRAFT_ID,
       readOnly: false,
       editingMessage: null,
@@ -1717,6 +1721,8 @@ export const useStore = create<Store>((set, get) => ({
           temp,
           ...config,
         },
+        // 临时草稿同样把项目归属同步到 currentProjectId，维持与 draft 恒等
+        currentProjectId: projectId,
         currentId: DRAFT_ID,
         readOnly: false,
         editingMessage: null,
@@ -1738,6 +1744,11 @@ export const useStore = create<Store>((set, get) => ({
     if (!d) return;
     const nextProjectId = projectId === undefined ? d.projectId : projectId;
     const projectChanged = nextProjectId !== d.projectId;
+    // 【必须同步 currentProjectId】草稿的项目归属一旦变化（含「清除工作区 → 纯对话」时置空），
+    // 必须让 currentProjectId 与之对齐。否则残留的项目 id 会在发送消息时被
+    // Composer 的 `draft?.projectId ?? st.currentProjectId` 兜底捡回，导致
+    // 已清空工作区的纯对话仍按旧 projectId 落库，侧栏把它归回原项目组（不再进「对话」组）。
+    const projectBinding = { currentProjectId: nextProjectId };
 
     if (projectChanged) {
       // 切换工作区项目时，重新依照目标项目的默认配置初始化模型与参数
@@ -1749,11 +1760,15 @@ export const useStore = create<Store>((set, get) => ({
           projectId: nextProjectId,
           ...config,
         },
+        ...projectBinding,
       });
       return;
     }
 
-    set({ draft: { ...d, workspacePath: p, projectId: nextProjectId } });
+    set({
+      draft: { ...d, workspacePath: p, projectId: nextProjectId },
+      ...projectBinding,
+    });
   },
 
   setDraftAccessMode(mode) {
@@ -3381,7 +3396,9 @@ export const useStore = create<Store>((set, get) => ({
         const draft = st.draft;
         const newSession = await ipc.createSession({
           workspacePath: draft?.workspacePath || undefined,
-          projectId: draft?.projectId || st.currentProjectId || undefined,
+          // 纯对话（draft 存在但 projectId 已清空）绝不回退到 currentProjectId，
+          // 否则残留项目归属会污染落库结果，纯对话被错误归入原项目组
+          projectId: draft ? draft.projectId || undefined : st.currentProjectId || undefined,
           title: "主进程与统筹协调者",
           accessMode: draft?.accessMode || undefined,
           contextTokenLimit: draft?.contextTokenLimit || undefined,
