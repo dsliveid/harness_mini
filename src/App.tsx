@@ -28,6 +28,7 @@ import { ModelMatrixModal } from "./components/ModelMatrixModal";
 import { ImageLightboxModal } from "./components/ImageLightboxModal";
 import { DiagramLightboxModal } from "./components/DiagramLightboxModal";
 import { BrowserInspectorHost } from "./browser-panel/BrowserInspectorHost";
+import { DesktopInspectorHost } from "./browser-panel/DesktopInspectorHost";
 import { WindowHeader } from "./components/WindowHeader";
 
 import { DRAFT_ID } from "./types";
@@ -154,6 +155,8 @@ export default function App() {
       <ImageLightboxModal />
       <DiagramLightboxModal />
       <BrowserInspectorHost />
+      {/* 虚拟桌面调试面板（与浏览器面板同构的双宿主模型，2026-12-16） */}
+      <DesktopInspectorHost />
       <PromptHost />
       <Toasts />
       <DataDirGate />

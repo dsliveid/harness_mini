@@ -1,5 +1,9 @@
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect } from "react";
+import {
+  normalizeSessionClosedPayload,
+  normalizeSessionStartedPayload,
+} from "./desktop-panel/bridge";
 import { useStore } from "./store";
 import type { Message, Session } from "./types";
 
@@ -148,6 +152,16 @@ export function useAppEvents() {
       listen<any>("intent:intervention_required", (e) => s.onIntentInterventionRequired(e.payload)),
       listen<any>("run:error", (ev) => s.pushToast(ev.payload?.message || "运行遇到异常", "error")),
       listen<any>("error", (ev) => s.onError(ev.payload)),
+      // 【桌面面板会话联动】Agent 侧 desktop_launch 成功后自动接管面板。
+      // 放在本文件的理由：这里是全应用唯一的「事件总线注册表」，已有统一的
+      // StrictMode 双挂载防护 + Promise 归队 unlisten 机制（见下方 cancelled 逻辑），
+      // 若挪到 App.tsx 另写一份 useEffect，就要重新实现这套防重复/防泄漏机制。
+      listen<any>("desktop:session_started", (e) =>
+        useStore.getState().onDesktopSessionStarted(normalizeSessionStartedPayload(e.payload)),
+      ),
+      listen<any>("desktop:session_closed", (e) =>
+        useStore.getState().onDesktopSessionClosed(normalizeSessionClosedPayload(e.payload)),
+      ),
     ];
     Promise.all(regs).then((ls) => {
       if (cancelled) {

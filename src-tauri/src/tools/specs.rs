@@ -266,7 +266,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "browser_screenshot",
-            description: "截取当前受控网页的实时视口屏幕截图并保存至本地工作区 .harness/tmp/browser_screenshot.png。注意：标准自动化测试应遵循免视觉准则（直接依据 DOM、数据表格与异常日志断言），本工具仅作为复杂排版或图表的人工协同查验辅助。",
+            description: "截取当前受控网页的实时视口屏幕截图并保存至应用统一 tmp 根的缓存层（<tmp 根>/screenshots/browser/browser_screenshot.<ext>，固定名覆盖写，可被回收；正式资产见返回值中的 CAS 资产路径）。注意：标准自动化测试应遵循免视觉准则（直接依据 DOM、数据表格与异常日志断言），本工具仅作为复杂排版或图表的人工协同查验辅助。",
             risk: Risk::ReadOnly,
             scope: ToolScope::MainOnly,
             schema: json!({
@@ -1075,6 +1075,166 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             schema: json!({ "type": "object", "properties": {} }),
         },
         ToolSpec {
+            name: "desktop_probe",
+            description: "【虚拟桌面·能力探测】探测目标桌面应用的 9 项能力矩阵，返回 capability 与 strategy 两个区块。桌面自动化与网页自动化完全不同：它把目标程序启动在**用户看不见的隐藏桌面**上，因此必须先用本工具弄清「这台机器 + 这个程序」到底支持哪些操作，否则后续点击/输入会静默无效。\n\n能力矩阵关键字段（每个字段都有真实探测依据，不是配置项）：\n- is_standard_hwnd：目标是否为标准 Win32 窗口（false 时鼠标与抓图都不可用）；\n- integrity_match：目标进程完整性级别是否与本进程匹配（false = 目标更高 → UIPI 会**静默丢弃所有注入**，含 PostMessage，重试无效，必须提权）；\n- uia_available / uia_names_usable：注意二者是**独立**字段——很多自绘框架有完整 UIA 树但控件 Name 全为空，此时无法按名称定位，只能按截图坐标点击；\n- inject_target：鼠标注入靶点（child = 客户区面积最大的子窗口，**这是唯一有效的注入目标**；root = 未找到子窗口，注入大概率无效）；\n- cursor_pos_guarded：为 true 时说明目标疑似用 GetCursorPos 做输入防伪，PostMessage 注入会被框架丢弃；\n- capture_channel：唯一可信通道是 print_window_full_content（即 PrintWindow 的 PW_RENDERFULLCONTENT=2）；\n- cdp_available / keyboard_channel：键盘与文本输入**只有 CDP 一条通路**（原生 Win32 键盘通道对 Chromium 系全部无效）。keyboard_channel=\"unsupported\" 表示该程序本期**根本不能做文本输入**，不是临时故障。\n\n用法：有活动会话时不传参数即可；也可显式传 pid + hwnd 探测任意窗口（排障用）。返回必带 capability 与 strategy（含 warnings 事实性说明）。",
+            risk: Risk::ReadOnly,
+            scope: ToolScope::MainOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_key": {"type": "string", "description": "会话键（默认取当前宿主会话；一般无需传）"},
+                    "pid": {"type": "integer", "description": "可选：显式探测某进程（需同时给 hwnd）。用于排障「不是本工具启动的程序」"},
+                    "hwnd": {"type": "integer", "description": "可选：目标根窗口句柄（十进制或 0x 十六进制字符串）"},
+                    "cdp_port": {"type": "integer", "description": "可选：该程序启动时附加的 DevTools 端口。⚠️ 只能在启动时附加，事后无法挂载；显式探测路径必须由调用方给出"},
+                    "skip_cache": {"type": "boolean", "description": "是否跳过能力缓存强制重探（默认 false）"}
+                }
+            }),
+        },
+        ToolSpec {
+            name: "desktop_launch",
+            description: "【虚拟桌面·启动】把一个桌面应用启动在**隐藏桌面**上：用户主屏、任务栏、Alt-Tab 全部看不到它，且它的窗口不会出现在主桌面（启动前后均有断言）。这是桌面版 computer use 的隔离地基，后续 probe / screenshot / batch 都必须作用在本工具启动的会话上。\n\n启动链（顺序固定，不可跳过）：建唯一名隐藏桌面 → 启动前污染断言（桌面必须 0 窗口）→ 适配层决定命令行 → CreateProcessW(lpDesktop) + Job Object(KILL_ON_JOB_CLOSE) → 启动后反向断言（该 pid 的窗口不得出现在主桌面）→ 轮询等待首个窗口。\n\n## a11y 参数（默认 true，只有排障才关）\n后端会依据框架指纹自动判定目标是否为 Chromium/Electron 系，若是则追加 `--force-renderer-accessibility`。**这是拿到元素树的硬前提**：实测同一 Electron 程序不带该参数时 UIA 只有 14 个外壳节点（最小化/最大化/关闭/文档根），带参数有 400+ 个节点、189 个有名元素 —— 节点数量差 30 倍，直接决定 label 点击可用不可用。\n- 默认 `a11y: true`：绝大多数情况用默认值即可。\n- 仅当**加上该参数导致目标启动失败或行为异常**时，才改传 `a11y: false` 重试（部分自研 Chromium 壳会拒绝未知开关）。关闭后元素树基本不可用，只能改用 `desktop_screenshot(include_image:true)` + 坐标点击。\n\n⚠️ 三条硬边界：\n1. **cdp_port 必须在启动时给**：`--remote-debugging-port` 是无法事后挂载的启动参数。不给 cdp_port → 本会话**永久没有键盘与文本输入能力**（键盘只有 CDP 一条通路）。端口低于 1024 会被拒绝附加（特权端口，普通进程绑不上）。\n2. 未找到可用的客户区子窗口时，注入靶点会回退到根窗口，此时点击大概率无效（实测打根窗口 diff=0.00%）—— 返回的 capability.inject_target 会如实标注。\n3. 本工具**不会**按进程名杀任何进程；重复调用同一会话键默认直接复用已有实例（传 restart: true 才重启，重启会先按 Job Object 精确回收旧进程树）。变更 a11y 设置必须配 restart: true 才生效。\n\n🚫 安全策略（fail-closed，不可绕过）：终端与系统管理类程序（cmd / powershell / pwsh / wt / reg / regedit / mmc / taskmgr / cscript / wscript / mshta / rundll32 / bitsadmin / certutil 等）属**硬拒绝清单**，请求会被直接拒绝并返回原因——驱动它们等价于把整机控制权交出去，可绕过全部命令与文件审批。另外若传入 allowed_apps（非空），只有名单内可执行才放行；名单拼错即拒绝，不会放行。",
+            risk: Risk::Execute,
+            scope: ToolScope::MainOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "exe": {"type": "string", "description": "必填：目标程序可执行文件的完整路径（相对路径会按工作区解析）"},
+                    "args": {"type": "array", "items": {"type": "string"}, "description": "可选：命令行参数数组（不含 CDP 与 a11y 参数，二者由后端适配层统一追加）"},
+                    "cwd": {"type": "string", "description": "可选：工作目录"},
+                    "env": {"type": "object", "description": "可选：追加/覆盖的环境变量"},
+                    "cdp_port": {"type": "integer", "description": "可选但强烈建议：期望附加的 DevTools 端口（≥1024）。⚠️ 启动时不附加 → 键盘/文本输入在本会话内永久不可用"},
+                    "a11y": {"type": "boolean", "description": "默认 true：对 Chromium/Electron 系自动追加 --force-renderer-accessibility，这是拿到完整 UIA 元素树（进而用 label 精确点击）的硬前提。仅当加该参数导致启动失败时才传 false 重试 —— 关掉后元素树基本不可用，只能改用 include_image:true 看画面 + 坐标点击。变更该设置需配 restart:true 才生效"},
+                    "session_key": {"type": "string", "description": "可选：会话键（默认取当前宿主会话）"},
+                    "restart": {"type": "boolean", "description": "默认 false = 同会话键已存在活动实例时直接复用；true = 先精确回收旧进程树再重启"},
+                    "allowed_apps": {"type": "array", "items": {"type": "string"}, "description": "可选：白名单（小写或原名 exe，如 foo.exe）。非空时 fail-closed：只有名单内可执行才放行；空数组或省略表示不启用白名单（仍受硬拒绝清单约束）"},
+                    "window_timeout_ms": {"type": "integer", "description": "等待首个顶层窗口出现的超时毫秒（默认 8000，范围 500~60000）"}
+                },
+                "required": ["exe"]
+            }),
+        },
+        ToolSpec {
+            name: "desktop_snapshot",
+            description: "【虚拟桌面·元素快照（推荐作为操作前的第一步）】返回隐藏桌面上的窗口清单、根窗口句柄/矩形、注入靶点详情、框架指纹，以及**真实的 UIA 元素列表**（每条带 `label`）。\n\n## 核心用法：拿 label 去点，而不是看图像测坐标\n返回的 `uia_elements.items[]` 每个元素形如：\n`{ label, name, control_type, role, automation_id, class_name, bounds(屏幕坐标), frame_bounds(帧内坐标), center(帧内中心点), enabled, offscreen, is_invokable, is_keyboard_focusable, depth, in_title_bar }`\n- **`label` 是本快照内的稳定整数 ID（1..N，连续无洞）**，可直接传给 `desktop_batch` 的 `click.label`，后端会用该元素的矩形中心做坐标换算并注入 —— 比从截图里目测像素坐标准得多（实测历史硬编码坐标与控件真实中心差 13px，只是靠控件够大才侥幸命中，换更小的控件就会点偏）。\n- `center` 也可直接当 `click.x/click.y` 用（原点 = 根窗口左上角，与截图坐标系一致），二者等价但**推荐用 label**（label 会做 stale 校验，坐标不会）。\n- `automation_id` 比 `name` 更抗本地化，做断言时优先用它；`name` 可能为空或为图标字形噪声（只有 `?` 的问号串），此时 `uia_names_usable` 为 false 不代表没有控件 —— 只要 `label` 有值就仍能精确点击。\n\n## label 的两条硬边界\n1. **label 只在「最近一次快照」内有效**：必须来自本次会话最近一次 `desktop_snapshot`（或未传 region 的 `desktop_screenshot`）。默认 30s 过期，过期/根窗句柄变化/靶点句柄变化/根窗矩形变化任一发生即拒绝点击。\n2. 点击失败提示 stale 时，**必须重新 snapshot 拿新 label**，绝不能拿旧 label 重试（也无意义：矩形已变，旧坐标不可信）。\n\n## 参数\n- `max_elements`（默认 80，钳位 1~400）：元素条数上限。为什么默认只给 80：元素列表是 token 大户（每条 15 个字段），80 条通常已覆盖一屏主要可点控件，token 消耗只有全量的 1/5。需要更多时按需调大。\n- `include_title_bar`（默认 false）：是否把标题栏条带（帧内 y < 60px）内的元素纳入列表。**默认剔除**是安全考虑：该区域实测是最小化/最大化/**关闭**按钮，历史上误点导致目标窗口 100% 黑屏。只有在确实要操作窗口标题栏时才打开。\n\n## 「元素列表为空」不等于「界面没有控件」\n若 `descendant_count` 很小（如个位数），大概率是 **a11y 树未激活**而非没有控件。看返回的 `warnings` 第一条：若提示 a11y 未激活，请用 `desktop_launch(a11y:true, restart:true)` 重启；若提示「已附加 a11y 参数仍很少」，则说明该程序不暴露可访问性树（自绘框架/游戏），只能改用 `desktop_screenshot(include_image:true)` + 坐标点击。",
+            risk: Risk::ReadOnly,
+            scope: ToolScope::MainOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_key": {"type": "string", "description": "可选：会话键（默认取当前宿主会话）"},
+                    "max_elements": {"type": "integer", "description": "元素条数上限（默认 80，钳位 1~400）。元素列表是 token 大户，按需调大而不是一味给全"},
+                    "include_title_bar": {"type": "boolean", "description": "默认 false：标题栏条带（帧内 y<60px）内的元素默认剔出。该区域是窗口控制按钮，误点会关闭/最小化目标，仅在确实要操作标题栏时才设为 true"},
+                    "element_detail": {"type": "string", "enum": ["compact", "full"], "description": "元素字段详细度。默认 \"compact\"：每条只返回 label/name/role/center/enabled，offscreen/is_invokable/in_title_bar 仅在为 true 时出现，automation_id/class_name 仅在非空时出现（实测单元素从 453~561 字符降到约 1/3，90 条元素省 2 万+ 字符）。传 \"full\" 才返回全部字段（bounds 屏幕坐标 / frame_bounds 矩形 / depth / is_keyboard_focusable），仅排查坐标或结构问题时用。无论哪种模式，label 与 center 都完全准确，click(label) 不受影响"}
+                }
+            }),
+        },
+        ToolSpec {
+            name: "desktop_screenshot",
+            description: "【虚拟桌面·查看界面（token 分级，默认只给文本元素树）】\n\n## ⚠️ 默认不返回图片，这不是故障\n本工具**默认只返回文本元素树**（与 desktop_snapshot 同源的 `uia_elements` 列表，含 label），**不返回 base64 图片**。这是刻意的 token 策略：一帧 1080p 截图的 PNG base64 约 150KB~1MB，折合**数万到数十万 token**；而同等信息的 80 条元素树仅 3~5K token —— 相差一个数量级以上，而绝大多数判断（「哪个按钮可点」「现在在哪个页签」）用元素树就足够。\n**需要视觉上下文时**（判断布局外观、配色、渲染异常、图形/画布类界面），显式传 `include_image: true` 才会真的抓帧——但**不返回 base64**，而是落盘后返回 `image.saved_path` 与 `image.view_hint`；需要真正「看」画面时再用 `recognize_image(path=\"<saved_path>\")`（多模态通道，单图约 671 token，而 base64 折合约 43,900 token，差 65 倍）。返回体的 `image.included` / `policy.reason` 会明确写出本次到底给了什么、为什么。\n\n## 四个参数（默认值与旧版行为不同，务必看清）\n| 参数 | 默认 | 作用 |\n|---|---|---|\n| `use_ui_tree` | **true** | 是否枚举 UIA 元素树。传 false = 跳过元素提取（快，适合只为拿图） |\n| `include_image` | **false** | 是否抓帧。**默认 false**；这是最大的一笔 token 节省。传 true 时**隐含落盘**（save 自动为 true），返回体给 `image.saved_path` + `view_hint`，**永不含 base64** |\n| `region` | 省略（全窗口） | `[x, y, w, h]`（帧内像素，原点=根窗口左上角），只截关键区域。也接受 `{x,y,w,h}` 对象。只截局部会让 base64 体积按面积下降，同时元素树也只保留与该区域相交的元素 |\n| `max_elements` | 80 | 元素数上限（钳位 1~400） |\n\n## 参数组合硬校验（会明确报错，不会静默返回空）\n- `use_ui_tree:false` **且** `include_image:false` → 没有任何可返回内容，**直接报错**。至少要开一个。\n- `save:true` **且** `include_image:false` → 没有图可落盘，**直接报错**（不会假装保存成功）。\n- 显式传 `save:false` **且** `include_image:true` → **直接报错**：`include_image:true` 隐含落盘（否则模型拿不到路径）。不传 `save` 即可，它会自动为 true；只想看结构就别传 `include_image`。\n- `region` 尺寸 ≤0 或起点为负 → 报错；`region` 宽高超出帧边界的部分是**钳位到帧内**并在 `image.region_clipped:true` 与 warnings 里如实回显。\n\n## 抓图硬边界（写死在后端，无法绕过）\n1. 只允许 PrintWindow(PW_RENDERFULLCONTENT=2) 一条通道。门禁不通过（客户区 y>40px 区域非黑率 ≤5% 或去重颜色数 <400）一律**报错**，绝不返回白图，也绝不降级到 PW0/BitBlt 冒充成功。门禁统计始终基于**裁剪前的整帧**，因此 `region` 不会绕过门禁。\n2. 坐标基准是**根窗口左上角（整窗，含标题栏）**，元素树的 `center` / `frame_bounds` 与 `region` 用的是同一坐标系；`desktop_batch` 的 click 会自动换算成注入靶点的客户区坐标，无需手工换算。\n\n为什么门禁必须存在：黑屏与纯白空体的 nonBlack 都很高（纯白空体可达 99.9%），只有去重颜色数能区分真实界面（实测 861）与空图（200），因此 distinct_colors≥400 是唯一可靠门禁。看到报错里 distinct_colors 偏低时，通常是「窗口还没绘制完」或「打的不是渲染表面」，不要靠反复重试解决。",
+            risk: Risk::ReadOnly,
+            scope: ToolScope::MainOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_key": {"type": "string", "description": "可选：会话键（默认取当前宿主会话）"},
+                    "use_ui_tree": {"type": "boolean", "description": "默认 true：枚举 UIA 元素树并返回 uia_elements 列表。传 false = 跳过元素提取（更快，适合只为拿图的快速模式）。与 include_image:false 同时成立会报错"},
+                    "include_image": {"type": "boolean", "description": "⚠️ 默认 false：**默认不抓帧**，只返回文本元素树以节省 token。传 true 时抓帧**并隐含落盘**（save 自动为 true），返回体只给 `image.saved_path` + `image.view_hint`，**永不返回 base64**（base64 会被当普通文本塞进上下文，实测单会话 prompt 从 8,775 顶到 618,216）。要看画面请用 recognize_image(path=saved_path)"},
+                    "region": {"description": "可选：只截关键区域。数组 [x, y, w, h] 或对象 {x, y, w, h}，帧内像素坐标（原点=根窗口左上角），w/h 必须为正。宽高越界部分会自动钳位到帧内并回显 region_clipped。元素树也会只保留与该区域相交的元素"},
+                    "max_elements": {"type": "integer", "description": "元素条数上限（默认 80，钳位 1~400）"},
+                    "include_title_bar": {"type": "boolean", "description": "默认 false：标题栏条带（帧内 y<60px）内的元素默认剔出，避免误把窗口控制按钮当可点候选"},
+                    "element_detail": {"type": "string", "enum": ["compact", "full"], "description": "元素字段详细度。默认 \"compact\"：每条只返回 label/name/role/center/enabled 等关键字段，offscreen/is_invokable/in_title_bar 仅在为 true 时出现（同 desktop_snapshot，省约 2/3 体积）。传 \"full\" 才返回 bounds/frame_bounds/depth 等全量字段"},
+                    "save": {"type": "boolean", "description": "是否把生成的图落盘到应用统一 tmp 根的**按会话分目录**缓存层（<tmp 根>/screenshots/desktop/<session_key>/，删除会话时整目录回收；24h 或超 200 张后可被自动回收，属缓存不属于长期资产）。include_image:true 时本参数**自动为 true**，无需显式传；显式传 save:false 与 include_image:true 同时出现会明确报错"}
+                }
+            }),
+        },
+        ToolSpec {
+            name: "desktop_batch",
+            description: "【虚拟桌面·唯一操作入口（优先用 label 点击）】按顺序执行一组原子动作。这是**唯一**能改变目标程序状态的工具（probe / snapshot / screenshot 都是只读）。\n\n## click 的两种写法：**强烈建议优先用 label**\n1. `click(label: N)` —— **推荐**。N 来自本次会话最近一次 `desktop_snapshot`（或未传 region 的 `desktop_screenshot`）返回的元素列表。后端取该元素矩形中心 → 屏幕坐标 → `ScreenToClient(注入靶点)` → 注入，并做 DPI 往返校验。这比看截图象素目测真确得多：实测历史硬编码坐标与控件真实中心差 13px，仅靠控件够大才侥幸命中，换更小的控件就会点偏。\n2. `click(x, y)` —— 向后兼容兜底。坐标是**帧内坐标**（根窗口左上角为原点，与 screenshot / 元素 `center` 同一坐标系），后端自动换算到注入靶点客户区并回显换算前后坐标。\n\n**label 的两条硬边界**：\n- label 必须来自**本次会话最近一次** snapshot；默认 30s 过期，且根窗句柄/靶点句柄/根窗矩形任一变化即拒绝（stale）。\n- 被拒绝时必须**重新 snapshot 拿新 label**，拿旧 label 重试毫无意义（矩形已变）。\n\n## 其余 op\n- `type(text)`：把文本插入当前焦点元素。**只有 CDP 通道可用**；无 CDP 时明确报不支持。\n- `press_key(key)`：发送按键或组合键（Enter / Tab / Escape / Ctrl+Shift+P）。同样只有 CDP 通道。\n- `screenshot`：抓一帧并落盘（返回路径与门禁统计；不在返回体里塞 base64，避免撑爆上下文）。\n- `wait(ms)`：等待。\n\n注入顺序固定为 WM_MOUSEMOVE → WM_LBUTTONDOWN → WM_LBUTTONUP（缺 MOVE 时很多框架的 hover 状态机不建立，点击会被丢弃）。**靶点自动选「客户区面积最大的子窗口」，你无需也无法指定窗口**。\n\n⚠️ 回执语义（必须正确理解，否则会误判）：\n每次 click 都做像素回执判定，verdict 三种取值：\n- \"changed\"（effective=true）：**画面确实变了**。但这只证明「点到了某个会响应的东西」，不证明「点中的是你预期的那个控件」—— 语义正确性仍需复核界面状态（优先用 desktop_snapshot 看元素变化，比看图省 token）。\n- \"no_widget_at_point\"（effective=false, diff≈0）：**该点位没有控件**。这是正常信息，**不是注入失败**，不要重试、不要换通道。\n- \"inconclusive\"（有微小变化但未达噪声底 3 倍）：不可判定成功，通常只是光标闪烁/动画。\n判定使用**实测噪声底 × 3** 的相对门禁（噪声底是环境相关量，后端首次点击时实测并缓存），绝不用「diff > 0」这类绝对阈值。\n\n⚠️ 若返回的 error 提到「鼠标注入不可用」「UIPI」「unsupported」「stale」，说明是**能力层面或快照失效的否决**（完整性级别不匹配 / 无 CDP 通道 / label 已过期），盲目重试无效 —— 请读取返回里的 capability 与 strategy.warnings 决定改道（重新 snapshot 或放弃）。",
+            risk: Risk::Execute,
+            scope: ToolScope::MainOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 50,
+                        "description": "按顺序执行的原子动作数组",
+                        "items": {
+                            "type": "object",
+                            "required": ["op"],
+                            "properties": {
+                                "op": {
+                                    "type": "string",
+                                    "enum": ["click", "type", "press_key", "screenshot", "wait"],
+                                    "description": "动作类型：click(按 label 或帧坐标点击) type(文本输入，仅 CDP) press_key(按键/组合键，仅 CDP) screenshot(抓帧落盘) wait(等待)"
+                                },
+                                "label": {"type": "integer", "description": "click 用，**推荐**：元素 label（来自本次会话最近一次 desktop_snapshot / desktop_screenshot 的元素列表）。30s 内有效，超出或界面变化即为 stale，需重新 snapshot。给了 label 就忽略 x/y"},
+                                "x": {"type": "integer", "description": "click 用（label 缺失时的兜底）：帧内像素 x（原点=根窗口左上角）"},
+                                "y": {"type": "integer", "description": "click 用（label 缺失时的兜底）：帧内像素 y（原点=根窗口左上角）"},
+                                "text": {"type": "string", "description": "type 用：要插入的文本"},
+                                "key": {"type": "string", "description": "press_key 用：按键名或组合键，如 Enter / Tab / Escape / Ctrl+Shift+P"},
+                                "ms": {"type": "integer", "description": "wait 用：等待毫秒（默认 300，上限 30000）"},
+                                "desc": {"type": "string", "description": "该步的人类可读说明，失败时回显便于定位"}
+                            }
+                        }
+                    },
+                    "stop_on_error": {"type": "boolean", "description": "遇错立即中断后续步骤，默认 true"},
+                    "expect_change": {"type": "boolean", "description": "默认 false：画面没变时仍返回 ok，由 verdict 表达语义（点空白=无控件）。设为 true 时，未达回执门禁会被明确标记为未生效"},
+                    "session_key": {"type": "string", "description": "可选：会话键（默认取当前宿主会话）"}
+                },
+                "required": ["steps"]
+            }),
+        },
+        ToolSpec {
+            name: "desktop_get_debug_state",
+            description: "【虚拟桌面·诊断】返回会话存活状态、已知会话键列表、能力矩阵，以及 desktop_debug.log 的尾部原文。\n\n用途：当 desktop_batch / desktop_screenshot 的行为与预期不符时，先看这里 —— 隐藏桌面的失败几乎全部表现为「Win32 返回成功但画面没变」，唯一可靠的现场证据就是该日志里的真实统计值（句柄、窗口数、nonBlack 比例、distinctColors、每次注入的 diff 与噪声底）。\n\n⚠️ 本期未实现（明确标注）：子进程 stdout/stderr 捕获（CreateProcessW 未建立管道）。返回值里 stdout.implemented=false 并附说明；目标程序的输出请看 desktop_debug.log 或程序自身日志。",
+            risk: Risk::ReadOnly,
+            scope: ToolScope::MainOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_key": {"type": "string", "description": "可选：会话键（默认取当前宿主会话）"},
+                    "tail_lines": {"type": "integer", "description": "返回诊断日志末尾多少行（默认 40，范围 1~500）"}
+                }
+            }),
+        },
+        ToolSpec {
+            name: "desktop_close",
+            description: "【虚拟桌面·关闭】终止本会话在隐藏桌面上派生的**整个进程树**，并关闭隐藏桌面，然后轮询确认进程真的消失。\n\n硬边界（安全性关键）：只按**精确 PID + Job Object** 终止（Job 带 KILL_ON_JOB_CLOSE），**绝不按进程名通配**。因此它不会影响用户自己打开的同名程序，也不会误杀任何系统进程。\n\n顺序保证：先 TerminateJobObject 杀进程树，再 CloseDesktop —— 反过来会让「进程是否真的退出」变得无法验证。关闭后返回 process_fully_terminated 作为反向校验结果（true = 已在 3 秒内确认消失）。",
+            risk: Risk::Execute,
+            scope: ToolScope::MainOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_key": {"type": "string", "description": "可选：会话键（默认取当前宿主会话）"}
+                }
+            }),
+        },
+        ToolSpec {
+            name: "desktop_abort",
+            description: "【虚拟桌面·重置判定缓存】清掉后端进程内的判定缓存，避免**过期结论**污染后续操作：能力/靶点缓存、噪声底缓存都会被清空，能力矩阵会强制重探一次。\n\n⚠️ 请先理解它**不做什么**（避免误用）：\n- 不杀进程、不关隐藏桌面（那是 desktop_close 的职责）；\n- 不清除任何系统级残留 —— 本域的注入全部通过 PostMessage 投递到目标窗口消息队列，**不移动物理光标、不改前台窗口、不安装任何钩子**，因此本来就无系统级残留。\n\n何时该用：改了目标程序版本、界面状态大变（噪声底失真）、或怀疑 cursor_pos_guarded 之类启发式结论已过期时。若只是想重新开始，desktop_close + desktop_launch 更彻底。",
+            risk: Risk::Execute,
+            scope: ToolScope::MainOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_key": {"type": "string", "description": "可选：会话键（默认取当前宿主会话）"}
+                }
+            }),
+        },
+        ToolSpec {
+            name: "desktop_list_sessions",
+            description: "【虚拟桌面·列出活跃会话】返回当前**所有目标进程仍存活**的隐藏桌面会话列表，每项含 `session_key` / `pid` / `window_title` / `desktop_name`。\n\n为什么需要它：`desktop_probe` 在不传 `session_key` 时会回退到默认键，键不存在就直接报错，因此**没有任何其他工具能回答「现在有哪些会话活着」**。当前端面板页面刷新、或 Agent 早已启动会话而用户后点开面板时，用它拿回会话键即可继续看图与操作。\n\n副作用（期望行为）：扫描过程中发现目标进程已退出的会话会被**顺带摘除清理**，避免死会话被永久复用。它只清理本工具自身派生的会话，**不会**影响用户自己打开的同名程序。\n\n何时该用：会话状态不明（怀疑之前 launch 过但记不清 key）、面板空白需探活兜底、多个会话并行时先列一遍再选目标。",
+            risk: Risk::ReadOnly,
+            scope: ToolScope::MainOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_key": {"type": "string", "description": "可选：仅为保持与其他 desktop_* 工具的参数一致性，当前不影响返回结果"}
+                }
+            }),
+        },
+        ToolSpec {
             name: "lookup_tool",
             description: "查询工具（特别是扩展工具目录中的专业工具，如子任务编排、浏览器自动化、长期记忆等）的详细功能说明与完整 JSON 参数 Schema。当你需要调用未列出完整参数的工具且不确定字段时，请先调用此工具查询。",
             risk: Risk::ReadOnly,
@@ -1115,4 +1275,129 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             }),
         },
     ]
+}
+
+/// 工具面描述的**契约单测**（不依赖真实程序）。
+///
+/// 为什么用测试锁死这些文字：`desktop_screenshot` 的「默认不给图」是 token 分级策略的
+/// 全部支点 —— 一旦有人改了默认值却忘了同步描述，模型会以为「拿不到图是故障」，
+/// 于是反复传 `include_image:true`，token 分级直接失效且没有任何编译期报错。
+/// 因此这里用最小断言把「默认值」与「描述里的关键承诺」绑定在一起。
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 按名字取 ToolSpec（`tool_specs()` 每次返回新 Vec，故直接查表而非缓存引用）
+    fn find_spec(name: &str) -> ToolSpec {
+        tool_specs()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("工具面必须包含 {name}"))
+    }
+
+    #[test]
+    fn test_desktop_screenshot_schema_documents_no_image_by_default() {
+        let s = find_spec("desktop_screenshot");
+        let props = s.schema.get("properties").expect("schema 必须有 properties");
+        // 四个新参数必须都在 schema 里（前端与模型都靠它对接）
+        for k in [
+            "use_ui_tree",
+            "include_image",
+            "region",
+            "max_elements",
+            "include_title_bar",
+        ] {
+            assert!(
+                props.get(k).is_some(),
+                "desktop_screenshot schema 必须声明 `{k}`"
+            );
+        }
+        // 描述必须明确写出「默认不给图」，否则模型会把非图返回当故障
+        assert!(
+            s.description.contains("默认"),
+            "描述必须写明默认行为"
+        );
+        assert!(
+            s.description.contains("include_image"),
+            "描述必须提到 include_image 开关"
+        );
+        // include_image 的参数描述必须带「默认 false」语义
+        let inc = props
+            .get("include_image")
+            .and_then(|v| v.get("description"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        assert!(
+            inc.contains("默认 false") || inc.contains("默认不返回图片"),
+            "include_image 参数描述必须写明默认 false: {inc}"
+        );
+    }
+
+    #[test]
+    fn test_desktop_tools_document_label_first_click() {
+        // snapshot 必须声明 label 用法与新参数
+        let snap = find_spec("desktop_snapshot");
+        let snap_props = snap.schema.get("properties").expect("snapshot schema 有 properties");
+        assert!(snap_props.get("max_elements").is_some(), "snapshot 必须声明 max_elements");
+        assert!(
+            snap_props.get("include_title_bar").is_some(),
+            "snapshot 必须声明 include_title_bar"
+        );
+        assert!(snap.description.contains("label"), "snapshot 描述必须讲 label");
+
+        // batch 的 click 必须支持 label，且描述里要求优先用 label
+        let batch = find_spec("desktop_batch");
+        let item_props = batch
+            .schema
+            .get("properties")
+            .and_then(|p| p.get("steps"))
+            .and_then(|s| s.get("items"))
+            .and_then(|i| i.get("properties"))
+            .expect("batch steps.items.properties 必须存在");
+        assert!(
+            item_props.get("label").is_some(),
+            "desktop_batch 的 step 必须声明 label 参数"
+        );
+        assert!(
+            batch.description.contains("label"),
+            "batch 描述必须讲 label 点击"
+        );
+        // stale 硬边界必须写进描述（否则模型会用旧 label 反复重试）
+        assert!(
+            batch.description.contains("stale"),
+            "batch 描述必须说明 label 的 stale 限制"
+        );
+    }
+
+    #[test]
+    fn test_desktop_launch_documents_a11y_param() {
+        let s = find_spec("desktop_launch");
+        let props = s.schema.get("properties").expect("launch schema 有 properties");
+        let a11y = props.get("a11y").expect("desktop_launch 必须声明 a11y 参数");
+        let desc = a11y.get("description").and_then(|v| v.as_str()).unwrap_or_default();
+        assert!(desc.contains("默认 true"), "a11y 描述必须写明默认 true: {desc}");
+        assert!(
+            desc.contains("force-renderer-accessibility"),
+            "a11y 描述必须点明对应的启动参数: {desc}"
+        );
+    }
+
+    #[test]
+    fn test_desktop_tool_descriptions_are_program_agnostic() {
+        // 描述必须框架/程序无关：不得出现具体程序名（防止把某一次实测对象写死进工具面）
+        for name in [
+            "desktop_launch",
+            "desktop_snapshot",
+            "desktop_screenshot",
+            "desktop_batch",
+        ] {
+            let s = find_spec(name);
+            for banned in ["Code.exe", "chrome.exe", "vscode", "VS Code", "Visual Studio Code"] {
+                assert!(
+                    !s.description.contains(banned),
+                    "{name} 的描述不得出现具体程序名 `{banned}`（须框架/程序无关）"
+                );
+            }
+        }
+    }
 }

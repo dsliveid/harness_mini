@@ -462,6 +462,13 @@ pub async fn delete_session(app: AppHandle, id: String) -> Result<(), String> {
             let res = crate::session_bundle::SessionResource::new(&id, &dir);
             let _ = res.cleanup_all_external_resources();
 
+            // 5. 清理该会话的桌面截图缓存（缓存层，无长期保真义务）
+            //    红线：只允许删 tmp 根之下的会话专属截图目录，前缀不符则一个字节都不动。
+            let shot_dir = crate::paths::session_screenshot_dir("desktop", &id);
+            if shot_dir.starts_with(crate::paths::app_tmp_root()) {
+                let _ = std::fs::remove_dir_all(&shot_dir);
+            }
+
             // 2. 收集活跃哈希：锁内只查 catalog，随即释放锁；
             //    全分库文件扫描（冷启动下最慢的一步）绝不持主库锁——
             //    否则前端删除后立即触发的 list_sessions（同步命令，跑在主线程）
@@ -1188,12 +1195,12 @@ pub async fn save_attachment(
     })
 }
 
-/// 大模型注入用图片降采样上限（长边像素）
-const LLM_IMAGE_MAX_EDGE: u32 = 1536;
-
+/// 大模型注入用图片降采样上限（长边像素）定义在 [`crate::images::LLM_IMAGE_MAX_EDGE`]。
+///
 /// 为图片附件生成大模型注入用降采样衍生文件（`<stem>_llm.<ext>`）。
 ///
-/// 仅当长边严格大于 [`LLM_IMAGE_MAX_EDGE`] 时生成；否则直接返回（小图不放大，避免无意义膨胀）。
+/// 仅当长边严格大于 [`crate::images::LLM_IMAGE_MAX_EDGE`] 时生成；否则直接返回（小图不放大，避免无意义膨胀）。
+/// 核心降采样逻辑统一由 [`crate::images::downsample_for_llm`] 提供，此处只负责落盘与幂等控制。
 /// 全流程 CPU 密集编解码，包裹在 `spawn_blocking` 中避免阻塞 tokio 工作线程。
 async fn generate_llm_image_derivative(original_path: &std::path::Path) {
     // 幂等：衍生文件已存在则跳过（保证字节恒定）
@@ -1209,31 +1216,14 @@ async fn generate_llm_image_derivative(original_path: &std::path::Path) {
 
     let _ = tokio::task::spawn_blocking(move || -> Result<(), String> {
         let bytes = std::fs::read(&src).map_err(|e| format!("读取原图失败: {e}"))?;
-        let img = image::load_from_memory(&bytes).map_err(|e| format!("解析图片失败: {e}"))?;
+        let out = crate::images::downsample_for_llm(&bytes, crate::images::LLM_IMAGE_MAX_EDGE)?;
 
-        let (w, h) = (img.width(), img.height());
-        let max_edge = w.max(h);
-        if max_edge <= LLM_IMAGE_MAX_EDGE {
-            // 长边在阈值内，不生成衍生文件，注入时回退原图
+        // 字节未变 → 长边在阈值内，不生成衍生文件（注入时回退原图）
+        if out == bytes {
             return Ok(());
         }
 
-        // 等比缩放计算目标尺寸（至少 1px，防止极小比值导致零尺寸）
-        let scale = LLM_IMAGE_MAX_EDGE as f64 / max_edge as f64;
-        let new_w = ((w as f64 * scale).round() as u32).max(1);
-        let new_h = ((h as f64 * scale).round() as u32).max(1);
-        let resized = img.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3);
-
-        // 含透明通道的图保留 PNG，避免透明背景被填黑
-        if resized.color().has_alpha() {
-            resized.save_with_format(&dst, image::ImageFormat::Png)
-                .map_err(|e| format!("保存衍生 PNG 失败: {e}"))?;
-        } else {
-            let rgb = resized.to_rgb8();
-            rgb.save_with_format(&dst, image::ImageFormat::Jpeg)
-                .map_err(|e| format!("保存衍生 JPEG 失败: {e}"))?;
-        }
-        Ok(())
+        std::fs::write(&dst, &out).map_err(|e| format!("保存衍生图失败: {e}"))
     })
     .await;
 }
@@ -2082,14 +2072,18 @@ pub async fn edit_and_resend(
 // ---------- 运行状态 ----------
 
 /// 全局运行中的会话列表：界面刷新后前端据此恢复各会话的“运行中”状态显示
-/// （以数据库 runs 表为准；任务中止/退出循环时均会兜底清理，不会残留）
+///
+/// 【真源纠偏】原实现用 catalog 主库句柄查询 `runs` 表，但 runs 行实际写在
+/// `sessions/<id>/session.db` 会话专属分库（写入路径见 `agent/mod.rs` 的
+/// `state.with_session_db`），跨库查询恒返回空 —— 这正是「刷新后侧栏运行态全灭」的根因。
+/// 现改为读取进程内 `handles` 表（`AppState::running_sessions`），O(活跃会话数) 内存遍历，
+/// 不依赖事件送达、不触碰全局 `db` 锁（避免 MODE_SINGLE 下死锁风险）。
 #[tauri::command]
 pub fn list_running_sessions(
     state: State<'_, crate::AppState>,
 ) -> Result<Vec<RunningSession>, String> {
-    let db = state.db.lock();
-    let rows = store::all_running_runs(&db)?;
-    Ok(rows
+    Ok(state
+        .running_sessions()
         .into_iter()
         .map(|(session_id, run_id)| RunningSession { session_id, run_id })
         .collect())
@@ -3558,6 +3552,543 @@ pub async fn close_browser_panel(app: AppHandle) -> Result<(), String> {
         win.close().map_err(|e| format!("关闭浏览器调试窗口失败: {e}"))?;
     }
     Ok(())
+}
+
+// ───────────────────── 虚拟桌面调试面板（desktop_panel）─────────────────────
+//
+// 与 browser_panel 完全同构的一套独立窗口命令。为什么单独开一个窗口而不是复用
+// 浏览器面板：两者的**感知对象**完全不同（DOM 树 vs 位图像素），复用会逼着 UI
+// 在两套交互范式之间做妥协，最终两边都别扭。
+//
+// 下面 5 个前端命令（desktop_probe / desktop_screenshot / desktop_click /
+// desktop_type / desktop_key）是 `src/desktop-panel/bridge.ts` 里已经声明的契约。
+// 注意：前端 `DESKTOP_BACKEND_READY` 目前仍为 false，因此在它被置 true 之前
+// 这些命令不会被真正调用 —— 但后端先就绪，前端只要翻转开关即可联通。
+
+/// 打开「虚拟桌面调试」独立窗口（与 `open_browser_panel` 同构，单例语义）。
+#[tauri::command]
+pub async fn open_desktop_panel(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("desktop_panel") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+
+    let win = tauri::WebviewWindowBuilder::new(
+        &app,
+        "desktop_panel",
+        tauri::WebviewUrl::App("index.html?window=desktop_panel".into()),
+    )
+    .title("虚拟桌面调试")
+    .inner_size(1280.0, 860.0)
+    .min_inner_size(900.0, 600.0)
+    .center()
+    .decorations(false)
+    .transparent(true)
+    .shadow(true)
+    .build()
+    .map_err(|e| format!("创建虚拟桌面调试窗口失败: {e}"))?;
+
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(())
+}
+
+/// 关闭「虚拟桌面调试」独立窗口（幂等）。
+#[tauri::command]
+pub async fn close_desktop_panel(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("desktop_panel") {
+        win.close()
+            .map_err(|e| format!("关闭虚拟桌面调试窗口失败: {e}"))?;
+    }
+    Ok(())
+}
+
+/// 构造一个「仅用于前端面板命令」的最小 ToolCtx。
+///
+/// 为什么需要它：`desktop::api` 的入口签名统一吃 `&ToolCtx`（工具面与前端共用同一套实现，
+/// 避免出现两份行为不一致的代码）。前端命令没有 Agent 上下文，故这里造一个
+/// **无 host / 无 temp** 的 ctx：所有依赖 host 的逻辑（会话键回退）都会自然落到
+/// 显式传入的 `session_key` 上，行为可预期。
+fn desktop_panel_ctx(app: &AppHandle) -> crate::tools::ToolCtx {
+    let state = app.state::<crate::AppState>();
+    // 前端面板没有「会话工作区」的概念，用生效数据目录作为工作区兜底：
+    // 它只影响相对 exe 路径的解析（如传入相对路径的可执行文件）。
+    // 注意：截图/日志等**缓存落盘已不依赖 workspace**——桌面截图走
+    // `paths::screenshot_dir("desktop")`（统一 tmp 根 <root>/screenshots/desktop），
+    // 诊断日志走 `paths::app_tmp_dir(Logs)`。
+    //
+    // 分层原则：data_dir/artifacts 是**资产层**（CAS 去重 + 滚动配额 + 长期保真，
+    // 浏览器截图走 ArtifactManager），tmp 根下的 screenshots/logs 是**缓存层**
+    // （可被 `paths::sweep_tmp` 按 24h / 数量上限回收）。二者不可混用。
+    let workspace = state
+        .data_dir
+        .lock()
+        .clone()
+        .unwrap_or_else(|| state.default_data_dir.clone());
+    crate::tools::ToolCtx {
+        workspace,
+        sandbox_root: None,
+        command_timeout: std::time::Duration::from_secs(60),
+        temp: None,
+        host: None,
+        event_id: None,
+        message_id: None,
+        proxy_url: None,
+    }
+}
+
+/// 前端面板：探测会话能力矩阵。
+///
+/// 返回结构与 `src/desktop-panel/types.ts` 的 `DesktopSessionInfo` 对齐（camelCase）。
+#[tauri::command]
+pub async fn desktop_probe(
+    app: AppHandle,
+    session_key: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let ctx = desktop_panel_ctx(&app);
+    let args = serde_json::json!({ "session_key": session_key });
+    let raw = crate::desktop::desktop_probe(&args, &ctx).await?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("解析 probe 结果失败: {e}"))?;
+
+    // 失败也照常返回结构（面板需要能展示「会话不存在」而不是抛异常炸掉轮询）
+    let session = v.get("session").cloned().unwrap_or(serde_json::Value::Null);
+    let cap = v
+        .get("capability")
+        .cloned()
+        .or_else(|| v.get("data").and_then(|d| d.get("capability")).cloned())
+        .unwrap_or(serde_json::Value::Null);
+
+    Ok(serde_json::json!({
+        "ok": v.get("ok").cloned().unwrap_or(serde_json::json!(false)),
+        "error": v.get("error").cloned(),
+        "sessionKey": session.get("session_key").cloned().unwrap_or(serde_json::json!(session_key)),
+        "pid": session.get("pid").cloned().unwrap_or(serde_json::Value::Null),
+        "title": session.get("window_title").cloned().unwrap_or_else(|| serde_json::json!("(无窗口)")),
+        "desktopName": session.get("desktop_name").cloned().unwrap_or(serde_json::Value::Null),
+        "capability": to_camel_capability(&cap),
+    }))
+}
+
+/// 能力矩阵 snake_case → camelCase。
+///
+/// 为什么在后端做：前端 `normalizeCapability` 只认 camelCase，而工具面返回的是
+/// snake_case（Agent 侧更容易读）。转换集中在此，避免两边各自散落一份映射导致漂移。
+fn to_camel_capability(cap: &serde_json::Value) -> serde_json::Value {
+    if cap.is_null() {
+        return serde_json::Value::Null;
+    }
+    let get = |k: &str| cap.get(k).cloned().unwrap_or(serde_json::Value::Null);
+    let target = get("inject_target");
+    serde_json::json!({
+        "uiaAvailable": get("uia_available"),
+        "uiaNamesUsable": get("uia_names_usable"),
+        "captureChannel": get("capture_channel"),
+        "injectTarget": target.get("kind").cloned().unwrap_or_else(|| serde_json::json!("root")),
+        "injectTargetHwnd": target.get("hwnd").cloned().unwrap_or(serde_json::Value::Null),
+        "cursorPosGuarded": get("cursor_pos_guarded"),
+        "cdpAvailable": get("cdp_available"),
+        // 前端只认 'cdp' | 'none'：把 'unknown'/'unsupported' 都归一到 'none'，
+        // 因为对 UI 而言二者等价（都不能输入），区分只会让面板多写一个分支。
+        "keyboardChannel": if get("keyboard_channel") == serde_json::json!("cdp") { "cdp" } else { "none" },
+        "frameworkHint": get("framework_hint"),
+        // 额外透出（面板可选展示，不影响旧字段）
+        "isStandardHwnd": get("is_standard_hwnd"),
+        "integrityMatch": get("integrity_match"),
+        "injectEchoRate": get("inject_echo_rate"),
+        "injectEchoSamples": get("inject_echo_samples"),
+    })
+}
+
+/// 前端面板：列出当前所有活跃的隐藏桌面会话（供「探活兜底」使用）。
+///
+/// 为什么需要单独的 Tauri 命令：工具面的 `desktop_list_sessions` 走的是
+/// `ToolCtx` 链路，前端拿不到；而面板需要在 `desktopInspectorSession` 为空时
+/// （页面刷新丢状态、或 Agent 早已启动会话而后才点开面板）主动问一次「现在有哪些会话活着」。
+///
+/// 返回裸数组（camelCase），而不是工具面那层带 `ok`/`capability` 的信封 ——
+/// 前端此处的语义是「探活」，只要能拿到列表即可；空数组表示「暂时没有可看的会话」，
+/// 属正常态，不应让 UI 弹错。
+#[tauri::command]
+pub async fn desktop_list_sessions(app: AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    let ctx = desktop_panel_ctx(&app);
+    let args = serde_json::json!({});
+    let raw = crate::desktop::desktop_list_sessions(&args, &ctx).await?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("解析会话列表失败: {e}"))?;
+    let items = v
+        .pointer("/data/sessions")
+        .and_then(|s| s.as_array())
+        .cloned()
+        .unwrap_or_default();
+    // 工具面是 snake_case，前端只认 camelCase，在此集中转换一次，避免 UI 层大小写混战。
+    Ok(items
+        .into_iter()
+        .filter_map(|it| {
+            let key = it.get("session_key")?.as_str()?.to_string();
+            Some(serde_json::json!({
+                "sessionKey": key,
+                "pid": it.get("pid").cloned().unwrap_or(serde_json::Value::Null),
+                "windowTitle": it.get("window_title").cloned().unwrap_or(serde_json::Value::Null),
+                "desktopName": it.get("desktop_name").cloned().unwrap_or(serde_json::Value::Null),
+            }))
+        })
+        .collect())
+}
+
+/// 前端面板：拉一次 UIA 元素快照（元素列表 + 元素锚点点击的唯一数据源）。
+///
+/// ## 为什么必须单独开一个命令（不能靠 screenshot 顺带）
+/// 1. 工具面 `desktop::desktop_snapshot` 的入口签名统一吃 `&ToolCtx`，前端拿不到该上下文，
+///    只能由命令层造一个无 host/无 temp 的 ctx 再调用（见 [`desktop_panel_ctx`]）；
+/// 2. 面板的核心交互是「关掉画面也能看元素树」—— 元素枚举与抓帧必须是两条独立链路，
+///    否则用户只是想看控件名也要付一次 PrintWindow + PNG 编码的代价；
+/// 3. 工具面入口会顺带把快照写进会话缓存（`click label=N` 的唯一数据来源），
+///    面板点击元素正是走 label，所以必须真的调用它，而不是在命令层自己拼一份结构。
+///
+/// ## 失败语义（重要）
+/// **不抛异常**，一律返回结构化 JSON（`ok:false` + `error` + `uiaElements:null`）：
+/// 面板每 2.5s 轮询一次，若会话刚关/窗口还没建就 reject，用户会被一条红色错误反复打断。
+/// `uiaElements` 为 `null` 的语义是「本次没拿到元素树」，与 `count:0`（拿到了但确实没控件）区分。
+///
+/// 返回结构与前端 `src/desktop-panel/types.ts` 的 `DesktopSnapshot` 对齐（camelCase）。
+#[tauri::command]
+pub async fn desktop_snapshot(
+    app: AppHandle,
+    session_key: Option<String>,
+    max_elements: Option<usize>,
+    include_title_bar: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let ctx = desktop_panel_ctx(&app);
+    let mut args = serde_json::json!({
+        "session_key": session_key,
+        // 面板**必须**用完整序列化：它要在画面上按 bounds/frameBounds 画元素高亮框，
+        // 而工具面默认的 compact 为了省 token 已砍掉两组矩形。
+        // 面板是本地 UI，不消耗 token，两者取向不同（与 desktop_screenshot 命令默认给图同理）。
+        "element_detail": "full",
+    });
+    // 只透传显式给定的可选项：不传即用后端默认（80 条 / 不含标题栏），避免前端把默认值钉死。
+    if let Some(n) = max_elements {
+        args["max_elements"] = serde_json::json!(n);
+    }
+    if let Some(b) = include_title_bar {
+        args["include_title_bar"] = serde_json::json!(b);
+    }
+
+    match crate::desktop::desktop_snapshot(&args, &ctx).await {
+        Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(v) => Ok(panel_snapshot_payload(v, session_key)),
+            // 理论上不会发生（工具面统一返回 JSON 字符串），但绝不让它变成前端异常
+            Err(e) => Ok(serde_json::json!({
+                "ok": false,
+                "error": format!("解析 snapshot 结果失败: {e}"),
+                "sessionKey": session_key,
+                "uiaElements": serde_json::Value::Null,
+            })),
+        },
+        // 工具面失败时返回的同样是 JSON 字符串（`err_json` 信封，含 error/capability），
+        // 解析成功就按同一套结构透出；解析不出来（极端情况）才包一层最简信封。
+        Err(err_envelope) => {
+            let v = serde_json::from_str::<serde_json::Value>(&err_envelope)
+                .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": err_envelope }));
+            Ok(panel_snapshot_payload(v, session_key))
+        }
+    }
+}
+
+/// 把工具面 `desktop_snapshot` 的信封（`{ ok, tool, data:{...} }`）拍平成面板用的 camelCase 载荷。
+///
+/// 为什么集中在一个纯函数里：成功与失败两条路径必须返回**同一形状**，否则面板要写两套分支。
+fn panel_snapshot_payload(v: serde_json::Value, session_key: Option<String>) -> serde_json::Value {
+    let null = serde_json::Value::Null;
+    let data = v.get("data").cloned().unwrap_or(null.clone());
+    // uia_elements 正常在 data 里；失败信封可能整体缺失 → 保持 null（≠ 空数组）
+    let block = v
+        .pointer("/data/uia_elements")
+        .cloned()
+        .or_else(|| v.get("uia_elements").cloned())
+        .unwrap_or(null.clone());
+
+    let items: Vec<serde_json::Value> = block
+        .get("items")
+        .and_then(|i| i.as_array())
+        .map(|arr| arr.iter().map(to_camel_uia_element).collect())
+        .unwrap_or_default();
+
+    let uia_elements = if block.is_null() {
+        null.clone()
+    } else {
+        let g = |k: &str| block.get(k).cloned().unwrap_or(null.clone());
+        // `a11y_force_enabled` / `uia_names_usable` 唯一保留位置是 `data` 顶层
+        //（api.rs 的 desktop_snapshot 已把 `uia_elements` 内的重复项删掉，
+        //  每个信息只出现一次以压 token），这里跟随改读顶层，缺失时保留原兜底。
+        let top = |k: &str| data.get(k).cloned().unwrap_or(null.clone());
+        serde_json::json!({
+            "implemented": g("implemented"),
+            "count": g("count"),
+            "descendantCount": g("descendant_count"),
+            "namedCount": g("named_count"),
+            "rawElementCount": g("raw_element_count"),
+            "includeTitleBar": g("include_title_bar"),
+            "maxElements": g("max_elements"),
+            "a11yForced": top("a11y_force_enabled"),
+            "a11yForceEnabled": top("a11y_force_enabled"),
+            "uiaAvailable": g("uia_available"),
+            "uiaNamesUsable": top("uia_names_usable"),
+            "snapshotTtlMs": g("snapshot_ttl_ms"),
+            "coordinateNote": g("coordinate_note"),
+            "warnings": g("warnings"),
+            "items": items,
+        })
+    };
+
+    // inject_target 是面板「点击打到哪个子窗口」的唯一线索，顺带转 camelCase
+    let inject = data.get("inject_target").cloned().unwrap_or(null.clone());
+    let inject_target = if inject.is_null() {
+        null.clone()
+    } else {
+        serde_json::json!({
+            "kind": inject.get("kind").cloned().unwrap_or(null.clone()),
+            "hwnd": inject.get("hwnd").cloned().unwrap_or(null.clone()),
+            "class": inject.get("class").cloned().unwrap_or(null.clone()),
+            "area": inject.get("area").cloned().unwrap_or(null.clone()),
+            "note": inject.get("note").cloned().unwrap_or(null.clone()),
+        })
+    };
+
+    // 能力矩阵同源冗余，复用 probe 命令那份转换，避免两边漂移
+    let cap = v
+        .get("capability")
+        .cloned()
+        .or_else(|| data.get("capability").cloned())
+        .unwrap_or(null.clone());
+
+    serde_json::json!({
+        "ok": v.get("ok").cloned().unwrap_or(serde_json::json!(false)),
+        "error": v.get("error").cloned(),
+        "tool": v.get("tool").cloned(),
+        "sessionKey": session_key,
+        "windowTitle": data.get("window_title").cloned().unwrap_or(null.clone()),
+        "windows": data.get("windows").cloned().unwrap_or(serde_json::json!([])),
+        "windowCount": data.get("window_count").cloned().unwrap_or(serde_json::json!(0)),
+        "rootHwnd": data.get("root_hwnd").cloned().unwrap_or(null.clone()),
+        "rootRect": data.get("root_rect").cloned().unwrap_or(null.clone()),
+        "injectTarget": inject_target,
+        "frameworkHint": data.get("framework_hint").cloned().unwrap_or(null.clone()),
+        "captureChannel": data.get("capture_channel").cloned().unwrap_or(null.clone()),
+        "a11yForceEnabled": data.get("a11y_force_enabled").cloned().unwrap_or(null.clone()),
+        // 元素条数唯一来源：`data.uia_elements.count`（api.rs 已删除外层 `uia_elements_count` 重复项）
+        "uiaElementsCount": data
+            .pointer("/uia_elements/count")
+            .cloned()
+            .unwrap_or(null.clone()),
+        "uiaNamesUsable": data.get("uia_names_usable").cloned().unwrap_or(null.clone()),
+        "coordinateOnly": data.get("coordinate_only").cloned().unwrap_or(null.clone()),
+        "capability": to_camel_capability(&cap),
+        "uiaElements": uia_elements,
+    })
+}
+
+/// 单个 UIA 元素 snake_case → camelCase（字段与 `UiaElement::to_json` 逐项对应）。
+fn to_camel_uia_element(el: &serde_json::Value) -> serde_json::Value {
+    let g = |k: &str| el.get(k).cloned().unwrap_or(serde_json::Value::Null);
+    serde_json::json!({
+        "label": g("label"),
+        "name": g("name"),
+        "controlType": g("control_type"),
+        "role": g("role"),
+        "automationId": g("automation_id"),
+        "className": g("class_name"),
+        "bounds": g("bounds"),
+        "frameBounds": g("frame_bounds"),
+        "center": g("center"),
+        "enabled": g("enabled"),
+        "offscreen": g("offscreen"),
+        "isInvokable": g("is_invokable"),
+        "isKeyboardFocusable": g("is_keyboard_focusable"),
+        "depth": g("depth"),
+        "inTitleBar": g("in_title_bar"),
+    })
+}
+
+/// 前端面板：抓一帧，返回 `DesktopFrame`（camelCase + data URL）。
+///
+/// `include_image` 默认 **true**（与工具面的默认 false 相反，这是有意的）：
+/// 工具面的「默认不给图」是**模型 token 策略**（图会进上下文）；而这里是
+/// 人工调试面板按需拉图，图片只渲染在本地 UI，不消耗任何 token，所以保持给图。
+/// 保留成可选参数是为了让面板将来能做「按需加载」，不传则行为与改造前完全一致。
+///
+/// ## ⚠️ 与工具面的关键差异（2026-12-18 改造后）
+///
+/// 工具面 `crate::desktop::desktop_screenshot` 在 `include_image:true` 时**不再返回
+/// `data_url`**（base64 会撑爆模型上下文，实测单张 65,499 字符 ≈ 43,900 tokens），
+/// 改为落盘 + 返回 `image.saved_path` + 查看指引。
+///
+/// 但**面板必须拿到图**（UI 要渲染预览）。因此这里由命令层自己补这一步：
+/// 读 `saved_path` 指向的文件 → 本地编码成 data URL → 仅返回给前端渲染。
+///
+/// 这样两侧各取所需：
+/// - 模型侧：只拿路径，不占上下文（token 治理目标）
+/// - 面板侧：拿到图，但图片**只在前端内存里渲染**，不进任何 prompt
+#[tauri::command]
+pub async fn desktop_screenshot(
+    app: AppHandle,
+    session_key: Option<String>,
+    include_image: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let ctx = desktop_panel_ctx(&app);
+    let args = serde_json::json!({
+        "session_key": session_key,
+        // 面板必须拿到图：显式 include_image=true；同时关掉元素枚举，
+        // 因为面板只看画面，元素列表走独立的 desktop_snapshot 命令。
+        "include_image": include_image.unwrap_or(true),
+        "use_ui_tree": false,
+    });
+    let raw = crate::desktop::desktop_screenshot(&args, &ctx).await?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("解析 screenshot 结果失败: {e}"))?;
+    let data = v.get("data").cloned().unwrap_or(serde_json::Value::Null);
+
+    // 工具面已不返回 data_url，改从落盘文件自行编码（详见函数文档「与工具面的关键差异」）。
+    // 落盘失败或文件读不到时保持 Null —— 前端会走「未返回图片」分支提示，不会静默白屏。
+    let image_meta = data.get("image").cloned().unwrap_or(serde_json::Value::Null);
+    let data_url = panel_data_url_from_saved_path(&image_meta);
+
+    Ok(serde_json::json!({
+        "ok": v.get("ok").cloned().unwrap_or(serde_json::json!(false)),
+        "error": v.get("error").cloned(),
+        "dataUrl": data_url,
+        "width": data.get("width").cloned().unwrap_or(serde_json::Value::Null),
+        "height": data.get("height").cloned().unwrap_or(serde_json::Value::Null),
+        "capturedAt": data.get("captured_at").cloned().unwrap_or(serde_json::Value::Null),
+        // 门禁统计透出：面板可显示「distinctColors 偏低 → 可能还没绘制完」，比单纯报错有用
+        "gate": data.get("gate").cloned().unwrap_or(serde_json::Value::Null),
+    }))
+}
+
+/// 从 `image.saved_path` 读文件并编码成 data URL（**仅供前端面板渲染**）。
+///
+/// 返回 `Null` 表示拿不到图（未落盘 / 文件不存在 / 读取失败），前端据此走
+/// 「后端未返回图片数据」提示分支——这比返回半张图或假路径更诚实。
+///
+/// 不校验路径越界：`saved_path` 由本进程自己的 `paths::session_screenshot_dir` 生成，
+/// 不是外部输入，且本函数只读不写、不删。
+fn panel_data_url_from_saved_path(image_meta: &serde_json::Value) -> serde_json::Value {
+    use base64::Engine;
+    let Some(path_str) = image_meta.get("saved_path").and_then(|p| p.as_str()) else {
+        return serde_json::Value::Null;
+    };
+    let Ok(bytes) = std::fs::read(path_str) else {
+        return serde_json::Value::Null;
+    };
+    let mime = crate::models::detect_image_mime_and_ext(&bytes)
+        .map(|(m, _)| m)
+        .unwrap_or("image/png");
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    serde_json::json!(format!("data:{mime};base64,{b64}"))
+}
+
+/// 前端面板：按帧坐标点击一次，返回 `DesktopClickResult`（camelCase）。
+#[tauri::command]
+pub async fn desktop_click(
+    app: AppHandle,
+    session_key: Option<String>,
+    x: i32,
+    y: i32,
+) -> Result<serde_json::Value, String> {
+    let ctx = desktop_panel_ctx(&app);
+    let args = serde_json::json!({
+        "session_key": session_key,
+        "steps": [{ "op": "click", "x": x, "y": y, "desc": "面板人工点击" }],
+    });
+    let raw = crate::desktop::desktop_batch(&args, &ctx).await?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("解析 click 结果失败: {e}"))?;
+    let step = v
+        .get("data")
+        .and_then(|d| d.get("steps"))
+        .and_then(|s| s.get(0))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let click = step
+        .get("click")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+
+    let diff = click.get("diff").cloned().unwrap_or(serde_json::json!(0.0));
+    let changed = click
+        .get("effective")
+        .cloned()
+        .unwrap_or(serde_json::json!(false));
+
+    Ok(serde_json::json!({
+        "ok": v.get("ok").cloned().unwrap_or(serde_json::json!(false)),
+        "error": v.get("error").cloned().or_else(|| step.get("error").cloned()),
+        // diff 在工具面是 0~1 的比例，面板要百分比（types.ts 的字段名就叫 diffPercent）
+        "diffPercent": diff.as_f64().map(|d| d * 100.0).unwrap_or(0.0),
+        "changed": changed,
+        "verdict": click.get("verdict").cloned(),
+        "reason": click.get("reason").cloned(),
+        "targetHwnd": click.get("target_hwnd").cloned().unwrap_or(serde_json::Value::Null),
+    }))
+}
+
+/// 前端面板：文本输入（仅当 `capability.keyboardChannel === 'cdp'` 时可用）。
+#[tauri::command]
+pub async fn desktop_type(
+    app: AppHandle,
+    session_key: Option<String>,
+    text: String,
+) -> Result<serde_json::Value, String> {
+    let ctx = desktop_panel_ctx(&app);
+    let args = serde_json::json!({
+        "session_key": session_key,
+        "steps": [{ "op": "type", "text": text, "desc": "面板人工输入" }],
+    });
+    let raw = crate::desktop::desktop_batch(&args, &ctx).await?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("解析 type 结果失败: {e}"))?;
+    let step = v
+        .get("data")
+        .and_then(|d| d.get("steps"))
+        .and_then(|s| s.get(0))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    Ok(serde_json::json!({
+        "ok": v.get("ok").cloned().unwrap_or(serde_json::json!(false)),
+        "error": v.get("error").cloned().or_else(|| step.get("error").cloned()),
+        "result": step.get("type").cloned().unwrap_or(serde_json::Value::Null),
+    }))
+}
+
+/// 前端面板：单键/组合键（仅 CDP 通道可用）。
+#[tauri::command]
+pub async fn desktop_key(
+    app: AppHandle,
+    session_key: Option<String>,
+    key: String,
+) -> Result<serde_json::Value, String> {
+    let ctx = desktop_panel_ctx(&app);
+    let args = serde_json::json!({
+        "session_key": session_key,
+        "steps": [{ "op": "press_key", "key": key, "desc": "面板人工按键" }],
+    });
+    let raw = crate::desktop::desktop_batch(&args, &ctx).await?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("解析 press_key 结果失败: {e}"))?;
+    let step = v
+        .get("data")
+        .and_then(|d| d.get("steps"))
+        .and_then(|s| s.get(0))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    Ok(serde_json::json!({
+        "ok": v.get("ok").cloned().unwrap_or(serde_json::json!(false)),
+        "error": v.get("error").cloned().or_else(|| step.get("error").cloned()),
+        "result": step.get("press_key").cloned().unwrap_or(serde_json::Value::Null),
+    }))
 }
 
 #[tauri::command]
@@ -5373,6 +5904,56 @@ pub async fn browser_journal_stats(
 mod tests {
     use super::*;
 
+    /// 面板入口的耦合点回归护栏（2026-12-18）
+    ///
+    /// 背景：`desktop_screenshot` Tauri command 内部直接复用工具面函数
+    /// `crate::desktop::desktop_screenshot`。工具面为治 token 已**不再返回 `data_url`**，
+    /// 若面板入口仍读 `data["data_url"]`，预览会**静默白屏**（拿到 Null 但不报错）。
+    ///
+    /// 本用例锁住「面板从 `image.saved_path` 自行编码」这条通路：
+    /// | 输入 image_meta          | 期望输出 |
+    /// |---|---|
+    /// | 无 saved_path             | Null（前端走"未返回图片"提示分支） |
+    /// | saved_path 指向不存在的文件 | Null（不 panic、不返回假路径） |
+    /// | saved_path 指向真实 PNG    | `data:image/png;base64,...` |
+    #[test]
+    fn test_panel_data_url_from_saved_path() {
+        // 1) 缺 saved_path → Null
+        let empty = serde_json::json!({});
+        assert!(
+            panel_data_url_from_saved_path(&empty).is_null(),
+            "无 saved_path 时必须返回 Null（让前端走提示分支，而不是白屏不报错）"
+        );
+
+        // 2) 文件不存在 → Null（绝不能 panic）
+        let missing = serde_json::json!({ "saved_path": "D:/non_existent_shot_xyz_123.png" });
+        assert!(
+            panel_data_url_from_saved_path(&missing).is_null(),
+            "文件读不到时必须返回 Null，不得 panic"
+        );
+
+        // 3) 真实 PNG → data URL
+        let dir = std::env::temp_dir().join(format!(
+            "harness_panel_url_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("shot.png");
+        // 最小合法 PNG 魔数（detect_image_mime_and_ext 依据魔数识别，无需完整图）
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        let meta = serde_json::json!({
+            "saved_path": png_path.to_string_lossy().replace('\\', "/")
+        });
+        let url = panel_data_url_from_saved_path(&meta);
+        let s = url.as_str().unwrap_or_default();
+        assert!(
+            s.starts_with("data:image/png;base64,"),
+            "真实 PNG 必须编码成 data URL，实际得到: {s}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn test_read_file_base64_logic() {
         let temp_dir = std::env::temp_dir();
@@ -5437,6 +6018,93 @@ mod tests {
         assert!(!reverted_code.contains("id: \"2_modified\".into()"));
 
         let _ = std::fs::remove_file(test_file);
+    }
+
+    /// `panel_snapshot_payload` 必须把工具面 snake_case 信封拍平成面板 camelCase 载荷，
+    /// 且**保留 items 数组**（前端 `desktopSnapshot()` 能否拿到元素列表全看这一步）。
+    #[test]
+    fn test_panel_snapshot_payload_flattens_and_camelizes() {
+        // 用 raw JSON 字面量构造信封：嵌套层数较多，`json!` 宏会撞到 serde 的递归上限
+        let raw = r#"{
+            "ok": true,
+            "tool": "desktop_snapshot",
+            "data": {
+                "window_title": "记事本",
+                "window_count": 1,
+                "root_hwnd": 131072,
+                "inject_target": { "kind": "child", "hwnd": 131074, "class": "Edit", "area": 100, "note": "n" },
+                "framework_hint": "win32",
+                "capture_channel": "printwindow",
+                "a11y_force_enabled": false,
+                "uia_elements_count": 1,
+                "uia_names_usable": true,
+                "coordinate_only": false,
+                "uia_elements": {
+                    "implemented": true,
+                    "count": 1,
+                    "descendant_count": 2,
+                    "named_count": 1,
+                    "raw_element_count": 5,
+                    "include_title_bar": false,
+                    "max_elements": 80,
+                    "a11y_forced": false,
+                    "a11y_force_enabled": false,
+                    "uia_available": true,
+                    "uia_names_usable": true,
+                    "snapshot_ttl_ms": 30000,
+                    "warnings": [],
+                    "items": [{
+                        "label": 1,
+                        "name": "确定",
+                        "control_type": "Button",
+                        "role": "button",
+                        "automation_id": "btnOk",
+                        "class_name": "Button",
+                        "bounds": { "left": 0, "top": 0, "right": 10, "bottom": 10 },
+                        "frame_bounds": { "left": 1, "top": 1, "right": 9, "bottom": 9 },
+                        "center": { "x": 5, "y": 5 },
+                        "enabled": true,
+                        "offscreen": false,
+                        "is_invokable": true,
+                        "is_keyboard_focusable": true,
+                        "depth": 3,
+                        "in_title_bar": false
+                    }]
+                }
+            }
+        }"#;
+        let envelope: serde_json::Value = serde_json::from_str(raw).expect("测试信封必须是合法 JSON");
+
+        let out = panel_snapshot_payload(envelope, Some("s-1".to_string()));
+        assert_eq!(out["ok"], serde_json::json!(true));
+        assert_eq!(out["sessionKey"], serde_json::json!("s-1"));
+        assert_eq!(out["windowTitle"], serde_json::json!("记事本"));
+        assert_eq!(out["rootHwnd"], serde_json::json!(131072));
+        assert_eq!(out["injectTarget"]["kind"], serde_json::json!("child"));
+        assert_eq!(out["uiaElements"]["descendantCount"], serde_json::json!(2));
+        let items = out["uiaElements"]["items"].as_array().expect("items 必须是数组");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["controlType"], serde_json::json!("Button"));
+        assert_eq!(items[0]["automationId"], serde_json::json!("btnOk"));
+        assert_eq!(items[0]["frameBounds"]["left"], serde_json::json!(1));
+        assert_eq!(items[0]["inTitleBar"], serde_json::json!(false));
+        // snake_case 键不得泄漏到面板层
+        assert!(items[0].get("control_type").is_none());
+    }
+
+    /// 失败信封（工具面 `err_json`）也必须产出同形载荷：`uiaElements` 为 null（≠空数组），
+    /// 面板据此显示「暂无数据」而不是「0 个元素」。
+    #[test]
+    fn test_panel_snapshot_payload_failure_keeps_null_block() {
+        let envelope = serde_json::json!({
+            "ok": false,
+            "tool": "desktop_snapshot",
+            "error": "会话 s-x 不存在或已结束",
+        });
+        let out = panel_snapshot_payload(envelope, Some("s-x".to_string()));
+        assert_eq!(out["ok"], serde_json::json!(false));
+        assert!(out["uiaElements"].is_null());
+        assert_eq!(out["injectTarget"], serde_json::Value::Null);
     }
 }
 

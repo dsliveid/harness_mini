@@ -4,9 +4,12 @@ pub mod artifacts;
 pub mod browser;
 mod commands;
 pub mod context;
+/// 桌面应用 computer use：隐藏桌面隔离 + 抓图（Win32 底层地基）
+pub mod desktop;
 pub mod diagnostics;
 mod diffutil;
 mod growth;
+pub mod images;
 pub mod jev;
 mod llm;
 pub mod mcp;
@@ -160,6 +163,29 @@ impl AppState {
         }
         let catalog_db = self.db.lock();
         f(&catalog_db)
+    }
+
+    /// 【运行态单点真源】列出当前正在运行的会话，返回 (session_id, run_id)。
+    ///
+    /// 数据来源是进程内 `handles` 表：会话 spawn 时同步写入 `"starting"` 占位串，
+    /// 建立 run 后换成真实 run_id，run 循环退出时置 None（见 agent/mod.rs）。
+    /// 该路径不依赖事件送达、不受前端刷新（Webview reload）影响，是本进程最权威的活体状态。
+    ///
+    /// 🚨 死锁铁律：本函数【绝对不得】触碰 `self.db`。
+    /// MODE_SINGLE 下 `with_session_db` 会再次加锁 catalog，若调用方已持 db 锁即死锁；
+    /// 而 `list_running_sessions` 这类命令恰恰是最热的调用点。故此处只允许持
+    /// `handles` 锁 + 单个 `SessionHandle.active_run` 锁。
+    ///
+    /// 注：返回值中的 run_id 可能为 `"starting"` 占位串，属合法值。
+    pub fn running_sessions(&self) -> Vec<(String, String)> {
+        let handles = self.handles.lock();
+        handles
+            .iter()
+            .filter_map(|(session_id, h)| {
+                let run = h.active_run.lock();
+                run.as_ref().map(|run_id| (session_id.clone(), run_id.clone()))
+            })
+            .collect()
     }
 
     pub fn cache_message_session(&self, message_id: &str, session_id: &str) {
@@ -758,6 +784,23 @@ pub fn run() {
                 }
             }
 
+            // 启动期清理异常退出残留（正常路径已有会话删除联动）。
+            // 缓存层无长期保真义务：桌面截图按会话分目录，异常退出（崩溃/强杀）时会话删除联动
+            // 不会执行，只能靠这里兜底；同时回收历史上直接落在共享目录里的散文件。
+            // 配额语义是「每目录」，故 desktop 侧给 200（会话语义），browser legacy 目录给 10。
+            tauri::async_runtime::spawn_blocking(|| {
+                let _ = crate::paths::sweep_tmp_recursive(
+                    &crate::paths::screenshot_dir("desktop"),
+                    200,
+                    24,
+                );
+                let _ = crate::paths::sweep_tmp_recursive(
+                    &crate::paths::screenshot_dir("browser"),
+                    10,
+                    24,
+                );
+            });
+
             // 初始化并加载启用的 MCP Servers
             let mcp_app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -1141,6 +1184,17 @@ pub fn run() {
             commands::get_file_viewer_init_tab,
             commands::open_browser_panel,
             commands::close_browser_panel,
+            // ── 虚拟桌面调试面板（8 个工具 + 5 个前端命令 + 开关窗口）──
+            commands::open_desktop_panel,
+            commands::close_desktop_panel,
+            commands::desktop_probe,
+            commands::desktop_list_sessions,
+            // 元素快照：与 screenshot 是两条独立链路（关掉画面也要能看元素树）
+            commands::desktop_snapshot,
+            commands::desktop_screenshot,
+            commands::desktop_click,
+            commands::desktop_type,
+            commands::desktop_key,
             commands::read_text_file,
             commands::save_text_file,
             commands::get_file_diff,

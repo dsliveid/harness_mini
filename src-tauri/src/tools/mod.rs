@@ -68,6 +68,17 @@ pub(crate) async fn dispatch_static(
         "load_browser_flow" => crate::browser::load_browser_flow(args, ctx).await,
         "list_browser_flows" => crate::browser::list_browser_flows(args, ctx).await,
         "browser_set_secret" => crate::browser::browser_set_secret(args, ctx).await,
+        // ── 虚拟桌面（隐藏桌面隔离 + 抓图 + 注入）：9 个工具入口 ──
+        // 全部委托 desktop::api，工具层只做路由，不掺业务判断。
+        "desktop_probe" => crate::desktop::desktop_probe(args, ctx).await,
+        "desktop_launch" => crate::desktop::desktop_launch(args, ctx).await,
+        "desktop_snapshot" => crate::desktop::desktop_snapshot(args, ctx).await,
+        "desktop_screenshot" => crate::desktop::desktop_screenshot(args, ctx).await,
+        "desktop_batch" => crate::desktop::desktop_batch(args, ctx).await,
+        "desktop_get_debug_state" => crate::desktop::desktop_get_debug_state(args, ctx).await,
+        "desktop_close" => crate::desktop::desktop_close(args, ctx).await,
+        "desktop_abort" => crate::desktop::desktop_abort(args, ctx).await,
+        "desktop_list_sessions" => crate::desktop::desktop_list_sessions(args, ctx).await,
         "todo" => Ok("ok".to_string()),
         "list_skills" => skills_memory_plan::list_skills_tool(ctx).await,
         "save_skill" => skills_memory_plan::save_skill_tool(args, ctx).await,

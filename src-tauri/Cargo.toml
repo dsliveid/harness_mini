@@ -44,6 +44,25 @@ tokio-tungstenite = "0.24"
 # 从类型层面根除「一次 panic 污染全局锁 → 后续连锁闪退」的崩溃放大链。
 parking_lot = "0.12"
 
+# ── 桌面应用 computer use：desktop 域的 Win32 地基 ────────────────────────
+# 版本锁定 0.61 = tauri 2 已传递依赖的版本（Cargo.lock 中久已存在），
+# 显式引入不会引入第二份 windows crate（避免句柄类型不互通）。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",                    # HWND / HANDLE / BOOL / CloseHandle
+    "Win32_UI_WindowsAndMessaging",        # CreateDesktopW / EnumDesktopWindows / PrintWindow
+    "Win32_Graphics_Gdi",                  # CreateCompatibleDC / CreateDIBSection
+    "Win32_System_Threading",              # CreateProcessW / GetCurrentThreadId / STARTUPINFOW
+    "Win32_System_JobObjects",             # Job Object KILL_ON_JOB_CLOSE（防孤儿进程）
+    "Win32_Security",                      # SECURITY_ATTRIBUTES（Job 句柄不可继承）
+    "Win32_System_Environment",            # 为子进程构造自定义环境块（extra_env 注入）
+    "Win32_System_StationsAndDesktops",    # CreateDesktopW / EnumDesktopWindows / CloseDesktop
+    "Win32_Storage_Xps",                   # PrintWindow（0.61 把 PrintWindow 放在 Xps 包里）
+    "Win32_UI_Accessibility",              # UIA（probe.rs：ElementFromHandle / FindAll / CurrentName）
+    "Win32_System_Com",                    # CoInitializeEx / CoCreateInstance（UIA 需 COM 初始化）
+    "Win32_System_Variant",                # UIA 条件构造所需的 VARIANT 类型
+] }
+
 [profile.release]
 strip = true
 lto = true

@@ -286,7 +286,26 @@ pub fn build_static_system_prompt(
             rule_num += 1;
         } else {
             rules.push(format!(
-                "{rule_num}. 【扩展工具目录（按需代理调用机制）】：\n                 当原生核心工具无法满足特定业务场景时，你可通过 `call_extended_tool(tool_name: \"...\", tool_params: {{...}})` 按需调用以下扩展工具：\n                 - 子任务与协作者编排：\n                   * `spawn_subagent(role: string, task: string, title?: string, subpath?: string)`: 派生专职子 Agent 并行处理独立任务（按职责拆分，工作量尽量控制在 50 步内，无需提醒子任务步数）\n                   * `wait_subagents(timeout_secs?: number)`: 等待子 Agent 汇聚交付报告（默认 600 秒长等待）\n                   * `reject_subagent(subagent_id: string, feedback: string)`: 验收不通过时驳回子任务并指示返工（非必要情况禁止私自编码）\n                   * `get_subagent_status(subagent_id?: string)`: 查询子 Agent 运行状态\n                   * `stop_subagent(subagent_id: string)`: 终止指定子 Agent\n                   * `dispatch_collaborator(collaborator_id: string, task: string, context?: object)`: 按需委派任务给常驻专业协作者\n                   * `wait_collaborators(timeout_secs?: number)`: 等待协作者执行完成并获取成果汇报\n                   * `get_collaborators()`: 查询当前可用协作者名录与状态\n                 - 网页与浏览器交互：\n                   * `fetch_web_page(url: string)`: 通过 HTTP/HTTPS 获取网页并提取为 Markdown 文本\n                   * `browser_navigate(url: string)`: 打开后台 Chromium 访问网页并获取可交互元素清单（稳定 ref 形如 @e3f8a1c2）\n                   * `browser_batch(steps: array, detail?: \"diff\"|\"summary\"|\"full\")`: 【浏览器操作唯一入口】一次调用按顺序执行多个动作（click/fill/press_enter/scroll/wait_for_selector/wait_for_url/wait_for_network_idle/pick_first/pick_by_index/pick_by_text/probe_options/probe_page/assert_text/assert_url/pause）。click 走 CDP 真实事件且点击前校验命中，被遮挡明确报错不静默降级；wait_for_* 真轮询且超时带诊断；wait_for_network_idle 基于 CDP 在途请求数（连续 300ms 静默）真实等待，不再 0ms 虚假返回；probe_options 判定下拉是否为空；probe_page 一次看清弹窗/表单/按钮可点击性/提示（优先用它替代截图）；验证操作结果前务必先 probe_page 读 notices 的真实文案再 assert_text，切勿猜测提示语；元素清单已按「弹窗内/页面」两组展示（弹窗内元素带 inDialog 标记）；密码用 ${{secret:KEY}} 占位符\n                   * `browser_get_debug_state()`: 获取当前页面的 Console 报错与 HTTP 异常列表\n                   * `browser_screenshot()`: 截取当前网页屏幕快照\n                   * `browser_close()`: 关闭当前浏览器会话并释放系统资源\n                   * `list_browser_flows(host?: string)`: 列出工作区已固化的浏览器调试流程（按站点分组）\n                   * `load_browser_flow(flow?: string, host?: string)`: 【调试任何模块前先调】读取该站点已固化的流程，返回可零转换回放的 steps JSON + 关键避坑\n                   * `save_browser_flow(flow: string, steps: array, host?: string, goal?: string, url?: string, pitfalls?: array, selectors?: object, notes?: string)`: 【仅在主动调用时落盘】把已验证跑通的 browser_batch steps 固化到 `.harness/browser_flows/<host>/<flow>.md`，同名再存即更新；系统绝不自动保存\n                 - 知识沉淀与技能管理：\n                   * `record_memory(content: string, title?: string, category?: string)`: 沉淀技术大盘与主题事实至 .harness/memory/\n                   * `read_memory(query: string, category?: string)`: 检索 .harness/memory/ 中已沉淀的记忆知识\n                   * `list_skills()`: 查看已固化项目技能名录\n                   * `run_skill(skill_name: string, args?: object)`: 运行已固化项目技能\n                 - 上下文治理与长任务：\n                   * `compact_context(focus?: string)`: 【压缩当前会话上下文】把早期历史总结为结构化备忘录并替换，释放大量 Token 空间（用户要求压缩/总结上下文或负载过高时调用）\n                   * `control_long_task(action: \"start\"|\"pause\"|\"complete\", reason: string, evidence?: string, goal?: string)`: 管控长任务守护进程状态机（启动 / 安全挂起 / 结案归档）\n                 - 多模态感知与生成：\n                   * `generate_image(prompt: string, aspect_ratio?: string)`: 绘制图片、图标、LOGO 或视觉图形\n                   * `recognize_image(path: string, prompt?: string)`: 深入识别与分析本地图片内容\n                 *(调用指引：若不确定完整参数规范，可先调用原生 `lookup_tool(tool_name: \"...\")` 查询其完整 Schema，或传 `tool_params: {{\"help\": true}}`；若直接调用入参有误，系统也会自动返回完整参数指导)"
+                "{rule_num}. 【扩展工具目录（按需代理调用机制）】：\n                 当原生核心工具无法满足特定业务场景时，你可通过 `call_extended_tool(tool_name: \"...\", tool_params: {{...}})` 按需调用以下扩展工具：\n                 - 子任务与协作者编排：\n                   * `spawn_subagent(role: string, task: string, title?: string, subpath?: string)`: 派生专职子 Agent 并行处理独立任务（按职责拆分，工作量尽量控制在 50 步内，无需提醒子任务步数）\n                   * `wait_subagents(timeout_secs?: number)`: 等待子 Agent 汇聚交付报告（默认 600 秒长等待）\n                   * `reject_subagent(subagent_id: string, feedback: string)`: 验收不通过时驳回子任务并指示返工（非必要情况禁止私自编码）\n                   * `get_subagent_status(subagent_id?: string)`: 查询子 Agent 运行状态\n                   * `stop_subagent(subagent_id: string)`: 终止指定子 Agent\n                   * `dispatch_collaborator(collaborator_id: string, task: string, context?: object)`: 按需委派任务给常驻专业协作者\n                   * `wait_collaborators(timeout_secs?: number)`: 等待协作者执行完成并获取成果汇报\n                   * `get_collaborators()`: 查询当前可用协作者名录与状态\n                 - 网页与浏览器交互：\n                   * `fetch_web_page(url: string)`: 通过 HTTP/HTTPS 获取网页并提取为 Markdown 文本\n                   * `browser_navigate(url: string)`: 打开后台 Chromium 访问网页并获取可交互元素清单（稳定 ref 形如 @e3f8a1c2）\n                   * `browser_batch(steps: array, detail?: \"diff\"|\"summary\"|\"full\")`: 【浏览器操作唯一入口】一次调用按顺序执行多个动作（click/fill/press_enter/scroll/wait_for_selector/wait_for_url/wait_for_network_idle/pick_first/pick_by_index/pick_by_text/probe_options/probe_page/assert_text/assert_url/pause）。click 走 CDP 真实事件且点击前校验命中，被遮挡明确报错不静默降级；wait_for_* 真轮询且超时带诊断；wait_for_network_idle 基于 CDP 在途请求数（连续 300ms 静默）真实等待，不再 0ms 虚假返回；probe_options 判定下拉是否为空；probe_page 一次看清弹窗/表单/按钮可点击性/提示（优先用它替代截图）；验证操作结果前务必先 probe_page 读 notices 的真实文案再 assert_text，切勿猜测提示语；元素清单已按「弹窗内/页面」两组展示（弹窗内元素带 inDialog 标记）；密码用 ${{secret:KEY}} 占位符\n                   * `browser_get_debug_state()`: 获取当前页面的 Console 报错与 HTTP 异常列表\n                   * `browser_screenshot()`: 截取当前网页屏幕快照\n                   * `browser_close()`: 关闭当前浏览器会话并释放系统资源\n                   * `list_browser_flows(host?: string)`: 列出工作区已固化的浏览器调试流程（按站点分组）\n                   * `load_browser_flow(flow?: string, host?: string)`: 【调试任何模块前先调】读取该站点已固化的流程，返回可零转换回放的 steps JSON + 关键避坑\n                   * `save_browser_flow(flow: string, steps: array, host?: string, goal?: string, url?: string, pitfalls?: array, selectors?: object, notes?: string)`: 【仅在主动调用时落盘】把已验证跑通的 browser_batch steps 固化到 `.harness/browser_flows/<host>/<flow>.md`，同名再存即更新；系统绝不自动保存\n                 - 桌面应用调试（虚拟桌面，仅主会话可见）：\n                   * `desktop_list_sessions()`: 列出当前所有活跃的隐藏桌面会话（session_key/pid/window_title），会话状态不明时先调它\n                   * `desktop_probe(exe?: string, session_key?: string)`: 能力探测（框架指纹/UIA/注入靶点/CDP 可用性），决定后续能做什么\n                   * `desktop_launch(exe: string, args?: array, cwd?: string, cdp_port?: number, a11y?: boolean)`: 【启动桌面程序的唯一入口】把程序启动到隐藏桌面，不弹窗、不抢焦点、不动用户鼠标；a11y 默认 true（对 Chromium/Electron 系追加 --force-renderer-accessibility，是拿到完整元素树的硬前提），仅在加该参数导致启动失败时才传 false 重试\n                   * `desktop_snapshot(max_elements?: number, include_title_bar?: boolean, session_key?: string)`: 【操作前先调它】**返回真实 UIA 元素列表**（每条带 label/name/control_type/role/automation_id/frame_bounds/center/enabled/offscreen 等），拿 label 去点最精确；max_elements 默认 80（元素列表是 token 大户）\n                   * `desktop_screenshot(use_ui_tree?: boolean, include_image?: boolean, region?: array, max_elements?: number, session_key?: string)`: 查看界面。**默认只返回文本元素树、不附图**（默认 include_image=false，这是最大的 token 节省）；确实需要看外观/布局/渲染时才传 include_image:true；region=[x,y,w,h] 可只截关键区域\n                   * `desktop_batch(steps: array, session_key?: string)`: 【桌面操作唯一入口】按序执行点击/输入/截图/等待。**强烈建议 click 用 label**（来自最近一次 desktop_snapshot，比 x/y 目测坐标精确得多；30s 过期或界面变化即 stale，需重新 snapshot）；键盘/文本仅 CDP 通道可用，无 CDP 即不支持\n                   * `desktop_get_debug_state(session_key?: string)`: 进程存活 + 诊断日志增量 + 能力矩阵，排查「点了没反应」\n                   * `desktop_close(session_key?: string)`: 按精确 PID + Job Object 终止整个进程树并关闭隐藏桌面（绝不按进程名通配）\n                   * `desktop_abort(session_key?: string)`: 清空判定缓存（能力/靶点/噪声底）并强制重探，不杀进程\n                 - 知识沉淀与技能管理：\n                   * `record_memory(content: string, title?: string, category?: string)`: 沉淀技术大盘与主题事实至 .harness/memory/\n                   * `read_memory(query: string, category?: string)`: 检索 .harness/memory/ 中已沉淀的记忆知识\n                   * `list_skills()`: 查看已固化项目技能名录\n                   * `run_skill(skill_name: string, args?: object)`: 运行已固化项目技能\n                 - 上下文治理与长任务：\n                   * `compact_context(focus?: string)`: 【压缩当前会话上下文】把早期历史总结为结构化备忘录并替换，释放大量 Token 空间（用户要求压缩/总结上下文或负载过高时调用）\n                   * `control_long_task(action: \"start\"|\"pause\"|\"complete\", reason: string, evidence?: string, goal?: string)`: 管控长任务守护进程状态机（启动 / 安全挂起 / 结案归档）\n                 - 多模态感知与生成：\n                   * `generate_image(prompt: string, aspect_ratio?: string)`: 绘制图片、图标、LOGO 或视觉图形\n                   * `recognize_image(path: string, prompt?: string)`: 深入识别与分析本地图片内容\n                 *(调用指引：若不确定完整参数规范，可先调用原生 `lookup_tool(tool_name: \"...\")` 查询其完整 Schema，或传 `tool_params: {{\"help\": true}}`；若直接调用入参有误，系统也会自动返回完整参数指导)"
+            ));
+            rule_num += 1;
+
+            // 桌面调试的强制使用时机规则。
+            // 为什么必须写进系统提示：模型对「测试桌面程序」的默认动作是 run_command 直接
+            // 启动 exe，那会把窗口弹到用户主屏、抢走焦点 —— 正是本组工具要解决的问题。
+            // 故此处给出可证伪的判据（启动方式）与明确后果，而非泛泛建议。
+            rules.push(format!(
+                "{rule_num}. 【桌面 GUI 程序调试的强制启动方式】：需要调试/测试/操作**任何桌面 GUI 程序**（有窗口的 exe，如 C:/Apps/SomeApp/SomeApp.exe）时，**必须**用 `desktop_launch` 启动，随后用 `desktop_snapshot` / `desktop_screenshot` / `desktop_batch` 观察与操作，结束时 `desktop_close` 收尾。原因与后果：`desktop_launch` 把程序隔离到**隐藏桌面**——不弹窗、不抢前台焦点、不移动用户鼠标，用户完全无感；反之**禁止**用 `run_command` 直接启动 GUI 程序，那样窗口会弹到用户主屏并抢走焦点，打断用户正在做的事。可证伪判据：若你用 `run_command` 启动了带窗口的程序，用户屏幕上就会出现该窗口——这即判定为违规。例外：纯命令行程序（无窗口）仍用 `run_command`。"
+            ));
+            rule_num += 1;
+
+            // 桌面操作的元素锚点优先策略（token 分级）。
+            // 为什么必须写进系统提示：模型对「点某个按钮」的默认动作是看图目测像素坐标，
+            // 既贵（一张 1080p 截图 base64 折合数万 token）又不准（实测硬编码坐标与控件真实
+            // 中心差 13px，仅靠控件够大才侥幸命中）。把「先 snapshot 拿 label 再点 label」
+            // 与「截图默认不给图」写成显式规则，才能让 token 分级真正生效而不是靠模型自觉。
+            rules.push(format!(
+                "{rule_num}. 【桌面操作优先用元素 label，而不是看图目测坐标】：操作桌面程序时，**优先用 `desktop_snapshot` 拿元素 `label`，再用 `desktop_batch` 点 `label`**，这比看图目测坐标精确得多（label 走 UIA 矩形中心 + ScreenToClient 换算，还带 stale 校验）。`desktop_screenshot` 默认只返回文本元素树（不附图）以节省 token，只有在确实需要看界面外观、布局、配色或渲染异常时才传 `include_image:true`；**不要把「默认没有图」误判为故障**。label 必须来自本次会话最近一次 snapshot，超过 30 秒或界面变化即失效，此时必须重新 snapshot 而不是拿旧 label 重试。"
             ));
             rule_num += 1;
         }
@@ -490,5 +509,44 @@ mod tests {
         );
         assert!(p3.contains("更新后技术大盘 v2"));
         assert_ne!(p1, p3);
+    }
+
+    #[test]
+    fn test_main_session_prompt_documents_desktop_label_first_and_no_image_default() {
+        // 主会话分支：桌面工具分组必须讲清三件事，否则 token 分级策略形同虚设：
+        // 1. 能拿 label 且优先用 label 点击；2. desktop_screenshot 默认不给图；3. 需要图时才传 include_image
+        let session = Session {
+            workspace_path: "D:\\test_ws".into(),
+            ..Default::default()
+        };
+        let p = build_static_system_prompt(&session, &[], "standard", None, None, None);
+        assert!(
+            p.contains("桌面应用调试（虚拟桌面，仅主会话可见）"),
+            "主会话必须保留桌面工具分组"
+        );
+        assert!(p.contains("label"), "桌面工具分组必须提到 label");
+        assert!(
+            p.contains("默认只返回文本元素树"),
+            "必须写明 desktop_screenshot 默认不给图"
+        );
+        assert!(
+            p.contains("include_image:true"),
+            "必须给出「需要图时」的显式开关"
+        );
+        assert!(
+            p.contains("【桌面操作优先用元素 label，而不是看图目测坐标】"),
+            "必须新增「优先用 label」的使用策略规则"
+        );
+        // 子 Agent 分支不得出现主会话专属的桌面工具目录（保持职责隔离）
+        let sub = Session {
+            workspace_path: "D:\\test_ws".into(),
+            session_type: "subagent".into(),
+            ..Default::default()
+        };
+        let ps = build_static_system_prompt(&sub, &[], "standard", None, None, None);
+        assert!(
+            !ps.contains("桌面应用调试（虚拟桌面，仅主会话可见）"),
+            "子 Agent 分支不应包含主会话专属的桌面工具目录"
+        );
     }
 }

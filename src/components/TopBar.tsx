@@ -23,10 +23,10 @@ import {
   Sliders,
   GitBranch,
   Brain,
-  Globe,
 } from "./Icons";
+import { DesktopDropdown } from "./DesktopDropdown";
 
-type OpenMenu = "ws" | "mode" | "model" | null;
+type OpenMenu = "ws" | "mode" | "model" | "debug" | null;
 
 export function TopBar() {
   const session = useStore((s) => currentSession(s));
@@ -58,6 +58,9 @@ export function TopBar() {
   const openBrowserDetachedFor = useStore((s) => s.openBrowserDetachedFor);
   const browserActivityHint = useStore((s) => s.browserActivityHint);
   const hasBrowserActivityHint = Object.keys(browserActivityHint).length > 0;
+  // 【2026-12-16】虚拟桌面调试面板：显隐与当前观察会话（由 Agent 侧 desktop_launch 写入）
+  const showDesktopInspector = useStore((s) => s.showDesktopInspector);
+  const setShowDesktopInspector = useStore((s) => s.setShowDesktopInspector);
 
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [openSessionContextModal, setOpenSessionContextModal] = useState(false);
@@ -622,12 +625,18 @@ export function TopBar() {
           )}
         </div>
 
-        {/* 网页调试控制台入口
-            【2026-12-03 需求纠偏】主点击 = 直接打开独立窗口（不再弹主窗口内浮窗，
-            避免遮挡会话列表、避免拖不出主窗体）；Ctrl/Meta+点击 = 保留浮窗形态。 */}
-        <button
-          onClick={(e) => {
-            const detached = !(e.ctrlKey || e.metaKey);
+        {/* 调试入口（2026-12-16 改为下拉：网页调试 / 虚拟桌面）
+            原「网页调试」单按钮的点击语义完整保留在下拉内：
+            主点击 = 直接打开独立窗口；Ctrl/Meta+点击 = 主窗口内浮窗；
+            草稿态无真实会话时直接开独立窗口。 */}
+        <DesktopDropdown
+          open={openMenu === "debug"}
+          onToggle={() => setOpenMenu(openMenu === "debug" ? null : "debug")}
+          onClose={() => setOpenMenu(null)}
+          hasBrowserActivityHint={hasBrowserActivityHint}
+          activityCount={Object.keys(browserActivityHint).length}
+          desktopOpen={showDesktopInspector}
+          onOpenBrowser={(detached) => {
             if (currentId && currentId !== DRAFT_ID) {
               if (detached) {
                 void openBrowserDetachedFor(currentId);
@@ -643,18 +652,8 @@ export function TopBar() {
               setShowBrowserInspector(true);
             }
           }}
-          className="relative flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-[12px] shrink-0 border border-edge/60 bg-panel hover:bg-panel3 text-inkdim hover:text-ink transition-colors cursor-pointer"
-          title="打开网页调试工作台（独立窗口，可拖到第二块屏幕与对话并排）&#10;按住 Ctrl 点击 = 改为在主窗口内浮窗打开"
-        >
-          <Globe size={13} className="text-blue-400" />
-          <span>网页调试</span>
-          {hasBrowserActivityHint && (
-            <span
-              className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-red-500 ring-2 ring-panel"
-              title={`有 ${Object.keys(browserActivityHint).length} 个未加入面板的会话在后台使用了浏览器，点击对应会话的「网页调试」可查看`}
-            />
-          )}
-        </button>
+          onOpenDesktop={() => setShowDesktopInspector(true)}
+        />
 
         {/* 状态指示（统一 h-8 规格） */}
         <div

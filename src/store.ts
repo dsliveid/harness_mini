@@ -454,6 +454,31 @@ interface Store {
    */
   setBrowserInspectorTab: (tab: BrowserContentTab) => void;
 
+  /* ---------------- 虚拟桌面调试面板（2026-12-16 骨架阶段） ----------------
+   * 与浏览器面板同构的最小 slice：只有「显隐 + 当前观察会话」两项。
+   * 刻意不做多 tab 白名单 —— 虚拟桌面会话由 Agent 侧 desktop_launch 产生，
+   * 数量少且生命周期与进程绑定，多 tab 模型暂无需求，等后端联调后再评估。
+   */
+  /** 虚拟桌面调试浮窗显隐 */
+  showDesktopInspector: boolean;
+  setShowDesktopInspector: (open: boolean) => void;
+  /** 面板当前观察的虚拟桌面会话键；null = 尚未选择（面板显示空态） */
+  desktopInspectorSession: string | null;
+  /**
+   * 推荐写入口：`pin` 表示「这是用户手动选的会话」。
+   * 事件与探活兜底一律用 pin=false，用户主动切换必须 pin=true。
+   */
+  setDesktopInspectorSession: (sessionKey: string | null, pin?: boolean) => void;
+  /**
+   * 用户是否已手动指定过要观察的会话（「不强制覆盖」开关）。
+   * true = 用户自己选的，Agent 再启动新程序时**不得**把画面切走。
+   */
+  desktopInspectorSessionPinned: boolean;
+  /** 收到 desktop:session_started：仅在未 pin 时自动接管面板 */
+  onDesktopSessionStarted: (p: { sessionKey: string | null }) => void;
+  /** 收到 desktop:session_closed：关的正是当前会话则清空并解除 pin */
+  onDesktopSessionClosed: (sessionKey: string | null) => void;
+
   bootstrap: () => Promise<void>;
   /** 拉取全局运行中的会话，恢复各会话的“运行中”状态显示（启动/界面刷新后调用） */
   refreshRunStatus: () => Promise<void>;
@@ -1305,6 +1330,62 @@ export const useStore = create<Store>((set, get) => ({
     }
   },
 
+  /* ---------------- 虚拟桌面调试面板（2026-12-16 骨架阶段） ----------------
+   * 刻意为「无持久化」：虚拟桌面会话是进程级临时资源，
+   * 重启后 sessionKey 必然失效，持久化只会让下次启动打开一个死面板。
+   */
+  showDesktopInspector: false,
+  setShowDesktopInspector: (open) => set({ showDesktopInspector: open }),
+  desktopInspectorSession: null,
+  /**
+   * 为什么默认 false：默认应当听从 Agent（自动接管面板），
+   * 一旦用户手动切过会话就转为 true，此后新事件不再覆盖他的选择。
+   */
+  desktopInspectorSessionPinned: false,
+  setDesktopInspectorSession: (sessionKey, pin = false) =>
+    set(
+      pin
+        ? { desktopInspectorSession: sessionKey, desktopInspectorSessionPinned: true }
+        : // 清空会话（含会话关闭）时必须解除 pin，否则下次 Agent 启动程序面板又不动了
+          sessionKey === null
+          ? { desktopInspectorSession: null, desktopInspectorSessionPinned: false }
+          : { desktopInspectorSession: sessionKey },
+    ),
+
+  /**
+   * Agent 启动了新的虚拟桌面会话。
+   *
+   * 🚨 「不强制覆盖」是这里的核心约束：只有当前没有在看的会话（null）、
+   * 或用户从未手动选过（pinned=false），才自动接管并把面板弹出来。
+   * 反例（必须避免）：用户正盯着程序 A 的画面排查问题，
+   * Agent 顺手启动了程序 B —— 画面瞬间被切走，用户看到的东西凭空消失，
+   * 排查节奏被打断且没有任何提示。
+   */
+  onDesktopSessionStarted: (p) => {
+    if (!p?.sessionKey) return; // 无效事件（缺 key）直接忽略，不能把面板切成空 key
+    const st = get();
+    if (st.desktopInspectorSessionPinned) return; // 用户已手动选过 → 尊重用户
+    // 注意：这里**不覆盖**已有的非 null 会话，只在「尚未选择」时填入。
+    // 理由同上：Agent 连续启动多个程序时，第一个已经显示出来的画面不该被第二个顶掉。
+    if (st.desktopInspectorSession !== null) return;
+    set({ desktopInspectorSession: p.sessionKey, showDesktopInspector: true });
+  },
+
+  /**
+   * 会话已关闭（desktop_close 或进程退出）。
+   * 只处理「关的正是当前观察的会话」这一种情况；否则会误清别的会话。
+   * 清空后必须解除 pin —— 会话都没了，pin 没有任何意义，
+   * 保留 true 会导致下次 Agent 启动程序时面板仍然不自动接管。
+   */
+  onDesktopSessionClosed: (sessionKey) => {
+    if (!sessionKey) return;
+    const st = get();
+    if (st.desktopInspectorSession !== sessionKey) return;
+    // 面板保持打开但切到空态（而不是 setShow(false)）：
+    // 用户可能想看到「会话已关闭」这个事实，自动关窗反而像面板崩了。
+    set({ desktopInspectorSession: null, desktopInspectorSessionPinned: false });
+  },
+
 
   async bootstrap() {
     // 数据目录状态优先获取：pending 时启动拦截对话框要在其余数据加载前就绪
@@ -1334,8 +1415,10 @@ export const useStore = create<Store>((set, get) => ({
         ready: true,
         lastRunOutcome: { ...st.lastRunOutcome, ...initialOutcomes },
       }));
-      // 恢复各会话的运行状态（运行状态不持久化在前端，以数据库为准）
-      void get().refreshRunStatus();
+      // 恢复各会话的运行状态（运行状态不持久化在前端，以后端权威内存源为准）。
+      // 必须 await：否则下面的 selectSession / newDraft 会与之竞态，
+      // 侧栏可能在运行态恢复完成前就用空 runStatus 渲染一次。
+      await get().refreshRunStatus();
       // 【2026-12-03】清洗持久化的浏览器调试 tab：剔除已删除/归档会话，
       // 避免重启后点开一个指向不存在会话的 tab。
       get().reconcileBrowserInspectorSessions(sessions.map((s) => s.id));
@@ -1361,7 +1444,24 @@ export const useStore = create<Store>((set, get) => ({
       const runs = await ipc.listRunningSessions();
       const running: Record<string, "running"> = {};
       for (const r of runs) running[r.sessionId] = "running";
-      set((st) => ({ runStatus: { ...st.runStatus, ...running } }));
+      set((st) => {
+        // 以权威结果做「全量替换」：过去用 { ...st.runStatus, ...running } 的纯并集，
+        // 只增不减 → 已结束的会话会永久残留 running（刷新后侧栏假运行中）。
+        const nextRunStatus: Record<string, "idle" | "running"> = { ...running };
+        // 长任务守护对齐 onRunStatus（见 onRunStatus 内 effectiveRunStatus 的计算）：
+        // 长任务处于活跃态时，即使后端权威列表里没有该会话，主状态也必须保持 running。
+        for (const [sid, task] of Object.entries(st.activeTasks)) {
+          if (
+            task &&
+            (task.status === "running" ||
+              task.status === "planning" ||
+              task.status === "waiting_subagents")
+          ) {
+            nextRunStatus[sid] = "running";
+          }
+        }
+        return { runStatus: nextRunStatus };
+      });
       const cur = get().currentId;
       if (cur && (running[cur] || get().runStatus[cur] === "running")) {
         void get().syncSessionActiveState(cur);
@@ -1378,8 +1478,19 @@ export const useStore = create<Store>((set, get) => ({
 
       set((st) => {
         const nextRunStatus = { ...st.runStatus };
-        if (activeState.isRunning) {
+        // 反向幽灵态修复：后端已结束（isRunning=false）时必须能把 running 摘掉，
+        // 否则会话一旦被置 running 就永久卡在「运行中」。
+        // 但需与 onRunStatus 的长任务守护对齐：长任务活跃期间主状态保持 running。
+        const activeTaskForSession = st.activeTasks[sessionId];
+        const longTaskActive =
+          !!activeTaskForSession &&
+          (activeTaskForSession.status === "running" ||
+            activeTaskForSession.status === "planning" ||
+            activeTaskForSession.status === "waiting_subagents");
+        if (activeState.isRunning || longTaskActive) {
           nextRunStatus[sessionId] = "running";
+        } else {
+          delete nextRunStatus[sessionId];
         }
 
         let nextApprovals = st.approvals;
