@@ -5,7 +5,7 @@
 //! 这里提供一条不依赖 tracing 框架的最简落盘日志，确保任何环境下都能拿到现场。
 //!
 //! 落盘位置：与崩溃日志同源的数据目录下 `browser_debug.log`（2MB 轮转）。
-//! 若数据目录不可写，自动降级到可写探测目录。
+//! 若数据目录不可写，自动降级到统一 tmp 根，见 `paths::app_tmp_root`。
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -41,8 +41,9 @@ fn resolve_path() -> Option<PathBuf> {
             return Some(p.clone());
         }
     }
-    // 2. 降级：可写探测目录（保证低完整性级别下也能落盘）
-    let dir = super::fs_probe::resolve_writable_dir(None, "harness_browser_logs");
+    // 2. 降级：统一应用级 tmp 根的 logs 分类（根解析见 paths::app_tmp_root，
+    //    保证低完整性级别下也能落盘）
+    let dir = crate::paths::app_tmp_dir(crate::paths::TmpKind::Logs);
     Some(dir.join("browser_debug.log"))
 }
 
@@ -80,7 +81,9 @@ mod tests {
 
     #[test]
     fn test_log_writes_to_writable_dir() {
-        let dir = super::super::fs_probe::resolve_writable_dir(None, "harness_browser_logs_test");
+        // 走统一 tmp 根下的临时子目录（含 uuid），用完清理
+        let dir = crate::paths::app_tmp_dir(crate::paths::TmpKind::Logs)
+            .join(format!("test_{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         set_log_dir(&dir);
         log("test", "hello-diagnostic");

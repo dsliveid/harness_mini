@@ -601,17 +601,19 @@ async fn browser_screenshot_inner(args: &Value, ctx: &ToolCtx) -> Result<String,
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|| original_str.clone());
 
-    // 3. 同时更新一份快捷文件到工作区，保持向下兼容与调试便捷性（扩展名与真实格式一致）
+    // ── 分层说明（勿合并）──
+    // 上面 `ArtifactManager::store_screenshot` 是**资产层**：CAS 内容寻址去重 + 20 张滚动配额
+    // + 与 purge_session 联动的持久化真迹，落在 data_dir/artifacts 下，需长期保真。
+    // 下面这段是 **legacy 快捷文件缓存层**：固定名覆盖写、给人和旧调用方一个"最新一张"的
+    // 顺手路径，属可随时丢弃的缓存（已归位到统一 tmp 根，可被 sweep 回收）。
+    // 两者职责与生命周期完全不同，不要为了"少写一个文件"把它们合并。
+
+    // 3. 同时更新一份快捷文件（缓存层），保持向下兼容与调试便捷性（扩展名与真实格式一致）
     let legacy_ext = crate::models::detect_image_mime_and_ext(&bytes)
         .map(|(_, ext)| ext)
         .unwrap_or("png");
-    let legacy_rel_path = format!(".harness/tmp/browser_screenshot.{legacy_ext}");
-    let legacy_target = if ctx.workspace.as_os_str().is_empty() {
-        fs_probe::resolve_writable_dir(None, "harness_screenshot")
-            .join(format!("browser_screenshot.{legacy_ext}"))
-    } else {
-        ctx.workspace.join(&legacy_rel_path)
-    };
+    let legacy_target = crate::paths::screenshot_dir("browser")
+        .join(format!("browser_screenshot.{legacy_ext}"));
     if let Some(parent) = legacy_target.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }

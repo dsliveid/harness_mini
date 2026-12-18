@@ -76,14 +76,40 @@ impl SnapshotStore {
         }
     }
 
+    /// 只读查询：命中返回快照副本，未命中返回 None。
+    ///
+    /// 严禁使用 `entry().or_insert_with()` —— 那会为「任何被查询过一次的会话」
+    /// 永久插入空条目，导致 map 无界增长（内存泄漏）。
+    pub fn peek(&self, session_id: &str) -> Option<SessionActiveState> {
+        let map = self.inner.lock();
+        map.get(session_id).cloned()
+    }
+
+    /// 查询会话快照；未登记过的会话返回 `is_running == false` 的默认空态。
+    /// 行为与原 `entry().or_insert_with()` 版本对调用方完全兼容，但不再污染内部 map。
     pub fn get(&self, session_id: &str) -> SessionActiveState {
-        let mut map = self.inner.lock();
-        map.entry(session_id.to_string())
-            .or_insert_with(|| SessionActiveState {
-                session_id: session_id.to_string(),
-                ..Default::default()
+        self.peek(session_id).unwrap_or_else(|| SessionActiveState {
+            session_id: session_id.to_string(),
+            ..Default::default()
+        })
+    }
+
+    /// 列出快照中所有「正在运行」的会话，返回 (session_id, active_run_id)。
+    ///
+    /// 仅保留 `is_running == true` 的条目：`finish_run` 会把条目标记为 false 而非删除，
+    /// 因此这里必须过滤，否则会把已结束的会话误报为运行中（反向幽灵态）。
+    /// `active_run_id` 缺失时回落为空串（仅可能在异常中间态出现）。
+    pub fn running_sessions(&self) -> Vec<(String, String)> {
+        let map = self.inner.lock();
+        map.iter()
+            .filter(|(_, st)| st.is_running)
+            .map(|(sid, st)| {
+                (
+                    sid.clone(),
+                    st.active_run_id.clone().unwrap_or_default(),
+                )
             })
-            .clone()
+            .collect()
     }
 
     pub fn start_run(&self, session_id: &str, run_id: &str) {
@@ -339,5 +365,61 @@ mod tests {
         assert_eq!(finished.streaming_content, "");
         assert_eq!(finished.active_run_id, None);
         assert!(finished.active_step.is_none());
+    }
+
+    // ---------- 运行态真源回归测试（运行态恢复数据源纠偏）----------
+
+    /// running_sessions 必须只返回 is_running == true 的条目：
+    /// finish_run 只把标记置 false 而不删除条目，若不过滤会把已结束会话误报为运行中。
+    #[test]
+    fn test_running_sessions_filters_idle() {
+        let store = SnapshotStore::new();
+        store.start_run("s-running", "r-running");
+        // 另造一个已结束（is_running == false）但条目仍留存的会话
+        store.start_run("s-idle", "r-idle");
+        store.finish_run("s-idle");
+
+        let mut running = store.running_sessions();
+        running.sort();
+        assert_eq!(running.len(), 1, "只应返回 is_running 为 true 的条目");
+        assert_eq!(running[0], ("s-running".to_string(), "r-running".to_string()));
+    }
+
+    /// peek 对未登记会话返回 None，且【不得】向内部 map 插入任何条目。
+    #[test]
+    fn test_peek_unknown_does_not_insert() {
+        let store = SnapshotStore::new();
+        assert!(store.peek("never-seen").is_none());
+        assert_eq!(store.inner.lock().len(), 0, "peek 绝不能插入新条目");
+        // 再查一次仍为 None 且长度不变（无副作用）
+        assert!(store.peek("never-seen").is_none());
+        assert_eq!(store.inner.lock().len(), 0);
+    }
+
+    /// get 对未知名返回 is_running == false 的默认空态（保持旧行为兼容），但不污染 map。
+    #[test]
+    fn test_get_unknown_returns_default_without_insert() {
+        let store = SnapshotStore::new();
+        let st = store.get("ghost");
+        assert_eq!(st.session_id, "ghost");
+        assert!(!st.is_running);
+        assert!(st.active_run_id.is_none());
+        assert_eq!(st.streaming_content, "");
+        assert!(store.peek("ghost").is_none(), "get 也不得插入条目");
+        assert_eq!(store.inner.lock().len(), 0);
+    }
+
+    /// start_run 后 running_sessions 必须精确返回 (session_id, run_id)。
+    #[test]
+    fn test_running_sessions_after_start_run() {
+        let store = SnapshotStore::new();
+        store.start_run("s", "r1");
+        let running = store.running_sessions();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0], ("s".to_string(), "r1".to_string()));
+
+        // 结束运行后必须消失（不再报运行中）
+        store.finish_run("s");
+        assert!(store.running_sessions().is_empty());
     }
 }

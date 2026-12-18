@@ -33,6 +33,89 @@ fn read_image_for_inject(original_path: &str) -> Result<Vec<u8>, std::io::Error>
     std::fs::read(original)
 }
 
+/// tool 消息里图片附件读取失败时的占位文案（**形态稳定化的关键常量**）。
+pub const TOOL_IMAGE_EXPIRED_PLACEHOLDER: &str = "[图片已过期：文件已被缓存回收]";
+
+/// 构造 tool 消息的 `content`（**纯函数，形态只由「有没有图片附件」决定**）。
+///
+/// ## 为什么必须是纯函数 + 为什么形态与文件是否存在解耦
+/// 事故实证（会话前缀缓存命中率 98.45% → 88.21%）：早前判据是 `!image_parts.is_empty()`，
+/// 即 content 的 **JSON 类型**由「装配这一刻磁盘上文件还在不在」决定 ——
+/// 文件在 → `[{type:text},{type:image_url}]` 数组；文件被 `sweep_tmp` 回收 → 纯字符串。
+/// 同一 seq 的消息在两次请求间 JSON 类型都变了，该点之后的前缀必然 100% 分叉。
+///
+/// 现在的契约：`had_image_att`（只要附件里有 `is_image:true` 就为真，**不看是否可读**）
+/// 为真则恒为数组，读失败只是把该槽位退化成占位 text part，绝不改变 content 的 JSON 类型，
+/// 也绝不改变 parts 的排列顺序（`[主text, ...真图, ...占位]`，真图与占位各自内部保持原顺序）。
+///
+/// 参数 `allow_image`：仅「本轮活跃 + 主模型具备视觉」时为真。为假时**保持旧的字符串形态**——
+/// 那是跨轮次的历史图片不再重发的既定语义（纯文本模型/历史轮次不吃 image_url），
+/// 与本次事故路径（同一活跃轮次内文件被回收导致的形态翻转）无关，不做改动以免影响发图流程与协议兼容性。
+///
+/// 返回 `(content, est_delta)`：真图按 1000 token 估、占位按 20 token 估。
+pub fn build_tool_content<F>(
+    text: &str,
+    atts: Option<&Vec<Attachment>>,
+    allow_image: bool,
+    read: F,
+) -> (Value, usize)
+where
+    F: Fn(&str) -> Result<Vec<u8>, std::io::Error>,
+{
+    if !allow_image {
+        return (Value::String(text.to_string()), 0);
+    }
+
+    let mut had_image_att = false;
+    let mut image_parts: Vec<Value> = Vec::new();
+    let mut placeholder_parts: Vec<Value> = Vec::new();
+    let mut est_delta = 0usize;
+
+    if let Some(att_list) = atts {
+        for att in att_list {
+            if !att.is_image {
+                continue;
+            }
+            // ★ 关键：先置标志，再尝试读盘 —— 标志绝不受「文件是否还在」影响
+            had_image_att = true;
+            match read(&att.path) {
+                Ok(bytes) => {
+                    use base64::Engine;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    let fallback = (!att.mime_type.is_empty()).then_some(att.mime_type.as_str());
+                    let mime = crate::models::resolve_image_mime(&bytes, fallback);
+                    let data_url = format!("data:{};base64,{}", mime, b64);
+                    image_parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": data_url
+                        }
+                    }));
+                    est_delta += 1000;
+                }
+                Err(_) => {
+                    // 不再静默跳过：占位 part 让该槽位有稳定的文本对应物
+                    placeholder_parts.push(json!({
+                        "type": "text",
+                        "text": TOOL_IMAGE_EXPIRED_PLACEHOLDER
+                    }));
+                    est_delta += 20;
+                }
+            }
+        }
+    }
+
+    if !had_image_att {
+        return (Value::String(text.to_string()), est_delta);
+    }
+
+    // 顺序固定：主 text → 真图 → 占位，不因文件状态改变顺序
+    let mut parts = vec![json!({"type": "text", "text": text})];
+    parts.extend(image_parts);
+    parts.extend(placeholder_parts);
+    (Value::Array(parts), est_delta)
+}
+
 /// 组装不可变执行上下文流 (Layer 1 ~ Layer 4)
 /// 
 /// 遵循不可变前缀范式：
@@ -220,39 +303,18 @@ pub fn assemble_execution_context_with_vision(
                                 // ★ 核心准则：保持工具结果不可变！彻底废除 is_historical_turn 事后篡改逻辑 ★
                                 // 工具输出在入库时已由 normalizer 规整，此处直接稳定消费，保护全前缀 KV Cache
                                 est += estimate_tokens(&text);
-                                let mut image_parts: Vec<Value> = Vec::new();
 
                                 let is_active_turn = m.seq >= last_user_seq;
-                                if is_active_turn && main_has_vision {
-                                    if let Some(ref att_list) = atts {
-                                        for att in att_list {
-                                            if att.is_image {
-                                                if let Ok(bytes) = read_image_for_inject(&att.path) {
-                                                    use base64::Engine;
-                                                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                                                    let fallback = (!att.mime_type.is_empty()).then_some(att.mime_type.as_str());
-                                                    let mime = crate::models::resolve_image_mime(&bytes, fallback);
-                                                    let data_url = format!("data:{};base64,{}", mime, b64);
-                                                    image_parts.push(json!({
-                                                        "type": "image_url",
-                                                        "image_url": {
-                                                            "url": data_url
-                                                        }
-                                                    }));
-                                                    est += 1000;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if !image_parts.is_empty() {
-                                    let mut parts = vec![json!({"type": "text", "text": text})];
-                                    parts.extend(image_parts);
-                                    out.push(json!({"role": "tool", "tool_call_id": id, "content": parts}));
-                                } else {
-                                    out.push(json!({"role": "tool", "tool_call_id": id, "content": text}));
-                                }
+                                // ★ 形态稳定化（P0-1）：content 的 JSON 形态只由「有没有图片附件」决定，
+                                // 绝不由「此刻磁盘上文件还在不在」决定。详见 build_tool_content 的注释。
+                                let (content_val, delta) = build_tool_content(
+                                    &text,
+                                    atts.as_ref(),
+                                    is_active_turn && main_has_vision,
+                                    read_image_for_inject,
+                                );
+                                est += delta;
+                                out.push(json!({"role": "tool", "tool_call_id": id, "content": content_val}));
                             }
                         }
                     }
@@ -727,6 +789,197 @@ mod tests {
         assert!(content_str.contains("recognize_image"));
         assert!(content_str.contains("screenshot.png"));
         assert!(!content_str.contains("data:image/"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    // ───────── 形态稳定化（P0-1）：tool 消息 content 的 JSON 形态不随文件存亡翻转 ─────────
+
+    fn att_of(path: &str, is_image: bool) -> Attachment {
+        Attachment {
+            id: "att_x".into(),
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            size: 8,
+            path: path.into(),
+            is_image,
+        }
+    }
+
+    const FAKE_PNG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    #[test]
+    fn tool_content_is_array_when_image_file_missing() {
+        // 文件不存在（模拟被 sweep_tmp 回收）
+        let atts = vec![att_of("X:/definitely/not/exists/shot.png", true)];
+        let (content, delta) = build_tool_content("截图完成", Some(&atts), true, |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+        });
+        assert!(
+            content.is_array(),
+            "文件缺失时 content 仍必须是数组，否则同一 seq 的 JSON 类型会翻转"
+        );
+        assert_eq!(delta, 20, "占位 part 按 20 token 估算");
+    }
+
+    #[test]
+    fn tool_content_placeholder_part_present_when_file_missing() {
+        let atts = vec![att_of("X:/gone/shot.png", true)];
+        let (content, _) = build_tool_content("截图完成", Some(&atts), true, |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+        });
+        let parts = content.as_array().unwrap();
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["text"], "截图完成", "主 text 必须在首位");
+        assert_eq!(parts[1]["type"], "text");
+        assert!(
+            parts[1]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("[图片已过期"),
+            "应含占位文案，实际: {}",
+            parts[1]["text"]
+        );
+        // 缺失时绝不出现 image_url
+        assert!(!parts.iter().any(|p| p["type"] == "image_url"));
+    }
+
+    #[test]
+    fn tool_content_has_image_url_when_file_exists() {
+        let atts = vec![att_of("C:/tmp/shot.png", true)];
+        let (content, delta) = build_tool_content("截图完成", Some(&atts), true, |_| {
+            Ok(FAKE_PNG.to_vec())
+        });
+        let parts = content.as_array().unwrap();
+        assert_eq!(parts[0]["text"], "截图完成");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(parts[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert_eq!(delta, 1000, "真图按 1000 token 估算");
+    }
+
+    #[test]
+    fn tool_content_stays_string_without_image_attachments() {
+        // 无附件
+        let (c1, d1) = build_tool_content("普通工具输出", None, true, |_| unreachable!());
+        assert!(c1.is_string(), "无附件时必须保持字符串形态（不破坏普通消息）");
+        assert_eq!(d1, 0);
+
+        // 只有非图片附件
+        let atts = vec![att_of("C:/tmp/a.txt", false)];
+        let (c2, d2) = build_tool_content("普通工具输出", Some(&atts), true, |_| unreachable!());
+        assert!(c2.is_string(), "非图片附件同样保持字符串形态");
+        assert_eq!(d2, 0);
+    }
+
+    /// ★ 核心契约：同一条消息，文件在 / 不在两种情况下 content **都是数组**。
+    #[test]
+    fn tool_content_json_type_is_stable_across_file_lifecycle() {
+        let atts = vec![att_of("C:/tmp/shot.png", true)];
+        let (when_present, _) = build_tool_content("截图完成", Some(&atts), true, |_| {
+            Ok(FAKE_PNG.to_vec())
+        });
+        let (when_gone, _) = build_tool_content("截图完成", Some(&atts), true, |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+        });
+        assert!(when_present.is_array());
+        assert!(when_gone.is_array());
+        assert_eq!(
+            when_present.as_array().unwrap().len(),
+            when_gone.as_array().unwrap().len(),
+            "parts 数量也必须一致（槽位稳定，只是退化内容不同）"
+        );
+        // 槽位稳定：数量一致、首位恒为 text（内容退化只发生在单个槽位内部，
+        // JSON 类型与数组长度不变 —— 这才是前缀缓存能命中的字节级前提）
+        let types_head = |v: &Value| -> String {
+            v.as_array().unwrap()[0]["type"].as_str().unwrap_or("?").to_string()
+        };
+        assert_eq!(types_head(&when_present), "text");
+        assert_eq!(types_head(&when_gone), "text");
+    }
+
+    /// 端到端：真正经过 assemble 链路，验证「同一 session 内文件被删前后 content 都是数组」。
+    #[test]
+    fn assembled_tool_message_shape_survives_file_deletion() {
+        let conn = Connection::open_in_memory().unwrap();
+        store::init_schema(&conn).unwrap();
+        let s = store::create_session(&conn, "D:\\workspace", None, "形态稳定", "confirm").unwrap();
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("harness_shape_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let img = temp_dir.join("shot.png");
+        std::fs::write(&img, FAKE_PNG).unwrap();
+
+        // user 消息（使 tool 消息处于活跃轮次：m.seq >= last_user_seq）
+        let u = store::new_message(&conn, &s.id, "user", Some("截个图".into()), false).unwrap();
+        let tc = json!([{"id": "call_shot", "type": "function", "function": {"name": "desktop_screenshot", "arguments": "{}"}}]);
+        let a = store::new_message(&conn, &s.id, "assistant", None, false).unwrap();
+        store::update_message_tool_calls(&conn, &a.id, &tc, "", None).unwrap();
+
+        let atts = vec![Attachment {
+            id: "att1".into(),
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            size: FAKE_PNG.len() as u64,
+            path: img.to_string_lossy().to_string(),
+            is_image: true,
+        }];
+        let m_tool = crate::models::Message {
+            id: "t_shot".into(),
+            session_id: s.id.clone(),
+            run_id: None,
+            seq: u.seq + 2,
+            role: "tool".into(),
+            content: Some("已保存截图".into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: Some("call_shot".into()),
+            queued: false,
+            usage: None,
+            created_at: "2026-01-01T00:00:03Z".into(),
+            tool_events: vec![],
+            duration_ms: None,
+            turn_duration_ms: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            cached_tokens: None,
+            is_estimated: None,
+            attachments: Some(atts),
+            reverted_at: None,
+            runtime_anchor: None,
+        };
+        store::insert_message(&conn, &m_tool).unwrap();
+
+        let find_tool = |msgs: &Vec<Value>| -> Value {
+            msgs.iter()
+                .find(|m| m.get("tool_call_id").and_then(|v| v.as_str()) == Some("call_shot"))
+                .cloned()
+                .unwrap()
+        };
+
+        // ① 文件在 → 数组且含 image_url
+        let (m1, _, _) = assemble_execution_context_with_vision(&conn, &s.id, "sys", 128000, true);
+        let t1 = find_tool(&m1.unwrap());
+        assert!(t1["content"].is_array(), "文件在时 content 必须是数组");
+        assert_eq!(t1["content"][1]["type"], "image_url");
+
+        // ② 文件被回收 → 仍必须是数组（形态不翻转），且第 2 槽位退化为占位 text
+        std::fs::remove_file(&img).unwrap();
+        let (m2, _, _) = assemble_execution_context_with_vision(&conn, &s.id, "sys", 128000, true);
+        let t2 = find_tool(&m2.unwrap());
+        assert!(
+            t2["content"].is_array(),
+            "文件被回收后 content 必须仍是数组 —— 这是本次事故的核心契约"
+        );
+        assert_eq!(t2["content"][0]["type"], "text");
+        assert!(t2["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[图片已过期"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

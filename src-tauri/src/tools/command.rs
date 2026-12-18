@@ -50,6 +50,50 @@ pub fn kill_process_tree(pid: u32) {
     }
 }
 
+/// 探测指定 PID 的进程是否仍存活（仅用于**诊断与兜底收敛**，绝不用于杀进程）。
+///
+/// 语义说明（Windows）：
+/// - `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` 成功 → 句柄存在，说明进程仍在（或处于信号态僵尸）；
+///   进一步用 `GetExitCodeProcess` 区分 `STILL_ACTIVE(259)` 与真实退出码，避免「进程已退出但句柄仍可打开」
+///   的错觉（Windows 上进程对象在被所有人关闭句柄且无子进程引用前会短暂残留）。
+/// - `OpenProcess` 失败 → 取 `GetLastError`：`ERROR_INVALID_PARAMETER(87)` 表示 PID 不存在，
+///   属于「确定已消失」；其它错误（如 `ERROR_ACCESS_DENIED(5)`）**不能**判定消失（可能只是权限不足），
+///   一律保守返回 true，宁可让调用方继续按既有逻辑等待，也绝不误报「进程已退出」。
+pub fn is_process_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut std::ffi::c_void;
+            fn GetExitCodeProcess(hProcess: *mut std::ffi::c_void, lpExitCode: *mut u32) -> i32;
+            fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+            fn GetLastError() -> u32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                // 87 = PID 不存在（确定已消失）；其它错误保守视为「仍存活」
+                return GetLastError() != ERROR_INVALID_PARAMETER;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code);
+            let _ = CloseHandle(h);
+            if ok == 0 {
+                // 查询失败：无法确认，保守视为存活
+                return true;
+            }
+            code == STILL_ACTIVE
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+}
+
 /// 将子进程挂载到系统级 Job Object，确保主进程意外退出或崩溃时内核级联强杀孤儿进程
 #[cfg(windows)]
 pub fn assign_pid_to_job(pid: u32) {
@@ -255,10 +299,27 @@ pub(crate) async fn run_command(
     // 关键约束（本方案的核心）：**返回值只由作业终态/等待预算决定**，
     // 绝不因为"有新输出"或"行通道关闭"而提前返回。
     // spawn_job 已保证「终态信号发出时输出必已完整」，所以拿到终态后读取快照必然完整。
+    //
+    // 【本次修复 · line_rx 关闭后的忙自旋】
+    // `mpsc::UnboundedReceiver::recv()` 在**所有 sender 都被 drop 之后**会立刻返回
+    // `Ready(None)`；旧代码的 `if let Some(line) = maybe_line { ... }` 什么都不做、
+    // 也不退出循环，于是 select! 每轮都会抢到这个「立即就绪」的分支，
+    // 形成 100% CPU 的空转（直到 deadline 到期），期间完全没有机会真正阻塞等待。
+    // 修法：通道一旦关闭就把该分支从 select! 中彻底摘除（`lines_closed` 标志），
+    // 此后只剩「等终态」一个分支，语义也更清晰。
+    //
+    // 【本次修复 · PID 兜底结论不能被丢弃】
+    // `wait_until_terminal` 可能在「进程已消失、但终态尚未广播」时主动收敛
+    // （`resolved_by_pid_probe = true`）。这个结论**只存在于返回值里**，
+    // 不会写回 status 通道（终态广播只发生在 spawn_job 的监控任务）。
+    // 因此本循环必须显式接住它并 break —— 否则 `job.status()` 仍是 Running，
+    // 循环会继续傻等到 deadline，run_command 路径就等于白等一整段预算。
+    let mut probe_resolved = false;
     let final_status: super::command_job::JobStatus = if explicit_background {
         job.status()
     } else {
         let deadline = tokio::time::Instant::now() + wait_budget;
+        let mut lines_closed = false;
         loop {
             // 终态优先判定：一旦终态成立，立即收敛
             let st = job.status();
@@ -267,17 +328,35 @@ pub(crate) async fn run_command(
             }
             if tokio::time::Instant::now() >= deadline {
                 // 预算耗尽：交给 wait_until_terminal 生成统一的 TimedOut 语义
-                break job.wait_until_terminal(Duration::from_millis(0)).await.status;
+                let out = job.wait_until_terminal(Duration::from_millis(0)).await;
+                probe_resolved = out.resolved_by_pid_probe;
+                break out.status;
             }
-            tokio::select! {
-                // 有新行 → 转发给前端后继续等（不返回）
-                maybe_line = line_rx.recv() => {
-                    if let Some(line) = maybe_line {
-                        on_partial(&line);
+            if lines_closed {
+                // 行通道已关闭：不再参与 select!，只等终态（真正阻塞，不空转）
+                let out = job.wait_until_terminal(Duration::from_millis(200)).await;
+                if out.resolved_by_pid_probe {
+                    probe_resolved = true;
+                    break out.status;
+                }
+            } else {
+                tokio::select! {
+                    // 有新行 → 转发给前端后继续等（不返回）
+                    maybe_line = line_rx.recv() => {
+                        match maybe_line {
+                            Some(line) => on_partial(&line),
+                            // sender 全部 drop：标记关闭并退出该分支，杜绝忙自旋
+                            None => lines_closed = true,
+                        }
+                    }
+                    // 终态到达 → 立即收敛
+                    out = job.wait_until_terminal(Duration::from_millis(200)) => {
+                        if out.resolved_by_pid_probe {
+                            probe_resolved = true;
+                            break out.status;
+                        }
                     }
                 }
-                // 终态到达 → 立即收敛
-                _ = job.wait_until_terminal(Duration::from_millis(200)) => continue,
             }
         }
     };
@@ -293,25 +372,34 @@ pub(crate) async fn run_command(
 
     // 关键：此处读取输出发生在「终态之后」（串行不变式保证其完整）
     let output = job.output_snapshot();
+    // 诊断尾注：如实告知「输出可能被截断 / 管道滞留」，正常情况为空串
+    let diag_note = super::command_job::diagnostic_note(&job, probe_resolved);
     match final_status {
+        super::command_job::JobStatus::Exited(_) if probe_resolved => {
+            // PID 兜底收敛：进程已确认退出，但退出码未知（管道滞留，见诊断尾注）
+            Ok(truncate_result(&format!(
+                "{output}\n[进程已确认退出，退出码未知]\
+（其派生的孙进程仍持有输出管道，输出可能不完整）{diag_note}"
+            )))
+        }
         super::command_job::JobStatus::Exited(code) => {
-            Ok(truncate_result(&format!("{output}\n[exit code: {code}]")))
+            Ok(truncate_result(&format!("{output}\n[exit code: {code}]{diag_note}")))
         }
         super::command_job::JobStatus::Killed => {
-            Err(format!("{output}\n[控制台进程已由用户手动关闭]"))
+            Err(format!("{output}\n[控制台进程已由用户手动关闭]{diag_note}"))
         }
         super::command_job::JobStatus::TimedOut => {
             // 等待预算耗尽：作业仍在后台存活（未被杀），如实告知并给出续等指引
             let tail = super::command_job::tail_lines(&output, 40);
-            Ok(super::command_job::background_hint(&job, &tail))
+            Ok(format!("{}{diag_note}", super::command_job::background_hint(&job, &tail)))
         }
         super::command_job::JobStatus::SpawnFailed => {
-            Err(format!("{output}\n[命令启动失败]"))
+            Err(format!("{output}\n[命令启动失败]{diag_note}"))
         }
         super::command_job::JobStatus::Running => {
             // 池式等待未在预算内结束 / 显式后台：作业存活，返回句柄与续取指引
             let tail = super::command_job::tail_lines(&output, 40);
-            Ok(super::command_job::background_hint(&job, &tail))
+            Ok(format!("{}{diag_note}", super::command_job::background_hint(&job, &tail)))
         }
     }
 }
@@ -372,6 +460,15 @@ pub(crate) async fn wait_command(args: &Value, ctx: &ToolCtx) -> Result<String, 
         ));
     } else {
         match status {
+            super::command_job::JobStatus::Exited(_)
+                if outcome.resolved_by_pid_probe =>
+            {
+                // 兜底收敛：进程确已消失，但输出管道被孙进程持有、EOF 未到达
+                body.push_str(
+                    "\n[作业已结束] 进程已确认退出，无需再等待。\
+（未收到正常退出码：其派生的孙进程仍持有输出管道，见下方完整性提示。）",
+                );
+            }
             super::command_job::JobStatus::Exited(code) => {
                 body.push_str(&format!("\n[exit code: {code}]\n[作业已结束] 无需再等待。"));
             }
@@ -386,6 +483,10 @@ pub(crate) async fn wait_command(args: &Value, ctx: &ToolCtx) -> Result<String, 
             }
         }
     }
+    body.push_str(&super::command_job::diagnostic_note(
+        &job,
+        outcome.resolved_by_pid_probe,
+    ));
     Ok(truncate_result(&body))
 }
 

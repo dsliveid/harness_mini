@@ -92,8 +92,9 @@ pub async fn start_server(
 async fn health_handler(State(app): State<AppHandle>) -> Json<Value> {
     let state = app.state::<crate::AppState>();
     let pid = std::process::id();
-    let db = state.db.lock();
-    let runs = crate::store::all_running_runs(&db).unwrap_or_default();
+    // 与 commands::list_running_sessions 共用单点真源（进程内 handles 表）。
+    // 原实现查 catalog 的 runs 表，但 runs 行写在会话专属分库，跨库查询恒为空。
+    let runs = state.running_sessions();
     Json(json!({
         "status": "ok",
         "pid": pid,
