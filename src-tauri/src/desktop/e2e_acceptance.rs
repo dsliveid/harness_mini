@@ -2746,9 +2746,11 @@ async fn it_a11y_token_vscode() {
     );
 
     // ── A-04：token 消耗对比（同一任务、同一 max_elements） ──
-    let tl_req = json!({ "session_key": key, "max_elements": 80 });
+    // 注：本轮 use_ui_tree 默认改为 false（元素树归 desktop_snapshot），所以「只给结构」
+    // 必须显式传 use_ui_tree:true；空参数会被参数校验拒绝，不能用来做体积对比。
+    let tl_req = json!({ "session_key": key, "max_elements": 80, "use_ui_tree": true });
     let tl_raw = api::desktop_screenshot(&tl_req, &c).await.unwrap_or_default();
-    let ti_req = json!({ "session_key": key, "max_elements": 80, "include_image": true });
+    let ti_req = json!({ "session_key": key, "max_elements": 80, "include_image": true, "use_ui_tree": true });
     let ti_raw = api::desktop_screenshot(&ti_req, &c).await.unwrap_or_default();
     let tl_bytes = tl_raw.len();
     let ti_bytes = ti_raw.len();
@@ -2799,6 +2801,8 @@ async fn it_a11y_token_vscode() {
     );
 
     // ── A-10：参数组合校验（必须报错，不得返回空 ok:true） ──
+    // 注：本轮默认值已反转为 use_ui_tree:false，故「不传任何参数」= 两者都 false → 必须 Err；
+    // 「真正的最小合法调用」是只传 include_image:true（只给画面）。
     let bad1 = api::desktop_screenshot(
         &json!({ "session_key": key, "use_ui_tree": false, "include_image": false }),
         &c,
@@ -2809,28 +2813,36 @@ async fn it_a11y_token_vscode() {
         &c,
     )
     .await;
-    let good = api::desktop_screenshot(&json!({ "session_key": key }), &c).await;
+    let bad3 = api::desktop_screenshot(&json!({ "session_key": key }), &c).await;
+    let good = api::desktop_screenshot(&json!({ "session_key": key, "include_image": true }), &c).await;
     let e1 = bad1.as_ref().err().cloned().unwrap_or_default();
     let e2 = bad2.as_ref().err().cloned().unwrap_or_default();
+    let e3 = bad3.as_ref().err().cloned().unwrap_or_default();
     let good_ok = good
         .as_ref()
         .ok()
         .map(|s| parse(s).get("ok") == Some(&json!(true)))
         .unwrap_or(false);
-    let a10_pass = bad1.is_err() && !e1.is_empty() && bad2.is_err() && !e2.is_empty() && good_ok;
+    let a10_pass =
+        bad1.is_err() && !e1.is_empty() && bad2.is_err() && !e2.is_empty() && bad3.is_err() && good_ok;
     rec.put(
         "A-10",
         if a10_pass { "PASS" } else { "FAIL" },
         json!({
-            "criterion": "use_ui_tree:false + include_image:false 必须 Err；save:true + include_image:false 必须 Err；默认参数必须 ok",
+            "criterion": "use_ui_tree:false + include_image:false 必须 Err；save:true + include_image:false 必须 Err；\
+                          不传任何参数（新默认 = 两者都 false）必须 Err 且文案提到 desktop_snapshot；\
+                          只传 include_image:true（最小合法调用）必须 ok 且不含元素树",
             "case_usetree_false_image_false": { "is_err": bad1.is_err(), "is_error_json": e1 },
             "case_save_true_image_false": { "is_err": bad2.is_err(), "is_error_json": e2 },
-            "case_default_ok": good_ok,
+            "case_no_args_default": { "is_err": bad3.is_err(), "is_error_json": e3 },
+            "no_args_error_mentions_snapshot": e3.contains("desktop_snapshot"),
+            "case_minimal_image_only_ok": good_ok,
             "default_response_digest": good.as_ref().ok().map(|s| {
                 let v = parse(s);
                 json!({
                     "ok": v.get("ok"),
                     "uia_elements_count": v.pointer("/data/uia_elements/count"),
+                    "text_tree_included": v.pointer("/data/policy/text_tree_included"),
                     "image_included": v.pointer("/data/image/included"),
                     "policy": v.pointer("/data/policy"),
                 })

@@ -1055,24 +1055,39 @@ struct ScreenshotPlan {
 
 /// 解析并**校验**截图参数组合（纯函数，可单测）。
 ///
-/// 三元语义（`use_ui_tree` / `include_image` / `save`）：
-/// - **只给结构（默认）**：`{ }` → `use_ui_tree=true, include_image=false, save=false`。
-///   零抓帧零编码，token 最省。
-/// - **给结构 + 画面（落盘）**：`{ include_image:true }` → `save` **自动为 true**。
+/// ## 职责分离（本轮改动的核心理由，实测依据不是推测）
+/// 会话 1912c78e 实测：`desktop_screenshot` 12 次 / 71,240 字符（**37.3%**）、
+/// `desktop_snapshot` 11 次 / 58,263 字符（**30.5%**），两者合计 **67.8%** 的上下文
+/// 都花在「同一份元素树被取了两遍」上。根因是旧默认 `use_ui_tree=true`：
+/// 12 次 screenshot 里有 **11 次显式传了 `include_image:true`** —— 模型真正要的是**画面**，
+/// 却被默认值强行拖回一大坨元素树（单次 4,586~8,842 字符），它只好反复调小
+/// `max_elements`（10 种不同取值）来压体积。
+/// 因此默认值反转为 **`use_ui_tree=false`**：
+/// - 看**结构** → `desktop_snapshot`（元素树唯一权威来源，也是 label 的颁发者）；
+/// - 看**画面** → `desktop_screenshot` + `include_image:true`（落盘 + `saved_path`）；
+/// - 确实要「画面 + 结构」一次性拿 → 显式传 `use_ui_tree:true`。
+///
+/// ## 三元语义（`use_ui_tree` / `include_image` / `save`）
+/// - **只要画面（默认路径）**：`{ include_image:true }` → `use_ui_tree=false, save=true`。
 ///   工具面**不再返回 base64**（那一串 65,499 字符的 base64 被当普通文本塞进上下文，
 ///   实测把单会话 prompt 从 8,775 顶到 618,216）；改为落盘并返回 `saved_path` +
 ///   `view_hint`（指引模型用 `recognize_image(path=...)` 走多模态通道看图，
 ///   单图约 671 token，而 base64 折合 43,900 token，差 65 倍）。
-/// - **只要画面、不要结构**：`{ use_ui_tree:false, include_image:true }`。
+/// - **只要结构**：`{ use_ui_tree:true }` → 零抓帧零编码；
+///   但更省的做法是直接用 `desktop_snapshot`（同一份树，语义更明确）。
+/// - **两者都要**：`{ use_ui_tree:true, include_image:true }`。
 ///
-/// 硬校验（每条都对应一个「返回体什么都没有 / 模型拿不到东西」的陷阱）：
-/// 1. `use_ui_tree:false` 且 `include_image:false` → 无任何有效返回，必须报错；
+/// ## 硬校验（每条都对应一个「返回体什么都没有 / 模型拿不到东西」的陷阱）
+/// 1. `use_ui_tree:false` 且 `include_image:false` → 无任何有效返回，必须报错。
+///    ⚠️ 这正是**不传任何参数**时的组合，所以「空调用」现在会被明确拒绝，
+///    而不是返回 `ok:true` + 空体；
 /// 2. `save:false` 显式传入且 `include_image:true` → 报错：`include_image:true` 隐含落盘，
 ///    否则模型拿不到路径也就无从看图；只想看结构就别传 `include_image`；
 /// 3. `save:true` 但 `include_image:false` → 没有图可落盘，必须报错（不能静默忽略）。
 fn plan_screenshot(args: &Value) -> Result<ScreenshotPlan, String> {
-    // 默认值：**默认不给图**（见模块文档的 token 依据）
-    let use_ui_tree = arg_bool(args, &["use_ui_tree", "useUiTree", "ui_tree"]).unwrap_or(true);
+    // 默认值：**默认不给元素树**。元素树归 desktop_snapshot（唯一权威来源），
+    // 见上方「职责分离」的 67.8% 实测依据。
+    let use_ui_tree = arg_bool(args, &["use_ui_tree", "useUiTree", "ui_tree"]).unwrap_or(false);
     let include_image = arg_bool(args, &["include_image", "includeImage"]).unwrap_or(false);
     let region = parse_region(args)?;
     let max_elements = arg_i64(args, &["max_elements", "maxElements", "limit"])
@@ -1084,9 +1099,11 @@ fn plan_screenshot(args: &Value) -> Result<ScreenshotPlan, String> {
 
     if !use_ui_tree && !include_image {
         return Err(
-            "参数组合无效：use_ui_tree=false 且 include_image=false 时没有任何可返回内容。\
-             至少要打开一个 —— 只要元素树请用默认值（use_ui_tree 默认为 true）；\
-             只要画面请传 include_image:true"
+            "参数组合无效：本次调用什么都没要（use_ui_tree 与 include_image 均为 false），\
+             返回体将为空。两条出路 —— ① 要看界面结构请直接用 `desktop_snapshot`\
+             （更快，且它是元素树的唯一权威来源，label 也由它颁发）；确实要在本工具里附带\
+             元素树则显式传 use_ui_tree:true；② 要看画面请传 include_image:true\
+             （会自动落盘并返回 image.saved_path）。两者都要则两个都传 true"
                 .to_string(),
         );
     }
@@ -1542,20 +1559,28 @@ pub async fn desktop_snapshot(args: &Value, ctx: &ToolCtx) -> Result<String, Str
 
 // ───────────────────────── 4. desktop_screenshot ─────────────────────────
 
-/// `desktop_screenshot`：**token 分级**的结构/画面查看入口（只读）。
+/// `desktop_screenshot`：**看画面**的入口（只读）。默认只给画面，不给元素树。
 ///
-/// ## 为什么默认不给图（这一条决定了本工具的全部默认值）
-/// 一帧 1080p 截图的 PNG base64 通常 **150KB~1MB**，折算成 token 是 **数万到数十万**；
-/// 而同一界面的 UIA 文本元素树（80 条）只有 **3~5K token**。历史实测中，
-/// 「每次交互都强制附图」使单步桌面任务成本高出 10 倍以上，而绝大多数判断
-/// （「哪个按钮可点」「界面现在在哪个页签」）用元素树完全够用。
-/// 因此：
-/// - `include_image` 默认 **false** —— 默认只返回文本元素树；
-/// - `include_image:false` 时**根本不抓帧**（不是抓了再丢），省掉 PrintWindow 与 PNG 编码；
-/// - 需要视觉上下文（判断布局外观、颜色、渲染异常）时才显式传 `include_image:true`，
-///   此时**抓帧但不返回 base64**：落盘（隐含 save=true，按会话分目录）+ 返回
-///   `image.saved_path` / `image.view_hint`，模型要看画面时走 `recognize_image(path=...)`
-///   的多模态通道（单图约 671 token；base64 折合约 43,900 token，差 65 倍）。
+/// ## 职责分离（本轮默认值反转的依据）
+/// - `desktop_snapshot` = **看结构**（元素树唯一权威来源，label 也由它颁发）；
+/// - `desktop_screenshot` = **看画面**（默认只给 `image.saved_path` + 门禁统计）；
+/// - 需要「画面 + 结构」一次拿全时，**显式**传 `use_ui_tree:true`。
+///
+/// 为什么必须分开：会话 1912c78e 实测 `desktop_screenshot` 占 37.3%、`desktop_snapshot`
+/// 占 30.5%（合计 **67.8%**），因为旧默认 `use_ui_tree=true` 让每次截图都额外拖回
+/// 4,586~8,842 字符的元素树，与 snapshot 完全重复（12 次截图里 11 次显式要了图，
+/// 却每次白拿一份树）。故 `use_ui_tree` 默认改为 **false**。
+///
+/// ## 为什么默认不返回 base64（这一条决定了落盘策略）
+/// 一帧 1080p 截图的 PNG base64 通常 **150KB~1MB**，折算成 token 是 **数万到数十万**。
+/// 因此 `include_image:true` 时**抓帧但不返回 base64**：落盘（隐含 save=true，按会话分目录）
+/// + 返回 `image.saved_path` / `image.view_hint`，模型要看画面时走
+/// `recognize_image(path=...)` 的多模态通道（单图约 671 token；base64 折合约 43,900 token，
+/// 差 65 倍）。`include_image:false` 时**根本不抓帧**（不是抓了再丢），省掉 PrintWindow 与 PNG 编码。
+///
+/// ## 空调用会被拒绝
+/// 不传任何参数 = `use_ui_tree:false && include_image:false` → 明确报错（并给出
+/// 「结构走 desktop_snapshot / 画面走 include_image:true」两条出路），不会返回 ok:true + 空体。
 ///
 /// ## 形态改造的事故依据（会话 d2306dc9，实测不是推测）
 /// 旧实现 `include_image:true` 返回 `data_url` 的 base64 字符串，每次 65,499 字符，
@@ -1728,9 +1753,9 @@ pub async fn desktop_screenshot(args: &Value, ctx: &ToolCtx) -> Result<String, S
     // ── 2) 图像（仅 include_image:true 时才抓帧 + 编码） ──
     let mut image_meta = json!({
         "included": false,
-        "reason": "默认只返回文本元素树以节省 token（一帧 1080p 截图折合数万 token；\
-                  80 条元素树仅 3~5K token）。需要视觉上下文时传 include_image:true —— \
-                  会抓帧并落盘，返回 saved_path 与 view_hint（不含 base64）",
+        "reason": "本次未抓帧（include_image 为 false，默认值）。要看画面请传 include_image:true —— \
+                  会抓帧并落盘，返回 image.saved_path 与 view_hint（不含 base64，避免撑爆上下文）；\
+                  要看界面结构请直接用 desktop_snapshot（元素树唯一权威来源）",
     });
     let mut data = json!({
         "captured_at": now_ms(),
@@ -1748,8 +1773,10 @@ pub async fn desktop_screenshot(args: &Value, ctx: &ToolCtx) -> Result<String, S
             "reason": if plan.include_image {
                 "显式传了 include_image:true：本次抓帧并**落盘**（隐含 save=true），\
                  返回 image.saved_path + view_hint 供 recognize_image 看图；不返回 base64"
+            } else if plan.use_ui_tree {
+                "只枚举了元素树、未抓帧（include_image 默认 false）；默认行为请用 desktop_snapshot"
             } else {
-                "默认只返回文本元素树以节省 token"
+                "既未抓帧也未枚举元素树（两者都是默认 false），本组合本应被参数校验拦截"
             },
         },
         "uia_elements": uia_meta,
@@ -1972,7 +1999,7 @@ fn now_ms() -> u64 {
 
 /// `desktop_batch`：**唯一的操作入口**，按顺序执行 steps。
 ///
-/// 支持的 op：`click` / `type` / `press_key` / `screenshot` / `wait`。
+/// 支持的 op：`click` / `scroll` / `type` / `press_key` / `screenshot` / `wait`。
 pub async fn desktop_batch(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
     const TOOL: &str = "desktop_batch";
     let session = require_session(TOOL, args, ctx)?;
@@ -2106,10 +2133,43 @@ pub async fn desktop_batch(args: &Value, ctx: &ToolCtx) -> Result<String, String
                 tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                 item["waited_ms"] = json!(ms);
             }
+            "scroll" => {
+                // direction 必填：滚轮是一维输入，没有「默认方向」可言
+                let raw_dir = step
+                    .get("direction")
+                    .or_else(|| step.get("dir"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let Some(direction) = parse_scroll_direction(raw_dir) else {
+                    item["error"] = json!(format!(
+                        "scroll 需要 `direction`，合法取值：up / down / left / right\
+                         （收到 `{raw_dir}`）。可选 `amount`: line / page（默认 page）、\
+                         `times`: 1..=10（默认 line=3、page=1）"
+                    ));
+                    any_error = true;
+                    results.push(item);
+                    if stop_on_error(args) {
+                        break;
+                    }
+                    continue;
+                };
+                let amount = normalize_scroll_amount(
+                    step.get("amount").and_then(|v| v.as_str()),
+                );
+                let times = clamp_scroll_times(
+                    arg_i64(step, &["times", "count", "n"]).map(|v| v.clamp(0, 100) as u32),
+                    amount,
+                );
+                match do_scroll(&session, direction, amount, times) {
+                    Ok(v) => item["scroll"] = v,
+                    Err(e) => {
+                        item["error"] = json!(e);
+                        any_error = true;
+                    }
+                }
+            }
             other => {
-                item["error"] = json!(format!(
-                    "不支持的 op: \"{other}\"。本期支持：click / type / press_key / screenshot / wait"
-                ));
+                item["error"] = json!(unsupported_op_message(other));
                 any_error = true;
             }
         }
@@ -2164,6 +2224,9 @@ pub const BATCH_NOTE_FULL: &str = "click 的 effective=true 只代表**画面变
      no_visual_change=控件存在且可用但像素未变、widget_disabled=控件存在但被禁用、\
      outside_client_area=控件在注入靶点客户区之外（标题栏/边框按钮，改用 desktop_close）、\
      no_widget_at_point=该点位确实无控件（正常信息，不是注入失败）。每档 `hint` 都给了下一步动作。\
+     scroll 步骤同理：verdict=changed 表示画面确实滚动、at_boundary=已到顶/底（画面本就不该变，不是失败）、\
+     no_visual_change=消息已发但无变化也无边界证据（先 snapshot 核对；amount 换 page 或换锚点）。\
+     scroll 的 direction 必填（up/down/left/right），amount 可选 line/page（默认 page）、times 1..=10。\
      优先用 click.label（来自 desktop_snapshot，30s 内有效）而不是 x/y 目测坐标；\
      label 会先做 stale 校验（年龄/根窗句柄/靶点句柄/根窗矩形），失败时必须重新 snapshot。\
      ⚠️ label 不是稳定 ID：**desktop_screenshot 带 region 返回的 label 不能直接用于 click**\
@@ -2179,10 +2242,11 @@ pub const BATCH_NOTE_FULL: &str = "click 的 effective=true 只代表**画面变
 pub fn batch_note_signature(results: &[Value]) -> String {
     let mut verdicts: Vec<String> = Vec::new();
     for item in results {
-        // click 结果可能直接挂item，也可能是 label 路径的嵌套结构，两处都取。
+        // click / scroll 结果可能直接挂 item，也可能是 label 路径的嵌套结构，三处都取。
         let v = item
             .get("click")
             .and_then(|c| c.get("verdict"))
+            .or_else(|| item.get("scroll").and_then(|c| c.get("verdict")))
             .or_else(|| item.get("verdict"))
             .and_then(|v| v.as_str());
         if let Some(v) = v {
@@ -2365,6 +2429,177 @@ fn do_click_label(
     Ok(out)
 }
 
+/// 执行一次滚动（双通道：UIA `ScrollPattern` 优先，降级 `PostMessage` 滚轮）。
+///
+/// ## 为什么是双通道（不是二选一）
+/// - **UIA 通道**：`ScrollPattern` 由 provider 自己实现，能精确表达「一行/一页」，
+///   还能读回滚动百分比 —— 它是**唯一**能区分「滚到边界」与「画面恰好没变」的证据源。
+///   但只有正规控件（Win32 ListView / 浏览器文档 / 部分 Electron 组件）才有这个 Pattern。
+/// - **PostMessage 通道**：自绘框架（mygo 这类）没有 `ScrollPattern`，但它们的渲染窗口
+///   照样接收 `WM_MOUSEWHEEL`，是**唯一**可用通路。
+///
+/// 因此顺序是「能拿到 Pattern 且该方向可滚 → 走 UIA；否则降级」，
+/// **绝不因为 UIA 不可用就报错**（那会把 P0-C 想解决的长列表访问问题原样留着）。
+///
+/// ## 为什么锚点是客户区中心
+/// 滚动是**窗口级**语义（滚哪个可滚动区域取决于落点，而典型桌面窗口的整个客户区
+/// 就是那个可滚动区域）。用某个元素的 `label` 中心会让「点在一个按钮上滚动」变成
+/// 「滚到按钮所属的最近可滚动祖先」，语义更飘。中心点是最稳的选择。
+fn do_scroll(
+    session: &DesktopSession,
+    direction: &'static str,
+    amount: &'static str,
+    times: u32,
+) -> Result<Value, String> {
+    let cap = check_mouse_injectable(session)?;
+    let target = cap.inject_target.hwnd();
+    ensure_target_alive(target)?;
+
+    let is_page = amount == "page";
+    let horizontal = probe::Scrollability::is_horizontal_direction(direction);
+
+    // 锚点：注入靶点客户区中心（拿不到尺寸时退回 (0,0)，由 UIA/消息通道自行判断）
+    let (cw, ch) = target_client_size(target).unwrap_or((0, 0));
+    let (anchor_x, anchor_y) = (cw / 2, ch / 2);
+
+    let sham = session.sham_baseline()?;
+
+    // ── 1. 先探测可滚性（避免白发消息，也让「不支持」与「到边界」可区分）──
+    let scrollable = probe::probe_scrollable(target);
+
+    let mut channel: &'static str = if horizontal {
+        "post_message_hwheel"
+    } else {
+        "post_message_wheel"
+    };
+    let mut diff: Option<f64> = None;
+    let mut percent_before: (Option<f64>, Option<f64>) = (None, None);
+    let mut percent_after: (Option<f64>, Option<f64>) = (None, None);
+    let mut percent_changed: Option<bool> = None;
+    let mut degrade_note: Option<String> = None;
+    let mut used_uia = false;
+
+    // ── 2. 首选 UIA ScrollPattern ──────────────────────────────
+    if scrollable.can_scroll(direction) {
+        if let Some((h_amt, v_amt)) = probe::scroll_amounts_for(direction, is_page) {
+            // 帧基线（UIA 通道自己抓，PostMessage 通道由 inject::wheel 内部抓）
+            let before = capture::capture(target, &CaptureOpts::default())
+                .ok()
+                .map(|r| r.frame);
+
+            let mut any_ok = false;
+            for _ in 0..times {
+                match probe::scroll_via_pattern(target, h_amt, v_amt) {
+                    Some(out) => {
+                        any_ok = true;
+                        if percent_before.0.is_none() && percent_before.1.is_none() {
+                            percent_before = out.percent_before;
+                        }
+                        percent_after = out.percent_after;
+                        percent_changed =
+                            merge_percent_changed(percent_changed, out.percent_changed());
+                    }
+                    // 第一次就失败 → 说明拿不到 Pattern（探测与调用之间有竞态/控件树变了）
+                    None => break,
+                }
+            }
+
+            if any_ok {
+                used_uia = true;
+                channel = "uia_scroll_pattern";
+                if let Some(b) = before {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        inject::DEFAULT_SETTLE_AFTER_MS,
+                    ));
+                    if let Ok(r) = capture::capture(target, &CaptureOpts::default()) {
+                        diff = Some(b.diff_ratio(&r.frame));
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 3. 降级 PostMessage 滚轮 ───────────────────────────────
+    if !used_uia {
+        if scrollable.supported {
+            degrade_note = Some(format!(
+                "该控件有 ScrollPattern 但方向 `{direction}` 不可滚（vertical={} horizontal={}），已降级为 PostMessage 滚轮",
+                scrollable.vertical, scrollable.horizontal
+            ));
+        } else {
+            degrade_note = Some(
+                "该控件没有 UIA ScrollPattern（自绘/无滚动 provider），已使用 PostMessage 滚轮通道"
+                    .to_string(),
+            );
+        }
+
+        let delta = inject::wheel_delta_for(direction, is_page)
+            .ok_or_else(|| format!("内部错误：方向 `{direction}` 无法映射为滚轮 delta"))?;
+        let result = if horizontal {
+            inject::wheel_horizontal(target, anchor_x, anchor_y, delta, times)
+        } else {
+            inject::wheel(target, anchor_x, anchor_y, delta, times)
+        };
+        match result {
+            Ok(r) => {
+                channel = if horizontal {
+                    "post_message_hwheel"
+                } else {
+                    "post_message_wheel"
+                };
+                diff = r.diff;
+            }
+            Err(InjectError::NoTarget) => {
+                return Err(format!(
+                    "注入靶点句柄 0x{:X} 已失效 → 请调用 desktop_probe 重新探测",
+                    target.0 as usize
+                ))
+            }
+            Err(e) => return Err(format!("{e}")),
+        }
+    }
+
+    // ── 4. 回执判定（像素 + UIA 百分比双证据）────────────────────
+    let verdict = classify_scroll(diff, sham, percent_changed);
+    let effective = verdict == VERDICT_SCROLL_CHANGED;
+    let hint = match verdict {
+        VERDICT_SCROLL_CHANGED => "",
+        VERDICT_AT_BOUNDARY => HINT_AT_BOUNDARY,
+        _ => HINT_SCROLL_NO_VISUAL_CHANGE,
+    };
+
+    // 回执率登记：滚动的「有效」同样进入 cursor_pos_guarded 的统计
+    probe::record_inject_outcome(target, effective);
+
+    let mut out = json!({
+        "direction": direction,
+        "amount": amount,
+        "times": times,
+        "channel": channel,
+        "effective": effective,
+        "diff": diff,
+        "sham_baseline": sham,
+        "verdict": verdict,
+        "hint": hint,
+        "anchor_client_xy": { "x": anchor_x, "y": anchor_y },
+        "client_size": { "width": cw, "height": ch },
+        "target_hwnd": target.0 as usize,
+        "target_class": cap.inject_target.class(),
+        "scrollable": {
+            "supported": scrollable.supported,
+            "vertical": scrollable.vertical,
+            "horizontal": scrollable.horizontal,
+        },
+        "percent_before": { "vertical": percent_before.0, "horizontal": percent_before.1 },
+        "percent_after": { "vertical": percent_after.0, "horizontal": percent_after.1 },
+        "percent_changed": percent_changed,
+    });
+    if let (Some(note), Some(o)) = (degrade_note, out.as_object_mut()) {
+        o.insert("channel_note".to_string(), json!(note));
+    }
+    Ok(out)
+}
+
 /// 鼠标注入的前置门禁（两条点击路径共用，保证门禁不会因为多一条路径而漏检）。
 fn check_mouse_injectable(session: &DesktopSession) -> Result<Capability, String> {
     let cap = session.capability()?;
@@ -2415,6 +2650,114 @@ pub const HINT_NO_VISUAL_CHANGE: &str =
 pub const HINT_NO_WIDGET_AT_POINT: &str =
     "该点位确实没有控件（UIA 落点取证未命中任何元素）。请重新调用 desktop_snapshot 拿新的元素 \
      label，不要继续用目测坐标重试同一点。";
+
+// ───────────────── 滚动（desktop_batch scroll op）的语义常量 ─────────────────
+
+/// 「滚动确实让画面动了」。
+///
+/// 与 [`ClickVerdict::Changed`] 的字符串值**故意相同**（`"changed"`）：
+/// 上层（含 `batch_note_signature`）不必区分「点击变了」还是「滚动变了」，
+/// 两者的下一步动作完全一致（用截图/snapshot 复核）。
+pub const VERDICT_SCROLL_CHANGED: &str = "changed";
+/// 「已经滚到顶/底」——画面本就不该变，**这不是失败**。
+pub const VERDICT_AT_BOUNDARY: &str = "at_boundary";
+
+pub const HINT_AT_BOUNDARY: &str =
+    "已滚到顶/底（画面本就不该变）。这不是失败；需要继续找内容请改用 desktop_snapshot 看完整元素树，\
+     或滚动反方向。";
+
+pub const HINT_SCROLL_NO_VISUAL_CHANGE: &str =
+    "滚动消息已发出，但像素未达噪声底，且没有 UIA 百分比证据可判定是否到边界。\
+     先 desktop_snapshot 确认滚动后的元素位置是否变化；若确实无变化，试试加大 amount（page）\
+     或换滚动锚点（先 click 到可滚动区域内再 scroll）。";
+
+/// 滚动方向的规范化解析（纯函数，可单测）：返回 `'static` 的规范值，非法值 `None`。
+///
+/// 为什么只认四个方向：滚轮是**一维**输入，`diagonal` 之类的值无法映射到单个
+/// `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` 消息，静默降级成某一个方向只会让模型
+/// 以为「斜着滚了」。因此非法值必须报错并列全合法取值。
+pub fn parse_scroll_direction(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "up" => Some("up"),
+        "down" => Some("down"),
+        "left" => Some("left"),
+        "right" => Some("right"),
+        _ => None,
+    }
+}
+
+/// 幅度档规范化（纯函数）：`line` / `page`，缺省与非法值都落在 `page`。
+///
+/// 默认 `page` 的理由：桌面程序的真实诉求是「一屏一屏看长列表」，
+/// `line` 档在动辄 40 行的设置面板/工具列表上一次只挪两三行，模型往往要滚十几次，
+/// 每次都是一轮工具往返。`page` 把默认次数压到 1 次。
+pub fn normalize_scroll_amount(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("line") | Some("small") | Some("lines") => "line",
+        _ => "page",
+    }
+}
+
+/// 滚动次数：缺省按幅度档取（`line`=3、`page`=1），并钳到 `1..=10`（纯函数，可单测）。
+///
+/// 上界 10 的理由：每次 `PostMessage` 之间要留 30ms 让目标逐条处理，
+/// 10 次已是 ~300ms；再大就会把 `desktop_batch` 单步拖到秒级，且滚动量早已越过整页。
+pub fn clamp_scroll_times(raw: Option<u32>, amount: &str) -> u32 {
+    let default = if amount == "line" { 3 } else { 1 };
+    raw.unwrap_or(default).clamp(1, 10)
+}
+
+/// 把两次「percent 是否变化」的判定合并（`None` = 该次不可判定，不参与结论）。
+fn merge_percent_changed(acc: Option<bool>, next: Option<bool>) -> Option<bool> {
+    match (acc, next) {
+        (Some(a), Some(b)) => Some(a || b),
+        (Some(a), None) => Some(a),
+        (None, b) => b,
+    }
+}
+
+/// 不支持的 op 的报错文案（纯函数，可单测）。
+///
+/// 为什么抽出来：这句文案是模型「发现能力」的主要途径之一（模型常先试一个 op 名，
+/// 读报错再改）。因此它必须**显式枚举**当前支持的 op，且新增 op 时忘记同步会被单测抓住。
+pub fn unsupported_op_message(other: &str) -> String {
+    format!(
+        "不支持的 op: \"{other}\"。点击/滚动请用：click / scroll；\
+         输入请用 type / press_key；观察请用 screenshot / wait"
+    )
+}
+
+/// 滚动回执的**纯逻辑内核**（无 Win32 / 无 COM，可穷举单测）。
+///
+/// 判定顺序（顺序本身是设计决策）：
+/// 1. 像素已达噪声底倍数 → `changed`（画面确实动了，语义正确性仍需复核）；
+/// 2. 像素没动 **且 UIA 明确报告百分比前后未变**（`Some(false)`）→ `at_boundary`；
+/// 3. 其余（像素没动但没有 UIA 证据，或 UIA 说变了却没画面变化）→ `no_visual_change`。
+///
+/// ⚠️ 关键区分：`percent_changed == None` **不是**「没变」，而是「不可判定」。
+/// 把它当 `false` 会凭空造出 `at_boundary`，让模型误以为「已经到底了」而放弃继续找内容 ——
+/// 这是本函数最重要的一条防线。
+pub fn classify_scroll(
+    diff: Option<f64>,
+    sham_baseline: f64,
+    percent_changed: Option<bool>,
+) -> &'static str {
+    let Some(d) = diff else {
+        // 抓图失败 → 纯靠 UIA 证据（没有证据就只能给 no_visual_change）
+        return match percent_changed {
+            Some(true) => VERDICT_SCROLL_CHANGED,
+            Some(false) => VERDICT_AT_BOUNDARY,
+            None => VERDICT_NO_VISUAL_CHANGE,
+        };
+    };
+    if d > sham_baseline.max(0.0) * super::policy::RECEIPT_SHAM_MULTIPLIER {
+        return VERDICT_SCROLL_CHANGED;
+    }
+    match percent_changed {
+        Some(false) => VERDICT_AT_BOUNDARY,
+        _ => VERDICT_NO_VISUAL_CHANGE,
+    }
+}
 
 /// 客户区边界判定（纯函数，可穷举单测）。
 ///
@@ -2940,6 +3283,12 @@ pub async fn desktop_list_sessions(args: &Value, ctx: &ToolCtx) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 滚动相关类型在 probe 模块里，测试里用非限定名更贴近生产写法
+    use super::probe::{
+        scroll_amounts_for, ScrollOutcome, Scrollability, ScrollAmount_LargeDecrement,
+        ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
+        ScrollAmount_SmallIncrement,
+    };
     use std::sync::Arc;
     use crate::tools::ToolCtx;
 
@@ -2955,6 +3304,282 @@ mod tests {
             message_id: None,
             proxy_url: None,
         }
+    }
+
+    // ── 滚动：纯逻辑内核（不依赖真实窗口/COM）──
+
+    #[test]
+    fn test_scroll_amounts_for_four_directions() {
+        // Scroll 签名是 (horizontalamount, verticalamount) —— 必须按 (h, v) 返回
+        let no = ScrollAmount_NoAmount;
+        assert_eq!(
+            scroll_amounts_for("down", true),
+            Some((no, ScrollAmount_LargeIncrement))
+        );
+        assert_eq!(
+            scroll_amounts_for("up", true),
+            Some((no, ScrollAmount_LargeDecrement))
+        );
+        assert_eq!(
+            scroll_amounts_for("right", true),
+            Some((ScrollAmount_LargeIncrement, no))
+        );
+        assert_eq!(
+            scroll_amounts_for("left", true),
+            Some((ScrollAmount_LargeDecrement, no))
+        );
+        // line 档用 Small*
+        assert_eq!(
+            scroll_amounts_for("down", false),
+            Some((no, ScrollAmount_SmallIncrement))
+        );
+        assert_eq!(
+            scroll_amounts_for("up", false),
+            Some((no, ScrollAmount_SmallDecrement))
+        );
+        // 不走的那一轴必须是 NoAmount（不能省略）
+        assert_eq!(scroll_amounts_for("down", true).unwrap().0, ScrollAmount_NoAmount);
+        // 非法方向 → None（不猜）
+        assert_eq!(scroll_amounts_for("diagonal", true), None);
+        assert_eq!(scroll_amounts_for("", false), None);
+    }
+
+    #[test]
+    fn test_scrollability_can_scroll() {
+        let both = Scrollability {
+            vertical: true,
+            horizontal: true,
+            supported: true,
+        };
+        assert!(both.can_scroll("up") && both.can_scroll("down"));
+        assert!(both.can_scroll("left") && both.can_scroll("right"));
+        // 非法方向即便 supported 也是 false
+        assert!(!both.can_scroll("diagonal"));
+
+        let v_only = Scrollability {
+            vertical: true,
+            horizontal: false,
+            supported: true,
+        };
+        assert!(v_only.can_scroll("down"));
+        assert!(!v_only.can_scroll("right"), "horizontal=false 时右滚必须不可用");
+
+        // 不支持时任何方向都 false（不能因为 bool 恰好为 true 就放行）
+        let unsupported = Scrollability {
+            vertical: true,
+            horizontal: true,
+            supported: false,
+        };
+        assert!(!unsupported.can_scroll("down"));
+        assert!(!unsupported.can_scroll("right"));
+
+        // 默认值 = 全 false（探测失败时的语义）
+        let d = Scrollability::default();
+        assert!(!d.supported && !d.vertical && !d.horizontal);
+    }
+
+    #[test]
+    fn test_scrollability_is_horizontal_direction() {
+        assert!(Scrollability::is_horizontal_direction("left"));
+        assert!(Scrollability::is_horizontal_direction("right"));
+        assert!(!Scrollability::is_horizontal_direction("up"));
+        assert!(!Scrollability::is_horizontal_direction("down"));
+        assert!(!Scrollability::is_horizontal_direction("diagonal"));
+    }
+
+    #[test]
+    fn test_scroll_outcome_percent_changed() {
+        // 前后都拿不到 → None（不可判定，**不是「没变」**）
+        let none = ScrollOutcome::default();
+        assert_eq!(none.percent_changed(), None);
+
+        // 垂直变了 → Some(true)
+        let moved = ScrollOutcome {
+            supported: true,
+            percent_before: (Some(10.0), None),
+            percent_after: (Some(40.0), None),
+            ..
+Default::default()
+        };
+        assert_eq!(moved.percent_changed(), Some(true));
+
+        // 垂直未变 → Some(false)：这是「到边界」的证据
+        let stuck = ScrollOutcome {
+            supported: true,
+            percent_before: (Some(0.0), None),
+            percent_after: (Some(0.0), None),
+            ..Default::default()
+        };
+        assert_eq!(stuck.percent_changed(), Some(false));
+
+        // 末位抖动（< 0.01 个百分点）必须视作「未变」
+        let jitter = ScrollOutcome {
+            supported: true,
+            percent_before: (Some(50.0), None),
+            percent_after: (Some(50.005), None),
+            ..Default::default()
+        };
+        assert_eq!(jitter.percent_changed(), Some(false), "抖动不得当成滚动成功");
+
+        // 只有一轴有数据时，用该轴结论（另一轴 None 不参与）
+        let v_only = ScrollOutcome {
+            supported: true,
+            percent_before: (Some(10.0), None),
+            percent_after: (Some(20.0), None),
+            ..Default::default()
+        };
+        assert_eq!(v_only.percent_changed(), Some(true));
+
+        // 两轴都有数据：任一轴变了就算变了
+        let h_moved = ScrollOutcome {
+            supported: true,
+            percent_before: (Some(0.0), Some(0.0)),
+            percent_after: (Some(0.0), Some(80.0)),
+            ..Default::default()
+        };
+        assert_eq!(h_moved.percent_changed(), Some(true));
+    }
+
+    #[test]
+    fn test_parse_scroll_direction_four_legal_values() {
+        assert_eq!(parse_scroll_direction("up"), Some("up"));
+        assert_eq!(parse_scroll_direction("down"), Some("down"));
+        assert_eq!(parse_scroll_direction("left"), Some("left"));
+        assert_eq!(parse_scroll_direction("right"), Some("right"));
+        // 大小写 / 空白容错（模型常写 "Down" 或带空格）
+        assert_eq!(parse_scroll_direction("  DOWN "), Some("down"));
+        assert_eq!(parse_scroll_direction("Up"), Some("up"));
+    }
+
+    #[test]
+    fn test_parse_scroll_direction_rejects_illegal() {
+        // 任务 3 验收：非法值（如 diagonal）必须被拒绝，不能静默成某个方向
+        assert_eq!(parse_scroll_direction("diagonal"), None);
+        assert_eq!(parse_scroll_direction(""), None);
+        assert_eq!(parse_scroll_direction("updown"), None);
+        assert_eq!(parse_scroll_direction("page"), None);
+        assert_eq!(parse_scroll_direction("垂直"), None);
+    }
+
+    #[test]
+    fn test_normalize_scroll_amount() {
+        // 默认 page（长列表一屏一屏看才是主诉求）
+        assert_eq!(normalize_scroll_amount(None), "page");
+        assert_eq!(normalize_scroll_amount(Some("page")), "page");
+        assert_eq!(normalize_scroll_amount(Some("line")), "line");
+        assert_eq!(normalize_scroll_amount(Some("LINE")), "line");
+        // 非法值不报错而是落回 page（amount 是可选参数，不该因笔误整步失败）
+        assert_eq!(normalize_scroll_amount(Some("huge")), "page");
+    }
+
+    #[test]
+    fn test_clamp_scroll_times() {
+        // 缺省：line=3、page=1
+        assert_eq!(clamp_scroll_times(None, "line"), 3);
+        assert_eq!(clamp_scroll_times(None, "page"), 1);
+        // 显式值透传
+        assert_eq!(clamp_scroll_times(Some(5), "page"), 5);
+        // 钳到 1..=10
+        assert_eq!(clamp_scroll_times(Some(0), "page"), 1);
+        assert_eq!(clamp_scroll_times(Some(999), "line"), 10);
+    }
+
+    #[test]
+    fn test_classify_scroll_changed_by_pixel() {
+        let sham = 0.0030;
+        // 像素显著变化（> sham × 3）→ changed，即使 UIA 说没变（画面才是指挥棒）
+        assert_eq!(
+            classify_scroll(Some(0.0842), sham, Some(false)),
+            VERDICT_SCROLL_CHANGED
+        );
+        assert_eq!(
+            classify_scroll(Some(0.0842), sham, None),
+            VERDICT_SCROLL_CHANGED
+        );
+    }
+
+    #[test]
+    fn test_classify_scroll_at_boundary_requires_evidence() {
+        let sham = 0.0030;
+        // 像素没动 **且** UIA 明确报告百分比未变 → at_boundary
+        assert_eq!(
+            classify_scroll(Some(0.0), sham, Some(false)),
+            VERDICT_AT_BOUNDARY
+        );
+        // 像素没动但 UIA 说变了（如纯文本重绘慢）→ 不是 at_boundary
+        assert_eq!(
+            classify_scroll(Some(0.0), sham, Some(true)),
+            VERDICT_NO_VISUAL_CHANGE
+        );
+        // ⚠️ 最关键的一条：无 UIA 证据（None）绝不能冒出 at_boundary
+        assert_eq!(
+            classify_scroll(Some(0.0), sham, None),
+            VERDICT_NO_VISUAL_CHANGE,
+            "percent_changed=None 是「不可判定」，不是「没变」—— 否则会骗模型说已到底"
+        );
+        // 微小抖动（低于噪声底倍数）也应按证据分流
+        assert_eq!(
+            classify_scroll(Some(0.004), sham, Some(false)),
+            VERDICT_AT_BOUNDARY
+        );
+    }
+
+    #[test]
+    fn test_classify_scroll_without_frame_uses_uia_only() {
+        let sham = 0.0030;
+        // 抓图失败（diff=None）时只靠 UIA 证据
+        assert_eq!(
+            classify_scroll(None, sham, Some(false)),
+            VERDICT_AT_BOUNDARY
+        );
+        assert_eq!(classify_scroll(None, sham, Some(true)), VERDICT_SCROLL_CHANGED);
+        assert_eq!(classify_scroll(None, sham, None), VERDICT_NO_VISUAL_CHANGE);
+    }
+
+    #[test]
+    fn test_unsupported_op_message_lists_scroll() {
+        // 任务 3 验收：文案必须含 scroll，否则模型不知道这个能力存在
+        let m = unsupported_op_message("diagonal_scroll");
+        assert!(m.contains("scroll"), "不支持的 op 文案必须列出 scroll，实际={m}");
+        assert!(m.contains("diagonal_scroll"), "必须回显模型给错的 op 名");
+        for op in ["click", "type", "press_key", "screenshot", "wait"] {
+            assert!(m.contains(op), "文案漏了既有 op `{op}`，实际={m}");
+        }
+    }
+
+    #[test]
+    fn test_hint_at_boundary_semantics() {
+        // at_boundary 的 hint 必须明确「不是失败」，否则模型会反复重试同方向
+        assert!(HINT_AT_BOUNDARY.contains("不是失败"));
+        assert!(HINT_AT_BOUNDARY.contains("desktop_snapshot"));
+        assert!(HINT_AT_BOUNDARY.contains("反方向"));
+        // 与「到边界」互斥的另一档 hint 必须给出可执行动作
+        assert!(HINT_SCROLL_NO_VISUAL_CHANGE.contains("snapshot"));
+    }
+
+    #[test]
+    fn test_verdict_constants_distinct() {
+        // at_boundary 必须是新档，不能与既有四档冲突
+        assert_ne!(VERDICT_AT_BOUNDARY, VERDICT_OUTSIDE_CLIENT_AREA);
+        assert_ne!(VERDICT_AT_BOUNDARY, VERDICT_WIDGET_DISABLED);
+        assert_ne!(VERDICT_AT_BOUNDARY, VERDICT_NO_VISUAL_CHANGE);
+        assert_ne!(VERDICT_AT_BOUNDARY, VERDICT_NO_WIDGET_AT_POINT);
+        // changed 与 ClickVerdict::Changed 同值（有意为之）
+        assert_eq!(VERDICT_SCROLL_CHANGED, "changed");
+    }
+
+    #[test]
+    fn test_batch_note_signature_reads_scroll_verdict() {
+        // scroll 的 verdict 必须能被指纹收集（否则说明长文永不重发，模型读不到 scroll 语义）
+        let steps = vec![json!({ "op": "scroll", "scroll": { "verdict": VERDICT_AT_BOUNDARY } })];
+        assert_eq!(batch_note_signature(&steps), VERDICT_AT_BOUNDARY);
+    }
+
+    #[test]
+    fn test_batch_note_full_mentions_scroll_and_at_boundary() {
+        assert!(BATCH_NOTE_FULL.contains("scroll"), "长文必须提到 scroll");
+        assert!(BATCH_NOTE_FULL.contains(VERDICT_AT_BOUNDARY), "长文必须解释 at_boundary");
+        assert!(BATCH_NOTE_FULL.contains("direction"), "长文必须说明 direction 必填");
     }
 
     // ── 阶段三：click 失败的四档语义（纯逻辑，无需真实窗口） ──
@@ -3858,11 +4483,12 @@ mod tests {
     // ───────── 截图参数化（token 分级）单测 ─────────
 
     #[test]
-    fn test_plan_screenshot_defaults_to_text_tree_only() {
-        // 核心契约：默认**不给图**，只给文本元素树（最大的一笔 token 节省）
-        let p = plan_screenshot(&serde_json::json!({})).expect("空参数必须合法");
-        assert!(p.use_ui_tree, "use_ui_tree 默认必须为 true");
-        assert!(!p.include_image, "include_image 默认必须为 false（默认不给图）");
+    fn test_plan_screenshot_defaults_to_no_ui_tree_and_no_image() {
+        // 核心契约（本轮反转）：use_ui_tree 默认 **false** —— 元素树归 desktop_snapshot，
+        // 本工具只负责画面。默认值层面的字段解析用 include_image 显式开跑通路径。
+        let p = plan_screenshot(&serde_json::json!({ "include_image": true }))
+            .expect("include_image:true 必须合法");
+        assert!(!p.use_ui_tree, "use_ui_tree 默认必须为 false（元素树归 desktop_snapshot）");
         assert_eq!(p.region, None, "region 默认 None = 全窗口");
         assert_eq!(
             p.max_elements,
@@ -3870,22 +4496,28 @@ mod tests {
             "max_elements 默认必须等于 UIA_DEFAULT_MAX_ELEMENTS"
         );
         assert!(!p.include_title_bar, "标题栏条带默认剔除");
-        assert!(!p.save);
+        assert!(p.save, "include_image:true 隐含 save=true");
         // 元素序列化默认 compact（单元素 453~561 字符 → 只留模型真正读的字段）
         assert_eq!(p.element_detail, ElementDetail::Compact, "元素详细度默认必须是 compact");
+        // 不传任何参数 = 两者都 false（新默认组合）→ 必须报错，不能 ok:true + 空体
+        assert!(
+            plan_screenshot(&serde_json::json!({})).is_err(),
+            "空参数必须报错：默认组合是「什么都不要」"
+        );
     }
 
     #[test]
     fn test_plan_screenshot_element_detail_mode() {
         // full 必须能被显式请求（排查场景），compact 两种拼写都识别
-        let full = plan_screenshot(&serde_json::json!({ "element_detail": "full" })).unwrap();
+        // 注：其余参数必须至少打开一项，故统一带上 include_image:true
+        let full = plan_screenshot(&serde_json::json!({ "element_detail": "full", "include_image": true })).unwrap();
         assert_eq!(full.element_detail, ElementDetail::Full);
-        let full_camel = plan_screenshot(&serde_json::json!({ "elementDetail": "FULL" })).unwrap();
+        let full_camel = plan_screenshot(&serde_json::json!({ "elementDetail": "FULL", "include_image": true })).unwrap();
         assert_eq!(full_camel.element_detail, ElementDetail::Full, "别名 + 大小写都必须识别");
-        let compact = plan_screenshot(&serde_json::json!({ "element_detail": "compact" })).unwrap();
+        let compact = plan_screenshot(&serde_json::json!({ "element_detail": "compact", "include_image": true })).unwrap();
         assert_eq!(compact.element_detail, ElementDetail::Compact);
         // 无法识别的值 → 回退 compact（体积优先），并给出显式 warning 而不是静默
-        let bogus = plan_screenshot(&serde_json::json!({ "element_detail": "verbose2" })).unwrap();
+        let bogus = plan_screenshot(&serde_json::json!({ "element_detail": "verbose2", "include_image": true })).unwrap();
         assert_eq!(bogus.element_detail, ElementDetail::Compact, "未知值必须回退 compact");
         let w = element_detail_invalid_warning(&serde_json::json!({ "element_detail": "verbose2" }))
             .expect("未知取值必须产生 warning");
@@ -3955,7 +4587,8 @@ mod tests {
     #[test]
     fn test_plan_screenshot_rejects_save_without_image() {
         // 没有图却要落盘：不能静默忽略，否则用户以为文件生成了
-        let e = plan_screenshot(&serde_json::json!({ "save": true }))
+        // 注：显式带上 use_ui_tree:true，隔离到「save 无图」这条校验（否则会先命中空组合校验）
+        let e = plan_screenshot(&serde_json::json!({ "use_ui_tree": true, "save": true }))
             .expect_err("save=true 且 include_image 默认 false 必须报错");
         assert!(e.contains("include_image"), "报错必须指明需要的参数: {e}");
         // 显式带上 include_image 后必须通过
@@ -3996,10 +4629,11 @@ mod tests {
 
     #[test]
     fn test_plan_screenshot_default_has_no_image_and_no_save() {
-        // 默认三元语义锁死：只要结构 → 不抓帧、不落盘
-        let p = plan_screenshot(&serde_json::json!({ "session_key": "s1" }))
-            .expect("仅给 session_key 必须合法");
-        assert!(!p.include_image, "默认不给图");
+        // 只给结构时：不抓帧、不落盘（use_ui_tree 显式打开，默认已是 false）
+        let p = plan_screenshot(&serde_json::json!({ "session_key": "s1", "use_ui_tree": true }))
+            .expect("session_key + use_ui_tree:true 必须合法");
+        assert!(p.use_ui_tree);
+        assert!(!p.include_image, "include_image 默认不给图");
         assert!(!p.save, "默认不落盘");
     }
 
@@ -4057,13 +4691,74 @@ mod tests {
         assert!(!p.use_ui_tree && p.include_image);
     }
 
+    // ───────── 职责分离（screenshot 默认不给元素树）回归组 ─────────
+
+    #[test]
+    fn test_plan_screenshot_no_args_is_error() {
+        // ① 不传任何参数 → 新默认组合正是「两者都 false」，必须 Err，
+        //    否则会返回 ok:true + 空返回体（模型拿到空气还以为成功）
+        let e = plan_screenshot(&serde_json::json!({}))
+            .expect_err("空参数必须报错（新默认 use_ui_tree:false + include_image:false）");
+        assert!(e.contains("use_ui_tree"), "报错必须点名参数: {e}");
+        assert!(e.contains("include_image"), "报错必须点名参数: {e}");
+    }
+
+    #[test]
+    fn test_plan_screenshot_explicit_use_ui_tree_only_is_ok() {
+        // ② use_ui_tree:true 单独传 → 合法，且 include_image 仍为默认 false
+        let p = plan_screenshot(&serde_json::json!({ "use_ui_tree": true }))
+            .expect("use_ui_tree:true 单独传必须合法");
+        assert!(p.use_ui_tree);
+        assert!(!p.include_image, "未要求画面时不得抓帧");
+        assert!(!p.save, "未要求画面时不得落盘");
+    }
+
+    #[test]
+    fn test_plan_screenshot_include_image_only_is_ok_and_has_no_tree() {
+        // ③ include_image:true 单独传 → 合法；关键断言：use_ui_tree 必须是 false
+        //    （这就是本轮默认值反转的核心契约：看画面不再顺带拖元素树）
+        let p = plan_screenshot(&serde_json::json!({ "include_image": true }))
+            .expect("include_image:true 单独传必须合法");
+        assert!(p.include_image);
+        assert!(!p.use_ui_tree, "只要画面时不得连带枚举元素树（元素树归 desktop_snapshot）");
+        assert!(p.save, "include_image:true 隐含落盘");
+    }
+
+    #[test]
+    fn test_plan_screenshot_both_true_is_ok() {
+        // ④ 两者都 true → 合法（确需「画面 + 结构」一次拿全时显式请求）
+        let p = plan_screenshot(&serde_json::json!({
+            "use_ui_tree": true,
+            "include_image": true,
+        }))
+        .expect("两者都 true 必须合法");
+        assert!(p.use_ui_tree && p.include_image && p.save);
+    }
+
+    #[test]
+    fn test_plan_screenshot_empty_combo_error_mentions_both_ways_out() {
+        // ⑤ 显式两者都 false → Err，且文案必须给出两条出路并点名 desktop_snapshot
+        let e = plan_screenshot(&serde_json::json!({
+            "use_ui_tree": false,
+            "include_image": false,
+        }))
+        .expect_err("显式两者都 false 必须报错");
+        assert!(e.contains("desktop_snapshot"), "文案必须点名 desktop_snapshot 作为结构来源: {e}");
+        assert!(e.contains("include_image"), "文案必须给出「要画面传 include_image:true」这条出路: {e}");
+        assert!(e.contains("use_ui_tree"), "文案必须说明本工具内如何要结构: {e}");
+        assert!(e.contains("saved_path"), "文案应说明画面落盘后的拿法: {e}");
+    }
+
     #[test]
     fn test_plan_screenshot_clamps_max_elements() {
         // 上限钳位：0 → 1，超大 → UIA_ELEMENT_LIMIT（不得 panic、不得返回 0 条）
-        let low = plan_screenshot(&serde_json::json!({ "max_elements": 0 })).expect("0 应被钳位");
+        // 注：带上 include_image:true 以绕开「两者都 false」的空组合校验
+        let low = plan_screenshot(&serde_json::json!({ "max_elements": 0, "include_image": true }))
+            .expect("0 应被钳位");
         assert_eq!(low.max_elements, 1);
         let high =
-            plan_screenshot(&serde_json::json!({ "max_elements": 99999 })).expect("超大应被钳位");
+            plan_screenshot(&serde_json::json!({ "max_elements": 99999, "include_image": true }))
+                .expect("超大应被钳位");
         assert_eq!(high.max_elements, probe::UIA_ELEMENT_LIMIT);
     }
 

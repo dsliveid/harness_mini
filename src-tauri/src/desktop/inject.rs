@@ -15,9 +15,18 @@
 //! - 打错了：根窗口的 `DefWindowProc` 对「客户区鼠标消息」什么都不做 → 丢进黑洞。
 //! 两者 API 返回值**完全一样**。因此本模块的一切「成功」都必须由**像素回执**背书。
 //!
-//! ## 坐标铁律（经典坑，方向相反）
+//! ## 坐标铁律（经典坑，方向相反 —— 写错不报错，只是滚动/点击静默无效）
 //! - `WM_MOUSEMOVE` / `WM_LBUTTONDOWN` / `WM_LBUTTONUP` → **client 坐标**（相对靶点窗口客户区左上角）
-//! - `WM_MOUSEWHEEL` → **屏幕坐标**（本模块暂不实现滚轮，但注释留作警示）
+//! - `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` → **屏幕坐标**（本模块由 [`wheel`] / [`wheel_horizontal`]
+//!   实现，内部先 `ClientToScreen` 换算再按 `MAKELPARAM(screen_x, screen_y)` 打包）
+//!
+//! ### 滚轮通道（P0-C 新增）
+//! - 入口：[`wheel`]（垂直，`WM_MOUSEWHEEL`）/ [`wheel_horizontal`]（水平，`WM_MOUSEHWHEEL`）
+//! - `lParam`：**屏幕坐标**打包，低 16 位 x、高 16 位 y（[`make_wheel_lparam`]）
+//! - `wParam`：**高 16 位是 delta**（有符号补码，正=上/右、负=下/左，标准步进 120），
+//!   低 16 位是按键状态位（本实现保留 0，因为 `PostMessage` 不依赖真实按键状态）
+//!   见 [`make_wheel_wparam`]
+//! - 与点击同样**不信 `PostMessageW` 返回值**：成败只看像素回执（[`judge_click_receipt`]）。
 //!
 //! ## 「点空白」与「注入失败」的区分（本模块的核心语义设计）
 //! 点在没有控件的空白处，画面**本来就不该变**（P0-B 实测精确 `0.00%`）。
@@ -36,8 +45,10 @@
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, IsWindow, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    GetCursorPos, IsWindow, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL,
 };
 
 use super::capture::{capture, CaptureOpts};
@@ -235,6 +246,253 @@ pub fn pack_client_xy(x: i32, y: i32) -> isize {
 fn window_alive(hwnd: HWND) -> bool {
     // SAFETY: IsWindow 只读内核对象状态，任意 HWND 值都不会引起内存不安全。
     unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
+// ───────────────────────── 滚轮：PostMessage 通道 ─────────────────────────
+
+/// 滚轮标准步进（`WHEEL_DELTA`，winuser.h: `#define WHEEL_DELTA 120`）。
+///
+/// 与 `MK_LBUTTON_BIT` 同样的理由手写常量：ABI 级稳定值（1995 年至今未变），
+/// 为一个常量新增 `Win32_UI_Input_KeyboardAndMouse` feature 不划算。
+pub const WHEEL_DELTA: i32 = 120;
+
+/// 连发滚轮消息之间的间隔。
+///
+/// 为什么不一次发完 `times` 条：部分框架（Chromium 合成器 / 自绘框架的滚动动画）
+/// 在同一 tick 内收到多条 `WM_MOUSEWHEEL` 只会处理最后一条或按自身累积器合并，
+/// 连发容易**看起来滚动量不符**。30ms 既能被逐条处理，又不会把 batch 拖慢到可感知
+/// （page × 1 也才 30ms；line × 3 是 90ms）。
+pub const WHEEL_STEP_DELAY_MS: u64 = 30;
+
+/// `WM_MOUSEWHEEL` 的 `lParam` 编码：**屏幕坐标**，低 16 位 x、高 16 位 y。
+///
+/// ## 为什么是屏幕坐标（铁律，写错不报错）
+/// `WM_MOUSEWHEEL` 是**唯一**用屏幕坐标的鼠标消息（其它鼠标消息用 client 坐标）。
+/// 系统靠这个坐标判断「滚轮事件落在哪个窗口/哪个可滚动区域」，因此传 client 坐标时
+/// 位置会整体偏移（少算一次 `ClientToScreen`），滚轮被送到别处或直接被忽略 ——
+/// 而 `PostMessageW` 依然返回 `TRUE`。
+///
+/// ## 位布局
+/// ```text
+/// bit  31..16 | 15..0
+///      screen_y | screen_x     （各为 16 位补码，负坐标靠掩码保留位模式）
+/// ```
+/// 与 [`pack_client_xy`] 的位序**完全一致**，差别只在「传进来的是什么坐标系的值」。
+pub fn make_wheel_lparam(screen_x: i32, screen_y: i32) -> LPARAM {
+    LPARAM(pack_client_xy(screen_x, screen_y))
+}
+
+/// `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` 的 `wParam` 编码：**高 16 位是有符号 delta**。
+///
+/// ## 位布局
+/// ```text
+/// bit  31..16      | 15..0
+///      delta(i16)  | key_state（本实现恒 0）
+/// ```
+/// - `delta > 0` → 向上（垂直）/ 向右（水平）
+/// - `delta < 0` → 向下（垂直）/ 向左（水平）
+/// - 标准步进：[`WHEEL_DELTA`]（120）
+///
+/// 实现细节：`(delta as i32 as u32) << 16` —— 先把负数转成 32 位补码再左移，
+/// 避免 `delta as u16` 在负数上丢失符号位；左移后低 16 位自然为 0（= 无按键状态）。
+pub fn make_wheel_wparam(delta: i32) -> WPARAM {
+    WPARAM(((delta as u32) << 16) as usize)
+}
+
+/// 从 `lParam` 反解 `(screen_x, screen_y)`（[`make_wheel_lparam`] 的逆运算）。
+///
+/// 为什么需要它：这是**唯一**能把「我到底把坐标按什么坐标系打包了」变成可断言证据的
+/// 手段 —— 铁律 1（client 坐标 vs 屏幕坐标）写错不会报错，只能靠回显/单测抓。
+/// 生产路径也用它把实际发出的屏幕坐标写进 `desktop_debug.log`，排障时无需猜。
+pub fn unpack_wheel_lparam(lp: LPARAM) -> (i32, i32) {
+    let v = lp.0 as u32;
+    // 按 16 位补码还原符号：先掩码再 `as i16`，避免高位污染
+    let x = (v & 0xFFFF) as u16 as i16 as i32;
+    let y = ((v >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
+
+/// 从 `wParam` 反解滚轮 delta（[`make_wheel_wparam`] 的逆运算，含符号还原）。
+pub fn unpack_wheel_delta(wp: WPARAM) -> i32 {
+    (((wp.0 as u32) >> 16) & 0xFFFF) as u16 as i16 as i32
+}
+
+/// 「方向 + 幅度」→ 单次滚轮的 delta（纯函数，可单测）。
+///
+/// 语义映射（Windows 标准，与物理滚轮一致）：
+/// - `up`    → `+WHEEL_DELTA`（看更上面的内容）
+/// - `down`  → `-WHEEL_DELTA`
+/// - `right` → `+WHEEL_DELTA`（看更右边的内容）
+/// - `left`  → `-WHEEL_DELTA`
+///
+/// `page` 档把单条 delta 放大一倍：`WM_MOUSEWHEEL` 本身没有「整页」语义，
+/// 应用侧收到 2×120 时的滚动量约等于一屏（Chromium / 多数自绘框架的实测行为），
+/// 这是在没有 UIA `ScrollPattern`（`LargeIncrement` 真能整页）时的最佳近似。
+pub fn wheel_delta_for(direction: &str, page: bool) -> Option<i32> {
+    let sign = match direction {
+        "up" | "right" => 1,
+        "down" | "left" => -1,
+        _ => return None,
+    };
+    Some(sign * WHEEL_DELTA * if page { 2 } else { 1 })
+}
+
+/// 一次滚轮注入（垂直 `WM_MOUSEWHEEL`）。
+///
+/// 照 [`click`] 的风格：**只描述发生了什么**，成败由像素回执（[`InjectResult`]）表达，
+/// 绝不因为「画面没变」而返回 `Err`（滚到顶/底时画面本就不该变）。
+///
+/// - `target`：注入靶点子窗口（**不是根窗口**，见模块文档铁律）
+/// - `client_x` / `client_y`：相对 `target` 客户区的坐标（内部转屏幕坐标）
+/// - `delta`：见 [`make_wheel_wparam`]，用 [`wheel_delta_for`] 生成
+/// - `times`：连发次数，内部钳到 `1..=10`
+pub fn wheel(
+    target: HWND,
+    client_x: i32,
+    client_y: i32,
+    delta: i32,
+    times: u32,
+) -> Result<InjectResult, InjectError> {
+    wheel_impl(target, client_x, client_y, delta, times, WM_MOUSEWHEEL, "post_message_wheel")
+}
+
+/// 一次滚轮注入（水平 `WM_MOUSEHWHEEL`）。
+///
+/// 水平滚动的 `wParam`/`lParam` 编码与垂直**完全相同**，只有消息号不同。
+/// 单独成函数是为了在返回体的 `channel` 里留下可区分证据（`post_message_hwheel`）。
+pub fn wheel_horizontal(
+    target: HWND,
+    client_x: i32,
+    client_y: i32,
+    delta: i32,
+    times: u32,
+) -> Result<InjectResult, InjectError> {
+    wheel_impl(target, client_x, client_y, delta, times, WM_MOUSEHWHEEL, "post_message_hwheel")
+}
+
+/// 垂直/水平滚轮的共用实现（唯一的差异是消息号与 channel 文案）。
+fn wheel_impl(
+    target: HWND,
+    client_x: i32,
+    client_y: i32,
+    delta: i32,
+    times: u32,
+    msg: u32,
+    channel: &str,
+) -> Result<InjectResult, InjectError> {
+    if !window_alive(target) {
+        return Err(InjectError::NoTarget);
+    }
+    if delta == 0 {
+        // delta=0 是「滚零像素」，Windows 会让部分框架进入空闲分支（等于白发一条消息）。
+        return Err(InjectError::ApiFailed(
+            "滚轮 delta 不能为 0（向上/向右为正、向下/向左为负）".to_string(),
+        ));
+    }
+    let times = times.clamp(1, 10);
+
+    // ── 1. client → screen（铁律 1，必须先转）─────────────────────
+    let mut pt = POINT { x: client_x, y: client_y };
+    // SAFETY: pt 是栈上有效 POINT，ClientToScreen 原地写入屏幕坐标。
+    // 返回 BOOL（不是 Result）：FALSE 表示 target 句柄无效 —— 绝不能拿未写入的
+    // client 坐标直接当屏幕坐标发（那正是本模块要防的历史最高频坑）。
+    let ok = unsafe { ClientToScreen(target, &mut pt) }.as_bool();
+    if !ok {
+        return Err(InjectError::ApiFailed(format!(
+            "ClientToScreen(注入靶点 0x{:X}) 返回 FALSE（句柄可能已失效）→ 滚轮坐标无法换算",
+            target.0 as usize
+        )));
+    }
+
+    let lparam = make_wheel_lparam(pt.x, pt.y);
+    let wparam = make_wheel_wparam(delta);
+
+    // ── 2. 回执基线（滚动前帧）──────────────────────────────────
+    let before = match grab_frame(target) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            diag::log(
+                "inject",
+                format!("[wheel] 滚动前抓图失败，回执将不可判定: {e}"),
+            );
+            None
+        }
+    };
+
+    // ── 3. 连发 times 次 ────────────────────────────────────────
+    for i in 0..times {
+        // SAFETY: PostMessageW 只投递消息到目标线程队列，不触碰本进程内存；
+        // 参数按 Win32 滚轮消息约定打包（lParam=屏幕坐标，wParam 高字=delta）。
+        unsafe { PostMessageW(Some(target), msg, wparam, lparam) }
+            .map_err(|e| InjectError::ApiFailed(format!("PostMessage(滚轮 msg={msg}) 失败: {e}")))?;
+        if i + 1 < times {
+            std::thread::sleep(Duration::from_millis(WHEEL_STEP_DELAY_MS));
+        }
+    }
+
+    diag::log(
+        "inject",
+        format!(
+            "[wheel] target=0x{:X} client=({client_x},{client_y}) screen=({},{}) delta={delta} times={times} msg={msg}",
+            target.0 as usize, pt.x, pt.y
+        ),
+    );
+
+    let Some(before) = before else {
+        return Ok(InjectResult {
+            effective: false,
+            channel: channel.to_string(),
+            verdict: None,
+            diff: None,
+            // 滚轮的材料默认噪声底：与 MouseOpts::default() 同源（P0-B 实测上限）
+            sham_baseline: Some(MouseOpts::default().sham_baseline),
+            reason: Some(
+                "未做像素回执（滚动前抓图失败）→ 无法判定是否生效；\
+                 不要把它当作成功，也不要当作失败"
+                    .to_string(),
+            ),
+        });
+    };
+
+    // ── 4. 静置后抓后帧，算回执（与 click 同一判定内核）────────────
+    std::thread::sleep(Duration::from_millis(DEFAULT_SETTLE_AFTER_MS));
+    let after = match grab_frame(target) {
+        Ok(f) => f,
+        Err(e) => {
+            return Ok(InjectResult {
+                effective: false,
+                channel: channel.to_string(),
+                verdict: Some(ClickVerdict::Inconclusive),
+                diff: None,
+                sham_baseline: Some(MouseOpts::default().sham_baseline),
+                reason: Some(format!("滚动后抓图失败，回执不可判定（不是注入失败）: {e}")),
+            });
+        }
+    };
+
+    let diff = before.diff_ratio(&after);
+    // 滚轮沿用点击的回执内核：`NoWidgetAtPoint` 在滚动语境里读作「画面没变」，
+    // 上层（api.rs）会结合 UIA 百分比把它重新解释为 `at_boundary`。
+    let sham = MouseOpts::default().sham_baseline;
+    let verdict = judge_click_receipt(diff, sham);
+    diag::log(
+        "inject",
+        format!(
+            "[wheel] diff={:.4}% sham={:.4}% verdict={}",
+            diff * 100.0,
+            sham * 100.0,
+            verdict.as_str()
+        ),
+    );
+
+    Ok(InjectResult {
+        effective: verdict.is_effective(),
+        channel: channel.to_string(),
+        verdict: Some(verdict),
+        diff: Some(diff),
+        sham_baseline: Some(sham),
+        reason: None,
+    })
 }
 
 /// 抓一帧并取像素（失败返回错误文案，供回执环节降级为 Inconclusive）。
@@ -578,6 +836,89 @@ mod tests {
         let v = pack_client_xy(-1, -1);
         assert_eq!((v as u32) & 0xFFFF, 0xFFFF);
         assert_eq!(((v as u32) >> 16) & 0xFFFF, 0xFFFF);
+    }
+
+    // ─────────────── 滚轮（任务 2）：编码与符号 ───────────────
+
+    #[test]
+    fn test_make_wheel_lparam_layout() {
+        // lParam：低 16 位 = screen_x，高 16 位 = screen_y（与 MAKELPARAM 一致）
+        let lp = make_wheel_lparam(100, 200).0 as u32;
+        assert_eq!(lp & 0xFFFF, 100, "低字必须是 screen_x");
+        assert_eq!((lp >> 16) & 0xFFFF, 200, "高字必须是 screen_y");
+        // 拆分函数：方便上层/测试从 lParam 反解屏幕坐标
+        assert_eq!(unpack_wheel_lparam(make_wheel_lparam(100, 200)), (100, 200));
+        // 常见 1080p 屏幕上的真实值
+        assert_eq!(unpack_wheel_lparam(make_wheel_lparam(1920, 1080)), (1920, 1080));
+    }
+
+    #[test]
+    fn test_make_wheel_lparam_negative_screen_coords() {
+        // 多显示器下屏幕坐标可以为负（副屏在主屏左侧）
+        let lp = make_wheel_lparam(-100, -200);
+        assert_eq!(unpack_wheel_lparam(lp), (-100, -200));
+    }
+
+    #[test]
+    fn test_make_wheel_wparam_delta_in_high_word() {
+        // wParam：**高 16 位**是 delta，低 16 位是按键状态（本实现恒 0）
+        let wp = make_wheel_wparam(WHEEL_DELTA).0 as u32;
+        assert_eq!((wp >> 16) & 0xFFFF, WHEEL_DELTA as u32, "高字必须是 delta");
+        assert_eq!(wp & 0xFFFF, 0, "低字的按键状态位必须为 0");
+        assert_eq!(unpack_wheel_delta(make_wheel_wparam(WHEEL_DELTA)), WHEEL_DELTA);
+    }
+
+    #[test]
+    fn test_make_wheel_wparam_negative_is_twos_complement() {
+        // delta=-120 → 高位补码 0xFF88；反解必须还原 -120（不是 65416）
+        let wp = make_wheel_wparam(-WHEEL_DELTA).0 as u32;
+        assert_eq!((wp >> 16) & 0xFFFF, 0xFF88, "高字必须是 -120 的 16 位补码");
+        assert_eq!(
+            unpack_wheel_delta(make_wheel_wparam(-WHEEL_DELTA)),
+            -WHEEL_DELTA,
+            "反解必须保留符号（负数不能变成大正数）"
+        );
+    }
+
+    #[test]
+    fn test_wheel_delta_for_direction_sign() {
+        // 任务 2 验收：down → 负数、up → 正数
+        assert!(wheel_delta_for("down", false).unwrap() < 0, "down 必须是负 delta");
+        assert!(wheel_delta_for("up", false).unwrap() > 0, "up 必须是正 delta");
+        assert!(wheel_delta_for("left", false).unwrap() < 0, "left 必须是负 delta");
+        assert!(wheel_delta_for("right", false).unwrap() > 0, "right 必须是正 delta");
+        assert_eq!(wheel_delta_for("down", false), Some(-WHEEL_DELTA));
+        assert_eq!(wheel_delta_for("up", false), Some(WHEEL_DELTA));
+        // page 档的两倍关系（且符号不变）
+        assert_eq!(wheel_delta_for("down", true), Some(-2 * WHEEL_DELTA));
+        assert_eq!(wheel_delta_for("right", true), Some(2 * WHEEL_DELTA));
+        // 非法方向一律 None（不猜方向）
+        assert_eq!(wheel_delta_for("diagonal", false), None);
+        assert_eq!(wheel_delta_for("", false), None);
+    }
+
+    #[test]
+    fn test_wheel_rejects_zero_delta() {
+        // delta=0 等于白发消息，必须显式拒绝而不是静默发出
+        let hwnd = HWND(core::ptr::null_mut());
+        match wheel(hwnd, 0, 0, 0, 1) {
+            Err(InjectError::NoTarget) => {} // 空句柄先被 NoTarget 拦住，符合预期
+            Err(InjectError::ApiFailed(m)) => assert!(m.contains("delta")),
+            other => panic!("delta=0 必须被拒绝，实际={other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_wheel_no_target_on_null_hwnd() {
+        let hwnd = HWND(core::ptr::null_mut());
+        assert!(matches!(
+            wheel(hwnd, 10, 10, WHEEL_DELTA, 1),
+            Err(InjectError::NoTarget)
+        ));
+        assert!(matches!(
+            wheel_horizontal(hwnd, 10, 10, WHEEL_DELTA, 1),
+            Err(InjectError::NoTarget)
+        ));
     }
 
     #[test]

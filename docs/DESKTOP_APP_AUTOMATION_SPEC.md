@@ -764,8 +764,80 @@ flowchart TD
 | `widget_disabled` | 控件存在但 disabled | 否 | 等待使能条件（如输入框有内容）后再点 |
 | `no_visual_change` | 控件存在且 enabled，但像素未变 | 否 | 改用 UI 树属性断言（如 `is_invokable`、`name`），不要靠像素 |
 | `no_widget_at_point` | 该点位确实无控件 | 否 | 换坐标或重新 `snapshot` |
+| `at_boundary` | **滚动已到顶/底**（画面本就不该变） | 否 | 滚动专有；改用 `desktop_snapshot` 看完整元素树，或反方向滚动。**不要重试** |
 
 **关键设计**：四档全部 `ok:true` + `effective:false`，即**都是信息而非失败**——与 §6.1「允许的降级」一脉相承。只有 `InjectError::NotEffective` 之外的真实错误（句柄失效、通道不可用）才走 `Err`。
+
+> `at_boundary` 是 2026-12-21 随滚动能力新增的第六档，详见 §12.7.3。
+
+---
+
+### 12.7 滚动规范：双通道 + 坐标铁律（2026-12-21 新增）
+
+#### 12.7.1 为什么需要滚动（此前是硬缺口）
+
+在此之前 `desktop_batch` 只支持 `click / type / press_key / screenshot / wait`，**全仓无任何滚动实现**。后果：
+
+1. **内容超出可视区就无法访问** —— `desktop_snapshot` 只返回当前视口元素
+2. **长列表/长表单无法操作** —— 设置面板、审批授权 12 个工具列表均超一屏
+3. **`click` 点到视口外必然失败** —— 返回 `outside_client_area`
+
+#### 12.7.2 ⚠️ 坐标铁律（本项目最高频的坑，方向相反）
+
+`WM_MOUSEWHEEL` 是**唯一使用屏幕坐标**的鼠标消息：
+
+| 消息 | 坐标系 | 说明 |
+|---|---|---|
+| `WM_MOUSEMOVE` / `WM_LBUTTONDOWN` / `WM_LBUTTONUP` | **client**（相对靶点客户区左上） | 绝大多数鼠标消息 |
+| **`WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL`** | **screen**（相对整个屏幕） | **唯一例外** |
+
+写错不会报错，只是滚轮被送到别处或被静默忽略。实现必须先 `ClientToScreen` 换算：
+
+```
+client(x, y) --ClientToScreen(target)--> screen(sx, sy)
+lParam = MAKELPARAM(sx, sy)     // 低 16 位 x、高 16 位 y
+wParam = delta << 16            // 高 16 位是有符号 delta（负 delta 用 32 位补码左移）
+```
+
+**可验证性设计**：实现同时提供逆运算 `unpack_wheel_lparam()` / `unpack_wheel_delta()`，让坐标编码这件事可以在无窗口环境下单测断言——这是把「写错不报错」变成「写错必失败」的唯一手段。
+
+#### 12.7.3 双通道降级链
+
+```mermaid
+flowchart TD
+    A["scroll op"] --> B["probe_scrollable(hwnd)"]
+    B --> C{"支持 ScrollPattern<br/>且该方向可滚?"}
+    C -- 是 --> D["scroll_via_pattern<br/>channel = uia_scroll_pattern"]
+    C -- 否 --> E["wheel / wheel_horizontal<br/>channel = post_message_wheel"]
+    D --> F{"像素 diff 达噪声底?"}
+    E --> F
+    F -- 是 --> G["verdict = changed"]
+    F -- 否 --> H{"UIA 报告 scroll percent 未变?"}
+    H -- 是 --> I["verdict = at_boundary<br/>已到顶/底，本就不该变"]
+    H -- 否/无信息 --> J["verdict = no_visual_change"]
+```
+
+**为什么要 UIA 优先**：语义化、不依赖坐标换算、不受窗口缩放与 DPI 影响。自绘框架常不支持 `ScrollPattern`（返回 `E_INVALIDARG`），才降级到 `PostMessage`。
+
+**为什么滚动前要探测可滚性**：不支持的控件发消息等于白发，且会污染回执统计。`probe_scrollable()` 先判定，避免无意义注入。
+
+#### 12.7.4 参数与默认值
+
+| 参数 | 取值 | 默认 | 说明 |
+|---|---|---|---|
+| `direction` | `up` / `down` / `left` / `right` | **必填** | 非法值报错并列出合法取值 |
+| `amount` | `line` / `page` | `page` | `line` → UIA `SmallIncrement`；`page` → `LargeIncrement` |
+| `times` | 1 ~ 10 | `page`=1、`line`=3 | 重复次数，防一次滚过头 |
+
+**为什么 `page` 默认**：桌面长列表按屏滚更高效；`line` 留给精细调整。
+
+#### 12.7.5 锚点选择
+
+滚动是**窗口级语义**，锚点用**注入靶点客户区中心**，不用元素 label 的 `center`。后者会让人误以为「滚动某个元素」，而 `WM_MOUSEWHEEL` 走的是命中测试路由。
+
+#### 12.7.6 同源铁律：必须靠像素回执
+
+与 click 一致（`inject.rs:4-6`）：`PostMessageW` 返回值**不可信**，打错窗口也返回 `True`。滚动的 `effective` 必须由**像素回执**背书，不能只看 API 返回值。
 
 ---
 
@@ -895,7 +967,7 @@ flowchart TD
 
 | 参数 | 默认 | 取值范围 | 说明 |
 |---|---|---|---|
-| `use_ui_tree` | **true** | bool | 是否返回 UIA 元素树（与 `desktop_snapshot` 同源） |
+| `use_ui_tree` | **false**（2026-12-21 调整） | bool | 是否附带 UIA 元素树。**默认 false —— 元素树归 `desktop_snapshot`（唯一权威来源）**，本工具默认只看画面。历史：曾默认 true，导致两工具职责重叠（会话 1912c78e 实测 screenshot 37.3% + snapshot 30.5% = **67.8%** 的上下文浪费） |
 | `include_image` | **false** | bool | **true 时强制落盘并只返回 `image.saved_path` + `view_hint`，不再返回 `data_url`**（2026-12-18 形态改造，见 §15.6）。原因：base64 走文本通道（实测 0.64~0.68 tok/char），单张 65,499 字符 ≈ **43,900 tokens**；而 `recognize_image` 走多模态注入通道仅需 **671 tokens**（差 65 倍）。**默认 false 仍是最大一笔 token 节省** |
 | `region` | `None` | `[x,y,w,h]` 帧内坐标 | 裁剪区域，原点 = 根窗左上（与 `frame_bounds` 同系） |
 | `max_elements` | **80** | `1..=400`（`UIA_ELEMENT_LIMIT`，`probe.rs:781`） | 元素条数上限；默认 80 通常覆盖一屏主要可点控件，token 约为全量 1/5（`probe.rs:783-787`） |
@@ -909,7 +981,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["desktop_screenshot(args)"] --> B["plan_screenshot(api.rs)<br/>默认 use_ui_tree=true / include_image=false"]
+    A["desktop_screenshot(args)"] --> B["plan_screenshot(api.rs)<br/>默认 use_ui_tree=false / include_image=false<br/>（默认调用会报错，见 §15.4）"]
     B --> C{"include_image ?"}
     C -- false --> D["❌ 不调用 grab_frame<br/>❌ 不做 PNG 编码<br/>❌ 不落盘"]
     C -- true --> E["grab_frame → PrintWindow(PW_RENDERFULLCONTENT=2)<br/>+ 门禁(nonBlack/distinctColors) → PNG → 落盘<br/>（**不再 base64**，见 §15.6）"]
@@ -925,12 +997,39 @@ flowchart TD
 
 | 组合 | 行为 | 代码 |
 |---|---|---|
-| `use_ui_tree:false` + `include_image:false` | **必须报错**（否则返回体什么都没有） | `desktop/api.rs::plan_screenshot` 第 1 条校验 |
+| `use_ui_tree:false` + `include_image:false` | **必须报错**（否则返回体什么都没有）。⚠️ **2026-12-21 起这是「不传任何参数」的默认组合，所以默认调用会走到这条** | `desktop/api.rs::plan_screenshot` 第 1 条校验 |
 | `save:true` + `include_image:false` | **必须报错**（没有图可落盘，不得静默忽略） | `plan_screenshot` 第 3 条校验 |
 | `use_ui_tree:true` + `include_image:true` | 允许（树 + 落盘图路径一起给，token 仍便宜：图片只给路径） | — |
 | `include_image:true` + `save:false` | **必须报错**（落盘是路径传递的前置，见 §15.6.5） | `api.rs` `plan_screenshot` |
+| `use_ui_tree:true` 单独传 | 允许（只要元素树）。但**平时看结构请直接用 `desktop_snapshot`**——更快且是唯一权威来源 | — |
+| `include_image:true` 单独传 | 允许（默认路径：只看画面） | — |
 
-报错文案必须给出出路（原文）：`只要元素树请用默认值（use_ui_tree 默认为 true）；只要画面请传 include_image:true`。
+报错文案必须给出出路（2026-12-21 重写后的原文）：
+
+> 参数组合无效：本次调用什么都没要（use_ui_tree 与 include_image 均为 false），返回体将为空。要看界面结构请直接用 `desktop_snapshot`（它是元素树唯一权威来源，也更快）；要画面请传 `include_image:true`；两者都要则两个都传 true。
+
+**为什么「两参皆 false 报错」这条在本轮变得关键**：它一直存在，但因为 `use_ui_tree` 曾默认 `true` 而**从未被默认路径触发**。默认值一改，它立刻成为必走路径——这正是「空返回体 + ok:true」陷阱的最后一道防线。
+
+### 15.4.1 职责分离：为何 `use_ui_tree` 默认从 true 改成 false（2026-12-21）
+
+**会话 1912c78e 实测**：
+
+| 工具 | 次数 | 字符 | 占比 |
+|---|---|---|---|
+| `desktop_screenshot` | 12 | 71,240 | **37.3%** |
+| `desktop_snapshot` | 11 | 58,263 | **30.5%** |
+| 合计 | | | **67.8%** |
+
+**根因**：两个只读工具**都能返回元素树**，模型自然混用。行为证据——12 次 `desktop_screenshot` 里 **11 次传了 `include_image:true`**（它真正要的是画面），但每次都还拖回 4,586~8,842 字符的元素树；模型还反复调小 `max_elements`（10 种不同值）试图压体积，说明它在手动替产品做优化。
+
+**改造后的职责边界（不可混用）**：
+
+| 工具 | 默认产出 | 何时用 |
+|---|---|---|
+| `desktop_snapshot` | **元素树**（唯一权威来源） | 要 label / 要控件信息 |
+| `desktop_screenshot` | **仅画面**（`image.saved_path` + 门禁统计） | 要肉眼判断渲染/布局 |
+
+**前端面板不受影响**：`src/desktop-panel/bridge.ts` 只在显式指定时才传 `useUiTree`（注释原文：「不传 ≠ 传默认值，避免以后端默认值变化时前端把它钉死」）；Tauri command 层已显式写 `use_ui_tree:false`，与新默认值一致。
 
 > **`save:true` 的产出归属（2026-12-18 定案，同日形态改造后已修订）**：落盘到 `<tmp_root>/screenshots/desktop/<session_id>/`，属**缓存层**，受每会话 200 个 / 24 小时配额回收（见 §16.3、§16.5）。`save` 是调试辅助手段，**不是**长期证据留存通道。⚠️ 修订点：改造前此处写「面板展示走 `include_image:true` 的 `data_url` 内存通道，不依赖落盘」——**该说法已失效**，工具面不再返回 base64，面板改由 `commands.rs` 读 `saved_path` 自行编码（见 §15.6.6），因此落盘成了面板的前置。文件被回收只影响「回看已被回收的历史截图」，不影响模型链路。若需长期留存，应新增独立参数（如 `save_to_artifact:true`）走 ArtifactManager，而不得改变 `save` 现有语义。
 

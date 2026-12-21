@@ -52,9 +52,22 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    IUIAutomation, IUIAutomationElement, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, CUIAutomation, ToggleState, ToggleState_Off, ToggleState_On,
-    TreeScope_Descendants, UIA_InvokePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
+    IUIAutomation, IUIAutomationElement, IUIAutomationScrollPattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, CUIAutomation, ToggleState,
+    ToggleState_Off, ToggleState_On, TreeScope_Descendants, UIA_InvokePatternId,
+    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
+};
+/// 滚动幅度的 UIA 常量（**re-export**）。
+///
+/// 为什么 re-export：这些常量在 windows 0.61 里的路径是
+/// `windows::Win32::UI::Accessibility::ScrollAmount_*`（值是 `ScrollAmount(i32)` 的
+/// const，**不是枚举变体** —— 写成 `match state { ScrollAmount_NoAmount => ... }`
+/// 会被当作绑定模式永远命中第一条，与 ToggleState 是同一个坑）。
+/// re-export 让上层（`api.rs` / 单测）无需记 windows crate 的路径，
+/// 也把「滚动语义词汇」集中在本模块一处。
+pub use windows::Win32::UI::Accessibility::{
+    ScrollAmount, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+    ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetClientRect, GetWindowRect, GetWindowThreadProcessId,
@@ -2024,6 +2037,275 @@ unsafe fn element_from_point_inner(screen_x: i32, screen_y: i32) -> Option<HitEl
         name,
         role: normalize_role(control_type_name(control_type_id)).to_string(),
         enabled,
+    })
+}
+
+// ───────────────────────────── 滚动：UIA ScrollPattern ─────────────────────────────
+
+/// 百分比变化的判定阈值（UIA 返回 0.0~100.0 的百分比）。
+///
+/// 取 0.01 个百分点：`CurrentVerticalScrollPercent` 是浮点，同一位置重复读取可能有
+/// 末位抖动；而真实一次翻页至少变化数个百分点。0.01 既能吞掉抖动，又不会把真实滚动
+/// 误判成「没动」（后者会把正常滚动报成 `at_boundary`，是误导读模型的最坏方向）。
+pub const SCROLL_PERCENT_EPSILON: f64 = 0.01;
+
+/// 一个窗口（UIA 视角）的**可滚性**。
+///
+/// 为什么先探测再发消息：UIA 通道与 `PostMessage` 通道的代价完全不同 ——
+/// 前者直接调 provider（可能跨进程同步），后者只是投递消息。先探测能把
+/// 「这个控件根本不支持滚动」与「支持但已到边界」两种语义分开，
+/// 避免上层把 `at_boundary` 与「通道选错」混为一谈。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scrollability {
+    /// 可垂直滚动（`ScrollPattern::CurrentVerticallyScrollable`）
+    pub vertical: bool,
+    /// 可水平滚动（`ScrollPattern::CurrentHorizontallyScrollable`）
+    pub horizontal: bool,
+    /// 是否成功拿到 `ScrollPattern`（false = 该控件根本不支持滚动）
+    pub supported: bool,
+}
+
+impl Scrollability {
+    /// 该方向上是否可滚（非法 direction 一律 false）。
+    pub fn can_scroll(self, direction: &str) -> bool {
+        if !self.supported {
+            return false;
+        }
+        match direction {
+            "up" | "down" => self.vertical,
+            "left" | "right" => self.horizontal,
+            _ => false,
+        }
+    }
+
+    /// 该方向需要的滚动方式：`true` = 水平。
+    pub fn is_horizontal_direction(direction: &str) -> bool {
+        matches!(direction, "left" | "right")
+    }
+}
+
+/// 一次 UIA `ScrollPattern::Scroll()` 的结果。
+///
+/// 为什么必须带 before/after 百分比：`Scroll()` 的 `HRESULT` 只说明「调用被接受」，
+/// 到顶/底时它**同样返回 S_OK**（provider 侧不动而已）。要区分
+/// 「滚了但画面没变（如纯文本重绘慢）」与「已经到边界」，只能看百分比有没有变。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScrollOutcome {
+    /// 是否真的拿到 `ScrollPattern` 并调用了 `Scroll()`
+    pub supported: bool,
+    /// 滚动前的（垂直, 水平）百分比（0.0~100.0）；取不到时为 None
+    pub percent_before: (Option<f64>, Option<f64>),
+    /// 滚动后的（垂直, 水平）百分比；取不到时为 None
+    pub percent_after: (Option<f64>, Option<f64>),
+}
+
+impl ScrollOutcome {
+    /// 百分比前后是否真的变了。`None` = 两轴都拿不到百分比（**不可判定**，不是「没变」）。
+    ///
+    /// 注意语义：这里返回 `Some(false)` 才是「确认到边界」的证据；
+    /// `None` 必须让上层退回纯像素判定（`no_visual_change`），不能冒领 `at_boundary`。
+    pub fn percent_changed(&self) -> Option<bool> {
+        let axis = |b: Option<f64>, a: Option<f64>| -> Option<bool> {
+            match (b, a) {
+                (Some(x), Some(y)) => Some((x - y).abs() > SCROLL_PERCENT_EPSILON),
+                _ => None,
+            }
+        };
+        let v = axis(self.percent_before.0, self.percent_after.0);
+        let h = axis(self.percent_before.1, self.percent_after.1);
+        match (v, h) {
+            (Some(x), Some(y)) => Some(x || y),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        }
+    }
+}
+
+/// 「direction + line/page」→ `(horizontal, vertical)` 的 `ScrollAmount` 对。
+///
+/// 为什么返回一对而不是单个：UIA 的 `Scroll()` 要求两个轴都给值，
+/// 不走的那一轴必须显式传 `ScrollAmount_NoAmount`（**不能省略**）。
+/// 非法 direction 返回 None（由调用方报错并列合法取值）。
+pub fn scroll_amounts_for(direction: &str, page: bool) -> Option<(ScrollAmount, ScrollAmount)> {
+    let inc = if page {
+        ScrollAmount_LargeIncrement
+    } else {
+        ScrollAmount_SmallIncrement
+    };
+    let dec = if page {
+        ScrollAmount_LargeDecrement
+    } else {
+        ScrollAmount_SmallDecrement
+    };
+    let no = ScrollAmount_NoAmount;
+    match direction {
+        // verticalamount 在前还是 horizontalamount 在前：见 `Scroll()` 的签名
+        // `Scroll(horizontalamount, verticalamount)` —— 这里按 **(h, v)** 返回。
+        "up" => Some((no, dec)),
+        "down" => Some((no, inc)),
+        "left" => Some((dec, no)),
+        "right" => Some((inc, no)),
+        _ => None,
+    }
+}
+
+/// 探测某窗口的**可滚性**（UIA `ScrollPattern`）。
+///
+/// 任何失败（无 COM、无 `ScrollPattern`、属性读取失败）→ `supported: false` 且两轴 false，
+/// **绝不 panic**：这是「取证」而非「断言」，探测失败只应让上层降级到 `PostMessage`。
+///
+/// 与 [`element_from_point`] 同一线程模型：COM 初始化是线程级状态，
+/// 必须新建线程 → `CoInitializeEx(MTA)` → 查询 → `CoUninitialize`，COM 对象不逃出闭包。
+pub fn probe_scrollable(hwnd: HWND) -> Scrollability {
+    let raw = hwnd.0 as usize;
+    let handle = std::thread::Builder::new()
+        .name("desktop-uia-scroll-probe".to_string())
+        .spawn(move || {
+            let h = HWND(raw as *mut core::ffi::c_void);
+            // SAFETY: 本线程独占初始化/反初始化 COM，所有 COM 对象不逃出闭包。
+            unsafe {
+                let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let initialized = hr.is_ok();
+                let out = probe_scrollable_inner(h);
+                if initialized {
+                    CoUninitialize();
+                }
+                out
+            }
+        });
+
+    // 线程 panic / 启动失败一律降级成「不支持」，绝不向上冒 panic。
+    handle
+        .ok()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default()
+}
+
+/// SAFETY: 必须在已 `CoInitializeEx` 的线程内调用。
+unsafe fn probe_scrollable_inner(hwnd: HWND) -> Scrollability {
+    // SAFETY: 调用方保证本线程已初始化 COM（MTA）。
+    let auto: IUIAutomation = match unsafe {
+        CoCreateInstance(
+            &CUIAutomation,
+            None::<&windows::core::IUnknown>,
+            CLSCTX_INPROC_SERVER,
+        )
+    } {
+        Ok(a) => a,
+        Err(_) => return Scrollability::default(),
+    };
+
+    // SAFETY: 只读查询；句柄失效时返回 Err → 默认（不支持）。
+    let el = match unsafe { auto.ElementFromHandle(hwnd) } {
+        Ok(e) => e,
+        Err(_) => return Scrollability::default(),
+    };
+
+    // SAFETY: 只读查询 Pattern，不支持时返回 E_INVALIDARG。
+    let pattern: IUIAutomationScrollPattern =
+        match unsafe { el.GetCurrentPatternAs(UIA_ScrollPatternId) } {
+            Ok(p) => p,
+            Err(_) => return Scrollability::default(),
+        };
+
+    // SAFETY: 只读属性读取，逐项容错（读不到按「不可滚」处理）。
+    let vertical = unsafe { pattern.CurrentVerticallyScrollable() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+    let horizontal = unsafe { pattern.CurrentHorizontallyScrollable() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+
+    Scrollability {
+        vertical,
+        horizontal,
+        supported: true,
+    }
+}
+
+/// 读一次 `(垂直百分比, 水平百分比)`（失败为 None，不 panic）。
+///
+/// SAFETY: 必须在已 `CoInitializeEx` 的线程内调用，且 `pattern` 属于同一 automation 实例。
+unsafe fn read_scroll_percent(
+    pattern: &IUIAutomationScrollPattern,
+) -> (Option<f64>, Option<f64>) {
+    // SAFETY: 只读属性；不支持时返回 UIA_E_NOTSUPPORTED（→ None）。
+    let v = unsafe { pattern.CurrentVerticalScrollPercent() }
+        .ok()
+        // UIA 在「不可滚」时可能返回 -1 或 101 这类哨兵值：只接受合法区间
+        .filter(|p| (0.0..=100.0).contains(p));
+    // SAFETY: 同上。
+    let h = unsafe { pattern.CurrentHorizontalScrollPercent() }
+        .ok()
+        .filter(|p| (0.0..=100.0).contains(p));
+    (v, h)
+}
+
+/// 通过 UIA `ScrollPattern::Scroll()` 滚动一次，并带回前后百分比。
+///
+/// 返回 `None` 表示「根本没拿到 `ScrollPattern`/调用失败」→ 上层必须降级到
+/// `PostMessage` 通道。返回 `Some(ScrollOutcome { supported: true, .. })` 表示
+/// 调用真的发出去了（但**不保证画面变了** —— 到边界时 provider 静默不动）。
+pub fn scroll_via_pattern(
+    hwnd: HWND,
+    h_amount: ScrollAmount,
+    v_amount: ScrollAmount,
+) -> Option<ScrollOutcome> {
+    let raw = hwnd.0 as usize;
+    let handle = std::thread::Builder::new()
+        .name("desktop-uia-scroll".to_string())
+        .spawn(move || {
+            let h = HWND(raw as *mut core::ffi::c_void);
+            // SAFETY: 本线程独占初始化/反初始化 COM，所有 COM 对象不逃出闭包。
+            unsafe {
+                let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let initialized = hr.is_ok();
+                let out = scroll_via_pattern_inner(h, h_amount, v_amount);
+                if initialized {
+                    CoUninitialize();
+                }
+                out
+            }
+        });
+
+    handle.ok()?.join().ok().flatten()
+}
+
+/// SAFETY: 必须在已 `CoInitializeEx` 的线程内调用。
+unsafe fn scroll_via_pattern_inner(
+    hwnd: HWND,
+    h_amount: ScrollAmount,
+    v_amount: ScrollAmount,
+) -> Option<ScrollOutcome> {
+    // SAFETY: 调用方保证本线程已初始化 COM（MTA）。
+    let auto: IUIAutomation = unsafe {
+        CoCreateInstance(
+            &CUIAutomation,
+            None::<&windows::core::IUnknown>,
+            CLSCTX_INPROC_SERVER,
+        )
+    }
+    .ok()?;
+
+    // SAFETY: 只读查询。
+    let el = unsafe { auto.ElementFromHandle(hwnd) }.ok()?;
+    // SAFETY: 只读查询；不支持时返回 E_INVALIDARG → None（降级到 PostMessage）。
+    let pattern: IUIAutomationScrollPattern =
+        unsafe { el.GetCurrentPatternAs(UIA_ScrollPatternId) }.ok()?;
+
+    let percent_before = unsafe { read_scroll_percent(&pattern) };
+    // SAFETY: 传入的两个 amount 均来自本模块的 `scroll_amounts_for`（含 NoAmount 占位）。
+    unsafe { pattern.Scroll(h_amount, v_amount) }.ok()?;
+    // provider 的滚动可能是异步提交的：给一帧时间再读百分比，
+    // 否则前后百分比恒等 → 误判成 at_boundary（把正常滚动说成到边界）。
+    std::thread::sleep(Duration::from_millis(120));
+    let percent_after = unsafe { read_scroll_percent(&pattern) };
+
+    Some(ScrollOutcome {
+        supported: true,
+        percent_before,
+        percent_after,
     })
 }
 
