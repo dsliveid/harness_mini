@@ -6,11 +6,26 @@ import { dirName, samePath, type Project, type ProjectLink, type PlanMode } from
 import { askConfirm } from "./PromptModal";
 import { Markdown } from "./Markdown";
 import { ModalActions, ModalClose } from "./ModalActions";
-import { FileCode, Link2, Plus, Edit3, Trash2, Folder, Sliders, ShieldCheck, Zap } from "./Icons";
+import { FileCode, Link2, Plus, Edit3, Trash2, Folder, Sliders, ShieldCheck, Zap, List } from "./Icons";
+import {
+  LINKS_TEXT_TEMPLATE,
+  linkChangeSummary,
+  linkListsEqual,
+  parseLinks,
+  serializeLinks,
+  type ParseIssue,
+} from "../utils/projectLinks";
 
 type Tab = "constraints" | "links" | "policy";
 
+/** 关联项目视图：可视化（默认）/ 文本直编 */
+type LinksView = "visual" | "text";
+
 const inputCls = "bg-panel border border-edge rounded-lg px-2 py-1.5 text-[13px] outline-none focus:border-accent w-full";
+
+/** 分段切换按钮样式（项目约束「编辑/预览」与关联项目「可视化/文本」共用） */
+const toggleCls = (active: boolean) =>
+  `px-3 py-1.5 rounded-lg text-[12px] ${active ? "bg-panel3 text-ink" : "text-inkdim hover:text-ink"}`;
 
 /** 与后端 estimate_tokens 同口径的粗估：非 ASCII 按字计（×0.7）、ASCII 4 字符 1 token */
 function estimateTokens(s: string): number {
@@ -27,9 +42,6 @@ function estimateTokens(s: string): number {
 
 function ConstraintsPane({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const [mode, setMode] = useState<"edit" | "preview">(value.trim() ? "preview" : "edit");
-
-  const toggleCls = (active: boolean) =>
-    `px-3 py-1.5 rounded-lg text-[12px] ${active ? "bg-panel3 text-ink" : "text-inkdim hover:text-ink"}`;
 
   return (
     <div className="h-full min-h-0 flex flex-col">
@@ -79,17 +91,104 @@ function LinksPane({
   project,
   links,
   setLinks,
+  origLinks,
   onOpenConstraints,
+  view,
+  setView,
+  onParseError,
+  onTextDirty,
 }: {
   project: Project;
   links: ProjectLink[];
   setLinks: (links: ProjectLink[]) => void;
+  origLinks: ProjectLink[];
   onOpenConstraints: () => void;
+  view: LinksView;
+  setView: (v: LinksView) => void;
+  /** 上报文本模式解析错误数，外壳据此拦截「应用 / 保存」落库 */
+  onParseError: (count: number) => void;
+  /** 上报文本草稿是否存在未应用改动（含解析失败的情况），外壳据此点亮「应用」 */
+  onTextDirty: (dirty: boolean) => void;
 }) {
   const projects = useStore((s) => s.projects);
   const pushToast = useStore((s) => s.pushToast);
   // 行内表单：id 缺省 = 新增，否则为编辑该条
   const [form, setForm] = useState<{ id?: string; path: string; description: string } | null>(null);
+  // 文本模式草稿。null = 尚未进入文本模式（首次切入时由 links 序列化生成），
+  // 这样在文本模式里手改的内容不会因为可视化草稿变化而被静默覆盖。
+  const [text, setText] = useState<string | null>(null);
+  // 文本模式解析结果：null = 尚未解析（或未进入文本模式）
+  const [parsed, setParsed] = useState<{ ok: boolean; issues: ParseIssue[] } | null>(null);
+
+  /** 解析时的 id 匹配池：草稿优先于原始列表，保证「未落库的临时 id」在往返中不被重排 */
+  const matchPool = () => [...links, ...origLinks];
+
+  /**
+   * 文本草稿是否存在「未应用」状态，用于点亮「应用」按钮。
+   * 解析成功时不在这里猜：交回外壳的 linkListsEqual(links vs 已落库) 精确判定，
+   * 否则会出现「敲一个字又删回去」仍显示待应用、或改回原样却仍标脏的抖动。
+   * 解析失败时必须标脏 —— 此时 links 未被更新，但文本里确实有用户没落库的内容。
+   */
+  const syncTextDirty = (ok: boolean) => {
+    onTextDirty(!ok);
+  };
+
+  /** 重新解析文本：成功才回写可视化草稿并清零错误计数；失败保留旧草稿但上报错误数 */
+  const reparse = (value: string) => {
+    const res = parseLinks(value, { projectId: project.id, selfPath: project.path, origLinks: matchPool() });
+    setParsed({ ok: res.ok, issues: res.issues });
+    if (res.ok) setLinks(res.links);
+    onParseError(res.ok ? 0 : res.issues.length);
+    syncTextDirty(res.ok);
+    return res;
+  };
+
+  /** 可视化模式的行操作必须走它：同时让文本缓存失效，否则再切回文本会拿到过期内容 */
+  const updateLinks = (next: ProjectLink[]) => {
+    setLinks(next);
+    setText(null);
+    setParsed(null);
+    onParseError(0);
+    onTextDirty(false);
+  };
+
+  /** 落库刷新后（origLinks 引用变化）文本缓存失效，下次进文本模式用新数据重新播种 */
+  useEffect(() => {
+    setText(null);
+    setParsed(null);
+    onParseError(0);
+    onTextDirty(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [origLinks]);
+
+  /** 单一种子来源：处于文本模式且无缓存时，由当前可视化草稿无损序列化播种 */
+  useEffect(() => {
+    if (view !== "text" || text !== null) return;
+    const seeded = serializeLinks(links);
+    const res = parseLinks(seeded, { projectId: project.id, selfPath: project.path, origLinks: [...links, ...origLinks] });
+    setText(seeded);
+    setParsed({ ok: res.ok, issues: res.issues });
+    if (res.ok) setLinks(res.links);
+    onParseError(res.ok ? 0 : res.issues.length);
+    onTextDirty(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, text, links]);
+
+  /** 从文本切回可视化：必须先解析成功，否则会吞掉用户手写内容 */
+  const backToVisual = () => {
+    if (text !== null) {
+      const res = reparse(text);
+      if (!res.ok) return pushToast("文本存在格式问题，修正后才能切回可视化");
+      setForm(null);
+    }
+    setView("visual");
+  };
+
+  /** 文本变更：实时解析给错误反馈 */
+  const onTextChange = (v: string) => {
+    setText(v);
+    reparse(v);
+  };
 
   const startAdd = async () => {
     const picked = await open({ directory: true, multiple: false, title: "添加关联项目：选择目录" });
@@ -110,21 +209,24 @@ function LinksPane({
   const commitForm = () => {
     if (!form) return;
     if (form.id) {
-      setLinks(links.map((l) => (l.id === form.id ? { ...l, path: form.path, description: form.description } : l)));
+      updateLinks(links.map((l) => (l.id === form.id ? { ...l, path: form.path, description: form.description } : l)));
     } else {
-      setLinks([...links, { id: `new-${Date.now()}`, projectId: project.id, path: form.path, description: form.description, createdAt: "" }]);
+      updateLinks([...links, { id: `new-${Date.now()}`, projectId: project.id, path: form.path, description: form.description, createdAt: "" }]);
     }
     setForm(null);
   };
 
   const remove = async (l: ProjectLink) => {
     if (!(await askConfirm(`移除对「${dirName(l.path)}」的关联？点击「应用」或「保存」后生效。`, "移除"))) return;
-    setLinks(links.filter((x) => x.id !== l.id));
+    updateLinks(links.filter((x) => x.id !== l.id));
   };
 
   // 关联目录若对应本工具中的项目且已设约束 → 注入时会带上其自身约束
   const linkedHasConstraints = (path: string) =>
     projects.some((p) => samePath(p.path, path) && (p.constraints ?? "").trim().length > 0);
+
+  // 文本变化监控：始终拿「文本解析结果」与「已落库列表」比对，供底部状态栏实时展示
+  const change = linkChangeSummary(links, origLinks);
 
   return (
     <div className="h-full min-h-0 flex flex-col">
@@ -133,17 +235,71 @@ function LinksPane({
         <span className="text-[11px] text-inkdim truncate">
           新对话会一并注入关联说明；与本项目约束冲突时，以关联项目为准
         </span>
-        <button
-          className="ml-auto shrink-0 px-3 py-1.5 rounded-lg text-[12px] bg-accent/15 text-accent hover:bg-accent/25 flex items-center gap-1.5 transition-colors"
-          onClick={() => void startAdd()}
-        >
-          <Plus size={13} />
-          <span>添加关联项目</span>
-        </button>
+        <div className="ml-auto flex items-center gap-1 shrink-0">
+          <button className={toggleCls(view === "visual")} onClick={() => view === "visual" || backToVisual()}>
+            <span className="flex items-center gap-1.5">
+              <List size={13} />
+              <span>可视化</span>
+            </span>
+          </button>
+          <button className={toggleCls(view === "text")} onClick={() => setView("text")}>
+            <span className="flex items-center gap-1.5">
+              <FileCode size={13} />
+              <span>文本</span>
+            </span>
+          </button>
+        </div>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-2 pr-1">
-        {/* 添加 / 编辑表单 */}
+      {view === "text" ? (
+        <div className="flex-1 min-h-0 flex flex-col">
+          <textarea
+            className="flex-1 min-h-0 bg-panel border border-edge rounded-xl p-3 text-[13px] font-mono leading-relaxed outline-none focus:border-accent resize-none"
+            value={text ?? ""}
+            spellCheck={false}
+            placeholder={LINKS_TEXT_TEMPLATE}
+            onChange={(e) => onTextChange(e.target.value)}
+          />
+          {/* 文本变化监控：格式错误逐条列行号；格式正确则展示与已保存数据的实时差异 */}
+          {parsed && !parsed.ok ? (
+            <div className="shrink-0 mt-2 border border-red-500/40 bg-red-500/10 rounded-lg px-3 py-2 text-[11px] text-red-300 flex flex-col gap-0.5 max-h-24 overflow-y-auto">
+              <span className="font-medium">文本格式有问题，修正后才能切回可视化或应用：</span>
+              {parsed.issues.map((it, i) => (
+                <span key={i}>· {it.message}</span>
+              ))}
+            </div>
+          ) : (
+            <div className="shrink-0 mt-2 text-[11px] flex items-center gap-2 flex-wrap">
+              <span className="text-emerald-400 shrink-0">格式正确</span>
+              <span className="text-inkdim shrink-0">识别 {change.total} 个关联项目</span>
+              <span className="text-inkdim/50 shrink-0">·</span>
+              {change.changed ? (
+                <span className="flex items-center gap-1.5 shrink-0">
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400">新增 {change.added}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400">修改 {change.updated}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-red-500/15 text-red-400">删除 {change.removed}</span>
+                  <span className="text-ink/80">相对已保存数据 · 待应用</span>
+                </span>
+              ) : (
+                <span className="text-inkdim">与已保存数据一致</span>
+              )}
+              <span className="ml-auto text-inkdim/80">每块以「path: 目录」开头，其后所有行属于该块说明；「---」仅作视觉分隔</span>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="flex-1 min-h-0 flex flex-col">
+          <div className="shrink-0 flex items-center justify-end mb-2">
+            <button
+              className="px-3 py-1.5 rounded-lg text-[12px] bg-accent/15 text-accent hover:bg-accent/25 flex items-center gap-1.5 transition-colors"
+              onClick={() => void startAdd()}
+            >
+              <Plus size={13} />
+              <span>添加关联项目</span>
+            </button>
+          </div>
+          <div className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-2 pr-1">
+            {/* 添加 / 编辑表单 */}
         {form && (
           <div className="border border-accent/40 rounded-xl p-3 bg-panel flex flex-col gap-2 shrink-0">
             <div className="flex items-center gap-2 text-[12px]">
@@ -232,10 +388,12 @@ function LinksPane({
 
         {links.length === 0 && !form && (
           <div className="flex-1 flex items-center justify-center text-inkdim text-[13px]">
-            暂无关联项目。点击「添加关联项目」选择目录并撰写说明
+            暂无关联项目。点击「添加关联项目」选择目录并撰写说明，或切到「文本」直接编辑
           </div>
         )}
-      </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -343,6 +501,12 @@ export function ProjectSettingsModal() {
   const [planMode, setPlanMode] = useState<PlanMode>("standard");
   const [links, setLinks] = useState<ProjectLink[]>([]);
   const [origLinks, setOrigLinks] = useState<ProjectLink[]>([]);
+  // 关联项目视图：可视化（默认）/ 文本直编；暂不持久化，每次打开重置为可视化
+  const [linksView, setLinksView] = useState<LinksView>("visual");
+  // 文本模式解析错误数：>0 时禁止「应用 / 保存」落库，防止手写内容被静默丢弃
+  const [linksParseErrors, setLinksParseErrors] = useState(0);
+  // 文本草稿是否有未应用改动（解析失败时也算，否则「应用」会一直禁用、用户点了毫无反应）
+  const [linksTextDirty, setLinksTextDirty] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const project = projects.find((p) => p.id === projectSettingsId);
@@ -351,6 +515,8 @@ export function ProjectSettingsModal() {
   useEffect(() => {
     if (!projectSettingsId) return;
     setTab("constraints");
+    setLinksView("visual");
+    setLinksParseErrors(0);
     const currentProj = projects.find((x) => x.id === projectSettingsId);
     setConstraints(currentProj?.constraints ?? "");
     setPlanMode(currentProj?.planMode ?? "standard");
@@ -372,16 +538,24 @@ export function ProjectSettingsModal() {
   if (!projectSettingsId) return null;
   if (!project) return null; // 项目可能刚被移除
 
-  const linksEqual =
-    links.length === origLinks.length &&
-    links.every((l, i) => l.id === origLinks[i].id && l.path === origLinks[i].path && l.description === origLinks[i].description);
+  const linksEqual = linkListsEqual(links, origLinks);
   const dirty =
     constraints !== (project.constraints ?? "") ||
     planMode !== (project.planMode ?? "standard") ||
-    !linksEqual;
+    !linksEqual ||
+    linksTextDirty;
 
   // 应用：把草稿统一写入后端（约束 + 计划模式 + 关联项目增/改/删），不关闭窗口
   const apply = async (): Promise<boolean> => {
+    // 文本模式有未修复的格式错误 → 拦截落库，但要给明确反馈（否则用户以为按钮坏了）
+    if (linksParseErrors > 0) {
+      pushToast("关联项目文本存在格式问题，请先修正再应用");
+      return false;
+    }
+    if (!dirty) {
+      pushToast("暂无改动");
+      return true;
+    }
     setSaving(true);
     let ok = true;
     try {
@@ -414,11 +588,18 @@ export function ProjectSettingsModal() {
     }
     await refreshProjects();
     setSaving(false);
+    if (ok) pushToast("已应用");
     return ok;
   };
 
   // 保存：保存数据并关闭窗口；无改动时直接关闭
   const save = async () => {
+    // 文本模式有未修复的格式错误时，即使 dirty 为 false（草稿未变）也不能直接关窗，
+    // 否则用户刚手写但未通过解析的内容会随窗口一起静默消失。
+    if (linksParseErrors > 0) {
+      pushToast("关联项目文本存在格式问题，请先修正再保存");
+      return;
+    }
     if (dirty && !(await apply())) return;
     close(null);
   };
@@ -461,13 +642,26 @@ export function ProjectSettingsModal() {
             </button>
           </aside>
           <main className="flex-1 min-w-0 min-h-0 p-4">
-            {tab === "constraints" ? (
+            {/* 三个面板常驻挂载（仅隐藏）：切 tab 不卸载，避免文本模式里尚未通过解析的手写内容被丢弃 */}
+            <div className={tab === "constraints" ? "h-full min-h-0" : "hidden"}>
               <ConstraintsPane value={constraints} onChange={setConstraints} />
-            ) : tab === "policy" ? (
+            </div>
+            <div className={tab === "policy" ? "h-full min-h-0" : "hidden"}>
               <PolicyPane value={planMode} onChange={setPlanMode} />
-            ) : (
-              <LinksPane project={project} links={links} setLinks={setLinks} onOpenConstraints={() => setTab("constraints")} />
-            )}
+            </div>
+            <div className={tab === "links" ? "h-full min-h-0" : "hidden"}>
+              <LinksPane
+                project={project}
+                links={links}
+                setLinks={setLinks}
+                origLinks={origLinks}
+                onOpenConstraints={() => setTab("constraints")}
+                view={linksView}
+                setView={setLinksView}
+                onParseError={setLinksParseErrors}
+                onTextDirty={setLinksTextDirty}
+              />
+            </div>
           </main>
         </div>
         <ModalActions
