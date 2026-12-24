@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useRef, memo } from "react";
 
 import type { Message, TurnMetrics, SessionCompaction, IntentAlignmentEvent, IntentInterventionRequest } from "../types";
 
@@ -702,7 +702,7 @@ interface ExecutionProcessBlockProps {
 
 }
 
-export function ExecutionProcessBlock({
+export const ExecutionProcessBlock = memo(function ExecutionProcessBlock({
 
   steps,
 
@@ -1300,4 +1300,4 @@ export function ExecutionProcessBlock({
 
   );
 
-}
+});

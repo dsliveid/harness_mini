@@ -11,8 +11,8 @@ import { CompactedHistoryCard } from "./CompactionBanner";
 import { TruncationNoticeList } from "./TruncationNoticeCard";
 import { StepApprovalCard } from "./StepApprovalCard";
 import { ApprovalDock } from "./ApprovalDock";
-import { Bot, Plus, Sprout, ShieldCheck, AlertTriangle, Loader2, Play, RotateCcw, Zap, ChevronDown, Clock } from "./Icons";
-import { formatDuration, useElapsedMs } from "../utils/duration";
+import { Bot, Plus, Sprout, ShieldCheck, AlertTriangle, Loader2, Play, RotateCcw, Zap, ChevronDown } from "./Icons";
+import { RunningClock } from "./RunningClock";
 
 const EMPTY_PROPOSALS: any[] = [];
 const EMPTY_COMPACTIONS: any[] = [];
@@ -67,7 +67,7 @@ export function ChatView() {
   const turnMetricsMap = useMemo(() => computeTurnMetrics(msgs, running), [msgs, running]);
 
   /* ==========================================================================
-   * 对话区常驻运行计时器（2026-12-25 二次修正）
+   * 对话区常驻运行计时器（2026-12-25 二次修正 / 2026-12-25 性能修复）
    *
    * 用户诉求：计时器要「常驻在对话过程中」，而不是挂在输入框底栏。
    * 因此这里挂在 ChatView 的相对定位容器上，用 absolute 悬停 —— 滚动消息列表时
@@ -77,6 +77,12 @@ export function ChatView() {
    * 计时基准与输入框同一口径：
    *   anchor = max(最后一条 user 消息时间, 前端观测到的 running 起点)
    * 只有在「同一会话内 静止→运行」跃迁时才写本地时钟，避免切会话/重载把时长重置归零。
+   *
+   * ⚠️ 性能铁律：本组件**只计算 anchor**（低频：仅在 msgs / run 跃迁时变化），
+   * 绝不在此处调用 useElapsedMs —— tick 的 now state 一旦落在 ChatView 上，
+   * 每 500ms 就会重渲染整棵对话树（无虚拟化 + 未 memo 的子组件），
+   * 主线程饱和后连 message:final / queue:update 回调都被推迟，
+   * 表现为「运行中发消息十几秒才上屏」。实时 tick 由 <RunningClock /> 叶组件承担。
    * ======================================================================== */
   const runPrevRef = useRef<{ id: string | null; running: boolean } | null>(null);
   const [runStartAt, setRunStartAt] = useState<number | null>(null);
@@ -108,7 +114,6 @@ export function ChatView() {
     lastUserTsForTimer != null && runStartAt != null
       ? Math.max(lastUserTsForTimer, runStartAt)
       : lastUserTsForTimer ?? runStartAt;
-  const runElapsedMs = useElapsedMs(runElapsedAnchor, running);
 
   const lastMsg = msgs[msgs.length - 1];
   const isInterruptedOrFailed = useMemo(() => {
@@ -457,13 +462,10 @@ export function ChatView() {
           )}
           {/* 常驻运行计时器：钉在对话末尾，形成「消息流下方一直有计时」的观感。
               这是运行中实时计时的**唯一**出口（消息页脚已不再渲染任何实时计时）。
-              样式对齐消息页脚计时：Clock size=12 animate-spin + text-accent font-mono。 */}
-          {running && (
-            <div className="inline-flex items-center gap-1 text-[11px] text-accent font-mono select-none px-0.5 mt-0.5 animate-in fade-in duration-150">
-              <Clock size={12} className="animate-spin shrink-0" />
-              <span className="tabular-nums">正在执行... {formatDuration(runElapsedMs)}</span>
-            </div>
-          )}
+              样式对齐消息页脚计时：Clock size=12 animate-spin + text-accent font-mono。
+              ⚠️ 必须是独立叶组件：tick 的 now state 只存在于 RunningClock 内部，
+              这样 500ms 一次的刷新只重渲染这一段文本，绝不触发 ChatView 整树重渲染。 */}
+          {running && <RunningClock anchorMs={runElapsedAnchor} active={running} />}
           {/* 中断或异常失败时的恢复操作栏 */}
           {isInterruptedOrFailed && !readOnly && currentId && (
             <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-[13px] shadow-sm animate-in fade-in duration-200">

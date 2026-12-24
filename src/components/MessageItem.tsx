@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, memo } from "react";
 
 import { ipc } from "../ipc";
 
@@ -253,7 +253,7 @@ function ReasoningBlock({ text, streaming }: { text: string; streaming: boolean 
 
 
 
-export function MessageItem({
+export const MessageItem = memo(function MessageItem({
 
   msg,
 
@@ -1208,5 +1208,4 @@ export function MessageItem({
 
   return null;
 
-}
-
+});

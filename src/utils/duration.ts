@@ -49,9 +49,17 @@ export function formatClock(ms?: number | null): string {
  *                  或轮次起点的 turnStartTime —— 一律取服务端/落库时间戳，避免前端重启或
  *                  切会话后计时归零。为空时返回 0。
  * @param active    是否计时；false 时不启动定时器（无运行任务时零开销）
- * @param tickMs    刷新间隔，默认 200ms（秒级显示足够顺滑，且不会造成重渲染风暴）
+ * @param tickMs    刷新间隔，默认 500ms。
+ *
+ * ⚠️ 性能纪律（2026-12-25 修复上屏延迟时确立，务必遵守）：
+ * 1. 本 hook 会把「now」写进**调用组件自身**的 state，因此**绝不可在高层组件
+ *    （如 ChatView 根、消息列表容器）调用** —— 那会让每个 tick 都重渲染整棵子树。
+ *    正确做法是封装成独立叶组件（参考 `components/RunningClock.tsx`），
+ *    让 tick 只落在一个文本节点上。
+ * 2. 显示粒度都是「秒」（formatClock / formatDuration），500ms 足以保证秒位不跳帧，
+ *    相比 200ms 直接把定时器回调和重渲染次数降到 1/2.5。
  */
-export function useElapsedMs(startedAt?: number | null, active = true, tickMs = 200): number {
+export function useElapsedMs(startedAt?: number | null, active = true, tickMs = 500): number {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {

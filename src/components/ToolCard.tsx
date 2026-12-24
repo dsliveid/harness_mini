@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useRef, memo } from "react";
 import { ipc } from "../ipc";
 import { useStore } from "../store";
 import type { ToolEvent, Settings, Session } from "../types";
@@ -1636,7 +1636,7 @@ export function resolveEffectiveTool(ev: ToolEvent): EffectiveToolInfo {
   };
 }
 
-export function ToolCard({
+export const ToolCard = memo(function ToolCard({
   ev,
   isTurnRunning,
   isCurrentTurn,
@@ -1660,6 +1660,13 @@ export function ToolCard({
   }
 
   const output = useStore((s) => s.toolOutputs[ev.id]);
+  // 渲染期只保留尾部 200 行：长命令输出可达 KB~MB 级，split/join 全串开销明显。
+  // 原先直接写在 JSX 里导致每次渲染（含父级计时 tick 引发的重渲染）都要重算一遍，
+  // 现改为 useMemo，仅在 output 真正变化时计算。
+  const outputTail = useMemo(() => {
+    if (!output) return "";
+    return output.split("\n").slice(-200).join("\n");
+  }, [output]);
   const killCommand = useStore((s) => s.killCommand);
   const pushToast = useStore((s) => s.pushToast);
   const setLightboxImage = useStore((s) => s.setLightboxImage);
@@ -2407,7 +2414,7 @@ export function ToolCard({
             ) : null}
           </div>
           <pre className="text-[12px] font-mono whitespace-pre-wrap bg-[#111114] rounded-b-md p-2 max-h-40 overflow-y-auto text-inkdim border border-edge/60">
-            {output.split("\n").slice(-200).join("\n")}
+            {outputTail}
           </pre>
         </div>
       )}
@@ -2530,4 +2537,4 @@ export function ToolCard({
       )}
     </div>
   );
-}
+});
