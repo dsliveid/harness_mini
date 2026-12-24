@@ -79,9 +79,9 @@ pub async fn chat_stream_full(
     let mut has_completed = false;
     loop {
         let chunk_timeout = if !has_received_token {
-            std::time::Duration::from_secs(120) // 首字/首Token预填充与推理深度推演允许最长 120s（避免长上下文或握手包提前击穿超时）
+            std::time::Duration::from_secs(super::STREAM_FIRST_CHUNK_TIMEOUT_SECS) // 首字/首 Token：长上下文 prefill 与深度推演需要更宽裕的窗口
         } else {
-            std::time::Duration::from_secs(60)  // 吐字中途若停顿 60s 判定网络半开挂死
+            std::time::Duration::from_secs(super::STREAM_IDLE_TIMEOUT_SECS)      // 吐字中途若停顿过久判定网络半开挂死
         };
 
         let chunk = match tokio::time::timeout(chunk_timeout, stream.next()).await {
@@ -89,9 +89,9 @@ pub async fn chat_stream_full(
             Ok(None) => break,
             Err(_) => {
                 let reason = if !has_received_token {
-                    "首字等待超时 (120s 无响应)"
+                    format!("首字等待超时 ({}s 无响应)", super::STREAM_FIRST_CHUNK_TIMEOUT_SECS)
                 } else {
-                    "数据块传输停滞 (60s 无新数据)"
+                    format!("数据块传输停滞 ({}s 无新数据)", super::STREAM_IDLE_TIMEOUT_SECS)
                 };
                 return Err(format!("流读取失败: 网络响应超时（{reason}），远程模型服务停止响应"));
             }

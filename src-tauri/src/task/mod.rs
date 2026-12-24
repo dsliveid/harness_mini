@@ -80,6 +80,55 @@ pub fn recover_orphaned_tasks(conn: &rusqlite::Connection) -> Result<usize, Stri
     Ok(n)
 }
 
+/// 静默退役旧长任务：仅终止其守护进程并落库为 cancelled，**绝不动主会话的 run**。
+///
+/// ## 为什么不能复用 [`cancel_long_task`]（2026-12-23 修复）
+/// `cancel_long_task` 内部会调用 `agent::stop_session_ext(app, &session_id, true)`，
+/// 级联 abort 主会话当前 run 及其所有在飞子 Agent。
+///
+/// 但本函数的使用场景是「模型在**自己的 run 里**调用 `control_long_task(start)` 来切换长任务」，
+/// 此时 abort 的正是执行该工具的那个 run 本身 —— 形成**自杀式中断**。
+/// 实证（会话 2862f0af…）：旧长任务被 takeover 时 `runs.status=cancelled, duration_ms=0`，
+/// 模型思考被打断，随后守护进程注入自治脉冲，用户看到「提示突然出现 + 思考消失 + 从零重来」。
+///
+/// 因此接管路径只做三件事：发 Cancel 信号让旧守护进程退出 → 改 DB 状态 → 广播 task:update。
+/// 不发 `run:status=idle`（避免前端误判运行态），不调 `stop_session_ext`（保住在飞 run 与子任务）。
+fn retire_long_task_quietly(app: &AppHandle, task_id: &str) {
+    send_control_signal(task_id, DaemonControlSignal::Cancel { reason: Some("被新的长任务接管".into()) });
+    let state = app.state::<crate::AppState>();
+    let updated = state.with_task_db(task_id, |conn| {
+        let mut t = store::get_long_task(conn, task_id)?.ok_or_else(|| "长任务不存在".to_string())?;
+        if t.status != "completed" && t.status != "cancelled" {
+            t.status = "cancelled".to_string();
+            t.updated_at = store::now();
+            store::update_long_task(conn, &t)?;
+        }
+        Ok(t)
+    });
+    if let Ok(t) = updated {
+        // 诊断留痕：谁被谁接管了。这是「模型重复 start 导致自我切换」的证据锚点 ——
+        // 历史上该路径还会顺带 abort 主会话 run（自杀式中断），现已改为静默接管。
+        let _ = state.with_session_db(&t.session_id, |conn| {
+            store::push_diag(
+                conn,
+                &t.session_id,
+                None,
+                store::diag_kind::TASK_TAKEOVER,
+                store::diag_severity::WARN,
+                serde_json::json!({
+                    "retiredTaskId": task_id,
+                    "retiredGoal": t.goal,
+                    "retiredStatus": t.status,
+                    "retiredStep": t.current_step,
+                    "note": "旧长任务被新长任务静默接管（仅改状态，不中止主会话 run）",
+                }),
+            );
+            Ok::<(), String>(())
+        });
+        let _ = app.emit("task:update", &t);
+    }
+}
+
 /// 启动新的长任务（主会话单轨自治推进 + 后台守护进程控制）
 pub fn start_long_task(
     app: AppHandle,
@@ -89,10 +138,13 @@ pub fn start_long_task(
 ) -> Result<LongTask, String> {
     let state = app.state::<crate::AppState>();
 
-    // 若当前会话已有正在运行或挂起的长任务，优雅终止旧任务守护；终态任务（completed/cancelled）绝不误杀
+    // 若当前会话已有正在运行或挂起的长任务，静默退役旧任务守护；终态任务（completed/cancelled）绝不误杀。
+    // ⚠️ 必须用 retire_long_task_quietly 而非 cancel_long_task：后者会 stop_session_ext 掉
+    // 主会话当前 run —— 而本函数常常正是在那个 run 内部（control_long_task 工具）被调用的，
+    // 会把自己中止掉（2026-12-23 修复：自杀式中断根因）。
     if let Ok(Some(old_active)) = get_active_task(&app, &session_id) {
         if old_active.status == "running" || old_active.status == "planning" || old_active.status == "paused" {
-            let _ = cancel_long_task(&app, &old_active.id);
+            retire_long_task_quietly(&app, &old_active.id);
         }
     }
 
@@ -158,7 +210,7 @@ pub fn start_long_task(
         // 步骤11：长任务与消息路由到会话专属库（无 bundle 时回落 catalog）
         store::create_long_task(conn, &task)?;
         let prompt_text = format!(
-            "🎯 **启动长任务自治推进模式**\n\n            **总目标**：{}\n\n            【长任务自主协同准则】：\n            1. 当前会话已进入后台守护进程驱动的长任务模式，主会话享有全量历史上下文与单轨决策权；\n            2. 请依据前文完整的工程全貌与盘点结论，直接思考并展开第一阶段工作；\n            3. 【严格防 Token 膨胀机制】：若涉及大范围文件探索、具体代码编写、测试调试等重度施工，**请务必调用 `spawn_subagent` 委派给独立子沙箱执行**，主会话只接收交付工件摘要；\n            4. 当全部目标已彻底完成并通过自检验收后，请在回复末尾明确输出 `🎯 **长任务全部目标达成**`，守护进程将自动结案。",
+            "🎯 **启动长任务自治推进模式**\n\n            **总目标**：{}\n\n            【长任务自主协同准则】：\n            1. 当前会话已进入后台守护进程驱动的长任务模式，主会话享有全量历史上下文与单轨决策权；\n            2. 请依据前文完整的工程全貌与盘点结论，直接思考并展开第一阶段工作；\n            3. 【严格防 Token 膨胀机制】：若涉及大范围文件探索、具体代码编写、测试调试等重度施工，**请务必调用 `spawn_subagent` 委派给独立子沙箱执行**，主会话只接收交付工件摘要；\n            4. 当全部目标已彻底完成并通过自检验收后，请在回复末尾明确输出 `🎯 **长任务全部目标达成**`，守护进程将自动结案；\n            5. 【严禁重复启动】：长任务已由系统启动完毕，**严禁再次调用 `control_long_task(action:\"start\")`**（该操作会切换长任务并打断当前推理）。若需暂停或结案，只会用到 `pause` / `complete`。",
             effective_goal
         );
         store::new_message(conn, &session_id, "user", Some(prompt_text), false)

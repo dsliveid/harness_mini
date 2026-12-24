@@ -2115,8 +2115,36 @@ export const useStore = create<Store>((set, get) => ({
 
   async reloadMessages(id) {
     try {
+      // 覆盖前先落盘内存里的流式增量：DB 只在「步骤结束」才一次性写 reasoning/content，
+      // 而 messages:changed 触发的整表替换会用 DB 旧值盖掉屏幕上正在生长的文字，
+      // 表现为「思考过程突然消失」（2026-12-23 修复）。
+      const streamingId = activeStreamBuffer?.sessionId === id
+        ? activeStreamBuffer.messageId
+        : undefined;
+      if (streamingId) flushStreamBuffer(get, set);
+
       const msgs = await ipc.getMessages(id, undefined, 200);
-      set((st) => ({ messages: { ...st.messages, [id]: sortMessages(normalizeMessageAttachments(msgs)) } }));
+      set((st) => {
+        const prev = st.messages[id] ?? [];
+        const next = sortMessages(normalizeMessageAttachments(msgs)) as Message[];
+        // 仍在流式接收的那条消息：若内存版本内容更长（DB 尚未落库或只落了半截），保留内存版本。
+        if (streamingId) {
+          const inMem = prev.find((m) => m.id === streamingId);
+          if (inMem) {
+            const idx = next.findIndex((m) => m.id === streamingId);
+            const sizeOf = (m: Message) => (m.content?.length ?? 0) + (m.reasoning?.length ?? 0);
+            if (idx >= 0) {
+              if (sizeOf(inMem) > sizeOf(next[idx])) {
+                next[idx] = { ...next[idx], content: inMem.content, reasoning: inMem.reasoning };
+              }
+            } else {
+              // DB 里还没这条占位消息，绝不能丢掉
+              next.push(inMem);
+            }
+          }
+        }
+        return { messages: { ...st.messages, [id]: sortMessages(next) } };
+      });
     } catch (e) {
       get().pushToast(String(e));
     }

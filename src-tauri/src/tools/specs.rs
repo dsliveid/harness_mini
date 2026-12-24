@@ -466,6 +466,25 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "diagnose_session",
+            description: "会话运行取证：读取本会话的运行诊断证据链（run_diagnostics），自动归因为可读结论并附带证据 id 与处置建议。当用户反馈「莫名其妙中断 / 思考突然消失 / 冒出不该有的提示 / 长任务不推进」时，**先调用本工具取证再解释原因**，不要凭猜测回答；也可用于自查自己上一轮是否被中断。",
+            risk: Risk::ReadOnly,
+            scope: ToolScope::Universal,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "可选：要取证的会话 ID；缺省为当前会话。可用于诊断父会话或子任务会话"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "可选：读取最近多少条诊断记录，默认 300，上限 5000"
+                    }
+                }
+            }),
+        },
+        ToolSpec {
             name: "compact_context",
             description: "主动压缩当前会话的上下文历史。当对话轮次过多、上下文负载过高，或者用户明确指示压缩/总结上下文时调用该工具。系统将把先前的历史消息总结为结构化备忘录并替换早期消息，以释放大量 Token 空间。支持传入 focus 参数指明需要重点保留的技术细节。",
             risk: Risk::ReadOnly,
@@ -491,7 +510,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                     "action": {
                         "type": "string",
                         "enum": ["start", "pause", "complete"],
-                        "description": "控制动作：start(启动长任务守护推进), pause(遇到阻断性前置未知/需等待用户确认时安全挂起), complete(总目标已达成宣告结案)"
+                        "description": "控制动作：start(启动长任务守护推进；**长任务已在运行时严禁重复调用**，启动应由用户通过 /goal 发起), pause(遇到阻断性前置未知/需等待用户确认时安全挂起), complete(总目标已达成宣告结案)"
                     },
                     "reason": {
                         "type": "string",

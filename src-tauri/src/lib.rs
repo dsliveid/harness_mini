@@ -22,6 +22,8 @@ pub mod policy;
 pub mod protocol;
 mod secrets;
 pub mod server;
+/// 会话运行取证与自动归因（run_diagnostics 的可读化层）
+pub mod diag;
 pub mod session_bundle;
 pub mod single_instance;
 /// 数据目录独占锁：崩溃未读对账的多实例防误判
@@ -1112,6 +1114,7 @@ pub fn run() {
             commands::mark_session_read,
             commands::set_active_session,
             commands::continue_turn,
+            commands::diagnose_session,
             commands::list_subagents,
             commands::list_collaborators,
             commands::list_subprocesses,

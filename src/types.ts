@@ -1971,6 +1971,37 @@ export interface TaskSubItem {
   scopePath?: string | null;
 }
 
+/** 会话运行取证结论（后端 diag::Finding 的前端映射） */
+export interface DiagnosisFinding {
+  title: string;
+  detail: string;
+  /** 可信度：直接证据 / 综合推断 */
+  confidence: string;
+  /** 关联证据记录 id，可回查原始 detail */
+  evidenceIds: number[];
+  suggestion: string;
+}
+
+/** 一条原始诊断事件 */
+export interface DiagnosisEvent {
+  id: number;
+  kind: string;
+  severity: string;
+  runId: string | null;
+  createdAt: string;
+  detail: unknown;
+}
+
+/** diagnose_session 返回体 */
+export interface SessionDiagnosis {
+  sessionId: string;
+  eventCount: number;
+  findings: DiagnosisFinding[];
+  /** 可整段复制的完整 markdown 报告 */
+  markdown: string;
+  events: DiagnosisEvent[];
+}
+
 export interface LongTask {
   id: string;
   sessionId: string;

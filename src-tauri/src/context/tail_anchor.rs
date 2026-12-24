@@ -83,7 +83,8 @@ pub fn build_runtime_anchor(
             > 2. 宏观勘察严格限制在 3 步内；严禁在原地反复只读读盘或犹豫徘徊；\n\
             > 3. 若遇到关键阻断性前置条件不确定，请停下来向用户提问求证，并调用 `control_long_task(action: \"pause\", reason: \"...\")` 安全挂起；\n\
             > 4. 若为次要非阻断疑点，记录为备注直接跳过并坚决继续推进；\n\
-            > 5. 目标全部完成后，总结验收证据并调用 `control_long_task(action: \"complete\")` 结案归档。"
+            > 5. 目标全部完成后，总结验收证据并调用 `control_long_task(action: \"complete\")` 结案归档；\n\
+            > 6. 【严禁重复启动】：长任务已在推进中，**严禁调用 `control_long_task(action: \"start\")`** —— 重复启动会切换长任务并无谓打断当前推理；启动只能由用户在输入框用 /goal 发起。"
         ));
     }
 

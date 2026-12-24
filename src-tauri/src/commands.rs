@@ -1331,6 +1331,24 @@ pub fn continue_turn(app: AppHandle, session_id: String) -> Result<(), String> {
     agent::continue_turn(&app, &session_id)
 }
 
+/// 会话运行取证：把 run_diagnostics 证据链归因为可读结论。
+///
+/// 返回 `{ sessionId, eventCount, findings[], markdown, events[] }`：
+/// - `findings` 是**已翻译成人话的结论**（含证据 id 与处置建议），日常排查直接看这个；
+/// - `events` 是原始证据流，需要深挖时按 id 回查；
+/// - `markdown` 是可整段复制进 issue 的完整报告。
+///
+/// `limit` 为读取最近多少条诊断记录（默认 300，足够覆盖一个长任务的完整历程）。
+#[tauri::command]
+pub async fn diagnose_session(
+    state: State<'_, crate::AppState>,
+    session_id: String,
+    limit: Option<i64>,
+) -> Result<serde_json::Value, String> {
+    let limit = limit.unwrap_or(300).clamp(1, 5000);
+    state.with_session_db(&session_id, |conn| crate::diag::diagnose(conn, &session_id, limit))
+}
+
 #[tauri::command]
 pub fn list_subagents(state: State<'_, crate::AppState>, parent_session_id: String) -> Result<Vec<Session>, String> {
     // 先在锁内取纯数据，再出块 enrich（enrich 内含 with_session_db，持锁调用会死锁）

@@ -153,6 +153,30 @@ fn init(conn: &Connection) -> Result<(), String> {
           PRIMARY KEY (session_id, key)
         );
 
+        -- 运行诊断证据链（可诊断性基础设施，2026-12-23）
+        --
+        -- ## 为什么需要这张表
+        -- 排查「长任务莫名中断 / 思考消失」时，决定性信息（run 结束原因、守护进程注入脉冲时
+        -- 四条守卫各取什么值、流式重试有没有清空 reasoning）**全部只存在于内存里，一过就没**：
+        --   · runs 表只有 done/failed，区分不了 delivered / 截断 / 空回复 / 传输超时；
+        --   · session_kv.termination_cause 是单键覆盖写，只留最后一次，历史全丢；
+        --   · 脉冲注入决策完全无痕 —— 这正是用户感受「莫名」的根源。
+        -- 本表把这些决策点结构化落库，使问题可 SQL 复盘、可跨会话对比、可自动归因。
+        --
+        -- ## 纪律
+        -- 纯旁路：所有写入必须 `let _ =` 吞错，诊断失败绝不能影响主流程。
+        CREATE TABLE IF NOT EXISTS run_diagnostics (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          run_id TEXT,
+          kind TEXT NOT NULL,
+          severity TEXT NOT NULL DEFAULT 'info',
+          detail TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_run_diag_session ON run_diagnostics(session_id, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_run_diag_kind ON run_diagnostics(kind, severity);
+
         CREATE TABLE IF NOT EXISTS secrets (
           id TEXT PRIMARY KEY,
           enc TEXT NOT NULL
@@ -4867,6 +4891,97 @@ pub fn all_running_runs(conn: &Connection) -> Result<Vec<(String, String)>, Stri
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+// ---------- 运行诊断证据链（run_diagnostics） ----------
+
+/// 诊断事件类型常量。集中定义，避免各处字符串漂移导致取证时漏查。
+pub mod diag_kind {
+    /// 一轮 run 开始
+    pub const RUN_STARTED: &str = "run_started";
+    /// 一轮 run 结束（含结束原因、duration、active_run 状态）
+    pub const RUN_ENDED: &str = "run_ended";
+    /// active_run 身份比对判定（防止旧 run 覆盖新 run 占位）
+    pub const ACTIVE_RUN_GUARD: &str = "active_run_guard";
+    /// 自治脉冲被注入
+    pub const PULSE_INJECTED: &str = "pulse_injected";
+    /// 自治脉冲被某条守卫拦下
+    pub const PULSE_SUPPRESSED: &str = "pulse_suppressed";
+    /// 流式异常（首字/中途超时、重试回滚清空内容）
+    pub const STREAM_ANOMALY: &str = "stream_anomaly";
+    /// 长任务被新的长任务接管
+    pub const TASK_TAKEOVER: &str = "task_takeover";
+    /// 命令执行停滞（进程存活但长时间无输出，或 CPU 零增长）
+    pub const COMMAND_STALLED: &str = "command_stalled";
+}
+
+/// 诊断事件严重度
+pub mod diag_severity {
+    pub const INFO: &str = "info";
+    pub const WARN: &str = "warn";
+    pub const ERROR: &str = "error";
+}
+
+/// 一条诊断记录
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RunDiagnostic {
+    pub id: i64,
+    pub session_id: String,
+    pub run_id: Option<String>,
+    pub kind: String,
+    pub severity: String,
+    /// JSON 字符串：判据取值 + 结论，供自动归因与人工复盘
+    pub detail: String,
+    pub created_at: String,
+}
+
+/// 写入一条诊断记录（**纯旁路**，失败静默忽略）。
+///
+/// 调用方纪律：本函数内部已吞掉所有错误，调用处无需 `let _ =`，但也不要依赖其成功。
+pub fn push_diag(conn: &Connection, session_id: &str, run_id: Option<&str>, kind: &str, severity: &str, detail: serde_json::Value) {
+    let _ = conn.execute(
+        "INSERT INTO run_diagnostics(session_id, run_id, kind, severity, detail, created_at)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![session_id, run_id, kind, severity, detail.to_string(), now()],
+    );
+}
+
+/// 读取某会话最近 N 条诊断记录（按 id 倒序，最新在前）。
+pub fn list_diag(conn: &Connection, session_id: &str, limit: i64) -> Result<Vec<RunDiagnostic>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, session_id, run_id, kind, severity, detail, created_at
+             FROM run_diagnostics WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![session_id, limit], |r| {
+            Ok(RunDiagnostic {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                run_id: r.get(2)?,
+                kind: r.get(3)?,
+                severity: r.get(4)?,
+                detail: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+/// 清理某会话的旧诊断记录，只保留最近 `keep` 条（防长期运行无限膨胀）。
+pub fn trim_diag(conn: &Connection, session_id: &str, keep: i64) {
+    let _ = conn.execute(
+        "DELETE FROM run_diagnostics WHERE session_id = ?1 AND id NOT IN (
+             SELECT id FROM run_diagnostics WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2
+         )",
+        params![session_id, keep],
+    );
 }
 
 // ---------- session kv ----------

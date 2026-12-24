@@ -27,6 +27,16 @@ pub async fn run_task_loop(app: AppHandle, mut task: LongTask, rx: watch::Receiv
 
     let mut idle_consecutive_ticks = 0usize;
 
+    // 诊断留痕小工具：把守护进程每次守卫判定落库（纯旁路，失败静默）。
+    // 这是「自治脉冲为什么被注入 / 为什么没被注入」的唯一证据来源 ——
+    // 用户感受的「莫名」，本质就是这条决策链过去完全无痕。
+    let diag = |kind: &'static str, severity: &'static str, detail: serde_json::Value| {
+        let _ = state.with_session_db(&session_id, |conn| {
+            store::push_diag(conn, &session_id, None, kind, severity, detail);
+            Ok::<(), String>(())
+        });
+    };
+
     loop {
         // 1. 响应控制信道指令（强类型信号分流与终态保护）
         let signal = rx.borrow().clone();
@@ -136,9 +146,19 @@ pub async fn run_task_loop(app: AppHandle, mut task: LongTask, rx: watch::Receiv
             })
             .unwrap_or(None);
 
-        if let Some((role, content)) = last_message_info {
+        if let Some((role, content)) = last_message_info.clone() {
             // 若最后一轮消息是 user，说明上一轮指令仍在排队或等待模型初次响应，绝不可重复叠加自治推进脉冲！
             if role == "user" {
+                diag(
+                    store::diag_kind::PULSE_SUPPRESSED,
+                    store::diag_severity::INFO,
+                    json!({
+                        "gate": "last_role_is_user",
+                        "lastRole": role,
+                        "lastLen": content.chars().count(),
+                        "hint": "末条是 user，可能是上一轮脉冲尚未被消费；跳过以免叠加",
+                    }),
+                );
                 tokio::time::sleep(Duration::from_millis(800)).await;
                 continue;
             }
@@ -150,12 +170,22 @@ pub async fn run_task_loop(app: AppHandle, mut task: LongTask, rx: watch::Receiv
                 || content.contains("【长任务结案报告】")
                 || content.contains("长任务已全部达成")
             ) {
+                diag(
+                    store::diag_kind::PULSE_SUPPRESSED,
+                    store::diag_severity::INFO,
+                    json!({ "gate": "task_completed_marker", "hint": "检测到结案标记，正常收尾" }),
+                );
                 let _ = crate::task::complete_long_task(&app, &task_id, Some("长任务已由主会话推进完成并通过自检验收"), None);
                 return;
             }
 
             // 识别是否停下等待人工确认（不确定性二元决策门禁，自动安全挂起防止后台空转催促）
             if role == "assistant" && is_waiting_for_user_confirmation(&content) {
+                diag(
+                    store::diag_kind::PULSE_SUPPRESSED,
+                    store::diag_severity::INFO,
+                    json!({ "gate": "waiting_for_user_confirmation", "hint": "模型在等人工裁决，自动挂起" }),
+                );
                 task.status = "paused".to_string();
                 task.updated_at = store::now();
                 let _ = state.with_session_db(&session_id, |conn| store::update_long_task(conn, &task));
@@ -171,6 +201,28 @@ pub async fn run_task_loop(app: AppHandle, mut task: LongTask, rx: watch::Receiv
             let _ = state.with_session_db(&session_id, |conn| store::update_long_task(conn, &task));
         }
         let _ = app.emit("task:update", &task);
+
+        // 诊断留痕：脉冲注入前的完整判据快照。
+        // 排查「莫名冒出提示」时，看这一条就能立刻知道当时四条守卫各取什么值。
+        {
+            let (last_role, last_len) = match last_message_info.as_ref() {
+                Some((r, c)) => (r.clone(), c.chars().count()),
+                None => ("none".to_string(), 0),
+            };
+            diag(
+                store::diag_kind::PULSE_INJECTED,
+                store::diag_severity::WARN,
+                json!({
+                    "isRunActive": is_running,
+                    "idleTicks": idle_consecutive_ticks,
+                    "lastRole": last_role,
+                    "lastLen": last_len,
+                    "taskStatus": task.status,
+                    "currentStep": task.current_step,
+                    "hint": "四条守卫全部通过，注入自治推进脉冲",
+                }),
+            );
+        }
 
         // 驱动主会话进入下一轮自治推进
         idle_consecutive_ticks = 0;

@@ -166,6 +166,33 @@ pub fn is_run_active(state: &crate::AppState, session_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 判断收尾的 run 是否有权清空 `SessionHandle.active_run`（纯函数，便于单测）。
+///
+/// ## 为什么必须做身份比对（2026-12-23 修复）
+/// 历史实现是「`run_loop` 退出就无条件写 None」。当用户/工具在旧 run 仍在飞时抢先拉起新 run
+/// （典型：模型在 run 内调用 `control_long_task(start)` 触发长任务接管）时，会出现：
+/// 1. `stop_session_ext` 把 active_run `take()` 成 None；
+/// 2. 新 run 的 `spawn_session_task` 立刻置 `Some("starting")`；
+/// 3. **旧 run 收尾**再写一次 None —— 把新 run 的占位覆盖掉。
+/// 后果：长任务守护进程的 `is_run_active` 读到 false，0.6 秒内即判定「空闲」并注入自治脉冲，
+/// 表现为「模型正在思考，突然冒出提示并从零重来」。
+///
+/// 规则：
+/// - 当前值与自己的 run_id 相同 → 有权清（本 run 正常收尾）
+/// - 当前值是占位 `"starting"` → 有权清（本 run 没能建成 run，必须放开，否则会话永久卡「运行中」）
+/// - 当前值是**别人的** run_id → 无权清（绝不能打断别人的运行态）
+/// - 已是 None → 幂等跳过
+pub fn should_clear_active_run(current: Option<&str>, mine: Option<&str>) -> bool {
+    match current {
+        None => false,
+        Some(ACTIVE_RUN_STARTING) => true,
+        Some(cur) => mine.is_some_and(|m| m == cur),
+    }
+}
+
+/// `active_run` 的「已占位但尚未创建 run 记录」哨兵值。
+pub const ACTIVE_RUN_STARTING: &str = "starting";
+
 /// 是否存在任意正在运行的会话任务（切换数据目录前须确认全部空闲）
 pub fn any_run_active(state: &crate::AppState) -> bool {
     state
@@ -185,7 +212,7 @@ pub fn spawn_session_task(app: AppHandle, session_id: String, trigger: Option<St
             // 当前会话已有正在执行的 run，绝对不并发拉起第二个 run_loop，严禁覆盖现有 abort handle！
             return;
         }
-        *h.active_run.lock() = Some("starting".into());
+        *h.active_run.lock() = Some(ACTIVE_RUN_STARTING.into());
     }
     let app2 = app.clone();
     let sid2 = session_id.clone();
@@ -876,7 +903,7 @@ pub fn continue_turn_autonomous(app: &AppHandle, session_id: &str) -> Result<(),
         let msgs = state.with_session_db(session_id, |conn| store::all_messages(conn, session_id))?;
         let last_msg = msgs.last();
 
-        let prompt = match last_msg {
+        let prompt: String = match last_msg {
             Some(m) if m.role == "tool" => {
                 "请根据上述工具执行结果，继续自主推进长任务目标。".into()
             }
@@ -888,8 +915,33 @@ pub fn continue_turn_autonomous(app: &AppHandle, session_id: &str) -> Result<(),
             }
         };
 
+        let branch = match last_msg.as_ref().map(|m| m.role.as_str()) {
+            Some("tool") => "tool",
+            Some("assistant") => "assistant",
+            _ => "other",
+        };
+        // 先克隆一份用于留痕：prompt 在下一步会被 move 进 new_message
+        let prompt_for_diag = prompt.clone();
         let new_m = state.with_session_db(session_id, |conn| store::new_message(conn, session_id, "user", Some(prompt), false))?;
         state.cache_message_session(&new_m.id, session_id);
+        // 诊断留痕：记录实际注入的脉冲分支（tool / assistant / other），
+        // 与 loop_runner 的 pulse_injected 配对，才能还原「为什么是这一种措辞」。
+        let _ = state.with_session_db(session_id, |conn| {
+            store::push_diag(
+                conn,
+                session_id,
+                None,
+                store::diag_kind::PULSE_INJECTED,
+                store::diag_severity::WARN,
+                json!({
+                    "phase": "inject",
+                    "branch": branch,
+                    "messageId": new_m.id,
+                    "prompt": prompt_for_diag,
+                }),
+            );
+            Ok::<(), String>(())
+        });
         (new_m.id.clone(), new_m)
     };
 
@@ -931,6 +983,11 @@ pub fn extract_jev_intent(raw_text: &str) -> (bool, String) {
 async fn run_loop(app: AppHandle, session_id: String, mut trigger: Option<String>) {
     let state = app.state::<crate::AppState>();
     let mut last_outcome = RunOutcome::Done;
+    // 本 run_loop 自己最后一次成功创建的 run_id。
+    // 收尾清 `active_run` 时用它做身份比对：只有当前登记的就是自己的 run 才有权清，
+    // 否则会把后起的 run（如长任务接管时新 spawn 的那一个）的占位覆盖掉，
+    // 导致守护进程误判空闲并注入自治脉冲（2026-12-23 修复）。
+    let mut last_run_id: Option<String> = None;
     // 本次 run_loop 中**最后一次 run 自己的**终止归因。
     // 绝不能另行回读 session_kv —— 那是跨 run 的持久通道，可能残留历史 run 的旧值
     // （2026-12-11 bug：llm_transport 重试成功后旧值未被清除，导致正常完成被误判为中断）。
@@ -969,9 +1026,35 @@ async fn run_loop(app: AppHandle, session_id: String, mut trigger: Option<String
             Ok(rid)
         }).ok().flatten();
         let Some(run_id) = run_id else { break };
-        if let Some(h) = state.handles.lock().get(&session_id) {
-            *h.active_run.lock() = Some(run_id.clone());
-        }
+        let active_run_before = {
+            let handles = state.handles.lock();
+            match handles.get(&session_id) {
+                Some(h) => {
+                    let mut g = h.active_run.lock();
+                    let prev = g.clone();
+                    *g = Some(run_id.clone());
+                    prev
+                }
+                None => None,
+            }
+        };
+        last_run_id = Some(run_id.clone());
+        // 诊断留痕：本轮 run 开始（含触发来源与占位前的 active_run 值）
+        let _ = state.with_session_db(&session_id, |conn| {
+            store::push_diag(
+                conn,
+                &session_id,
+                Some(&run_id),
+                store::diag_kind::RUN_STARTED,
+                store::diag_severity::INFO,
+                json!({
+                    "runId": run_id,
+                    "triggerId": trigger_id,
+                    "activeRunBefore": active_run_before,
+                }),
+            );
+            Ok::<(), String>(())
+        });
         let _ = state.emit(
             "run:status",
             &json!({
@@ -1058,13 +1141,74 @@ async fn run_loop(app: AppHandle, session_id: String, mut trigger: Option<String
         if outcome == RunOutcome::Done {
             crate::memory::trigger_auto_distillation(app.clone(), session_id.clone(), run_id.clone());
         }
+        // 诊断留痕：本轮 run 结束。这是排查「莫名中断」最核心的一条证据——
+        // runs 表只有 done/failed，无法区分 delivered / 截断 / 空回复 / 传输超时，
+        // 而这里的 termination 是唯一知道真实原因的地方（内存里一过就没）。
+        let _ = state.with_session_db(&session_id, |conn| {
+            store::push_diag(
+                conn,
+                &session_id,
+                Some(&run_id),
+                store::diag_kind::RUN_ENDED,
+                match outcome {
+                    RunOutcome::Done => store::diag_severity::INFO,
+                    RunOutcome::Failed => store::diag_severity::ERROR,
+                },
+                json!({
+                    "runId": run_id,
+                    "terminationReason": termination.reason().as_str(),
+                    "terminationCause": termination.termination_cause(),
+                    "recoverable": termination.is_recoverable(),
+                    "outcome": status,
+                    "durationMs": run_duration_ms,
+                    "totalTokens": run_tokens.total_tokens,
+                    "completionTokens": run_tokens.completion_tokens,
+                    "lastAssistantId": last_assistant_id,
+                }),
+            );
+            Ok::<(), String>(())
+        });
         // 失败时不再自动消费队列，等待用户处理
         if outcome == RunOutcome::Failed {
             break;
         }
     }
-    if let Some(h) = state.handles.lock().get(&session_id) {
-        *h.active_run.lock() = None;
+    // 收尾清 active_run 必须做身份比对：只清属于自己的那个 run。
+    // 否则会覆盖后起 run（长任务接管 / 新用户消息抢先 spawn）的占位，导致守护进程误判空闲。
+    {
+        let current = state.handles.lock().get(&session_id).and_then(|h| h.active_run.lock().clone());
+        let decision = should_clear_active_run(current.as_deref(), last_run_id.as_deref());
+        if let Some(h) = state.handles.lock().get(&session_id) {
+            let mut guard = h.active_run.lock();
+            if decision {
+                *guard = None;
+            }
+        }
+        // 诊断留痕：身份比对结果。decision=false 且 current≠mine 时，
+        // 说明**成功阻止了一次误清**（历史 bug 正是这里无条件清空导致的）。
+        let guard_run = last_run_id.clone();
+        let _ = state.with_session_db(&session_id, |conn| {
+            store::push_diag(
+                conn,
+                &session_id,
+                guard_run.as_deref(),
+                store::diag_kind::ACTIVE_RUN_GUARD,
+                if decision { store::diag_severity::INFO } else { store::diag_severity::WARN },
+                json!({
+                    "currentActiveRun": current,
+                    "myRunId": guard_run,
+                    "decision": decision,
+                    "note": if decision {
+                        "本 run 有权清空 active_run"
+                    } else if current.is_some() {
+                        "已阻止误清：active_run 属于其他 run，若强行清空会导致守护进程误判空闲并注入自治脉冲"
+                    } else {
+                        "active_run 已为空，幂等跳过"
+                    },
+                }),
+            );
+            Ok::<(), String>(())
+        });
     }
     state.snapshot.finish_run(&session_id);
     // 兜底：任务被中止（stop）时走不到 finish_run，把残留的 running run 标记为 interrupted，
@@ -1968,11 +2112,31 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
         for attempt in 1..=max_stream_attempts {
             if attempt > 1 {
                 // 回滚上一次尝试中刷入数据库与界面的半截内容
+                let cleared_content_chars = buf2.lock().len();
+                let cleared_reasoning_chars = rbuf2.lock().len();
                 buf2.lock().clear();
                 rbuf2.lock().clear();
                 let _ = state.with_session_db(session_id, |conn| {
                     let _ = store::update_message_content(conn, &assistant_id, "", None);
                     let _ = store::update_message_reasoning(conn, &assistant_id, "");
+                    // 诊断留痕：本次回滚把多少字内容/思考擦掉了。
+                    // 这是「思考为什么消失」的直接证据——若 cleared_reasoning_chars > 0，
+                    // 且用户反馈「思考突然没了」，即可确定为重试回滚所致。
+                    store::push_diag(
+                        conn,
+                        session_id,
+                        Some(run_id),
+                        store::diag_kind::STREAM_ANOMALY,
+                        store::diag_severity::WARN,
+                        json!({
+                            "phase": "retry_rollback",
+                            "attempt": attempt,
+                            "messageId": assistant_id,
+                            "clearedContentChars": cleared_content_chars,
+                            "clearedReasoningChars": cleared_reasoning_chars,
+                            "hint": "重试前清空上一轮半截内容；若思考在此消失，根因即为此处回滚",
+                        }),
+                    );
                     Ok::<(), String>(())
                 });
                 let _ = app.emit(
@@ -2160,6 +2324,28 @@ async fn run_once(app: &AppHandle, session_id: &str, run_id: &str, trigger_id: &
                     // 之一才算"网络错误"，DNS/代理类瞬态故障不命中就被判为不可恢复，
                     // 表现为「1 次请求、0 token、1.7 秒即 failed」，退避重试表形同虚设。
                     let class = llm_error::classify_llm_error(&e);
+                    // 诊断留痕：LLM 流式失败（含首字/中途超时、连接中断、解码失败）。
+                    // 这是排查「莫名中断」的第二大证据源：超时语义（首字 vs 中途）
+                    // 只在错误文案里，必须结构化落库才能事后区分是 prefill 太慢还是链路挂死。
+                    let _ = state.with_session_db(session_id, |conn| {
+                        store::push_diag(
+                            conn,
+                            session_id,
+                            Some(run_id),
+                            store::diag_kind::STREAM_ANOMALY,
+                            if class.is_retryable() { store::diag_severity::WARN } else { store::diag_severity::ERROR },
+                            json!({
+                                "phase": "llm_error",
+                                "attempt": attempt,
+                                "retryable": class.is_retryable(),
+                                "class": class.label(),
+                                "error": &e,
+                                "firstChunkTimeoutSecs": crate::protocol::STREAM_FIRST_CHUNK_TIMEOUT_SECS,
+                                "idleTimeoutSecs": crate::protocol::STREAM_IDLE_TIMEOUT_SECS,
+                            }),
+                        );
+                        Ok::<(), String>(())
+                    });
                     if class.is_retryable() {
                         llm_failures += 1;
                         // 是否真正重试、退避多久，唯一由恢复策略表裁决（含次数上限）
@@ -3615,6 +3801,21 @@ mod tests {
         let cjk = estimate_tokens("一二三四五六七八九十");
         let ascii = estimate_tokens("abcdefghij");
         assert!(cjk > ascii);
+    }
+
+    #[test]
+    fn test_should_clear_active_run_identity_guard() {
+        // 当前登记的就是自己的 run → 有权清（正常收尾）
+        assert!(should_clear_active_run(Some("run-a"), Some("run-a")));
+        // 当前是"starting"占位 → 有权清（本 run 没建成 run，必须放开避免会话永久卡"运行中"）
+        assert!(should_clear_active_run(Some(ACTIVE_RUN_STARTING), Some("run-a")));
+        assert!(should_clear_active_run(Some(ACTIVE_RUN_STARTING), None));
+        // 当前是别人的 run → 绝对无权清（否则会打断后起 run，守护进程误判空闲）
+        assert!(!should_clear_active_run(Some("run-b"), Some("run-a")));
+        // 本 run 从未创建记录，但登记的是别人的 run → 同样无权清
+        assert!(!should_clear_active_run(Some("run-b"), None));
+        // 已被别人清空 → 幂等跳过
+        assert!(!should_clear_active_run(None, Some("run-a")));
     }
 
     #[test]

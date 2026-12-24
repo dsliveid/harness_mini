@@ -93,6 +93,39 @@ pub(crate) async fn read_memory_tool(args: &Value, ctx: &ToolCtx) -> Result<Stri
     crate::memory::read_memory(&ctx.workspace, topic)
 }
 
+/// 会话运行取证工具：把 run_diagnostics 证据链归因为可读结论。
+///
+/// 存在意义：让 **Agent 自己** 在遇到「我刚才是不是被中断了 / 为什么冒出提示」时
+/// 能直接取证，而不是靠猜。用户也可以显式要求 Agent 调用它。
+pub(crate) async fn diagnose_session_tool(args: &Value, ctx: &ToolCtx) -> Result<String, String> {
+    let host = ctx
+        .host
+        .as_ref()
+        .ok_or("缺少 host 上下文，无法执行 diagnose_session")?;
+    let state = host.app.state::<crate::AppState>();
+    // session_id 参数缺省为当前会话；允许显式指定以诊断父会话/子会话
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| host.session_id.clone());
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(300)
+        .clamp(1, 5000);
+
+    let result = state.with_session_db(&session_id, |conn| {
+        crate::diag::diagnose(conn, &session_id, limit)
+    })?;
+
+    let markdown = result
+        .get("markdown")
+        .and_then(|v| v.as_str())
+        .unwrap_or("（无报告内容）");
+    Ok(markdown.to_string())
+}
+
 // ---------- 任务方案计划中枢工具实现 ----------
 
 pub(crate) async fn create_plan_tool(args: &Value, ctx: &ToolCtx) -> Result<String, String> {

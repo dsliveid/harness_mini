@@ -196,6 +196,12 @@ export const ipc = {
   stopRun: (sessionId: string) => invoke<void>("stop_run", { sessionId }),
   retryTurn: (sessionId: string) => invoke<void>("retry_turn", { sessionId }),
   continueTurn: (sessionId: string) => invoke<void>("continue_turn", { sessionId }),
+  /** 会话运行取证：把 run_diagnostics 证据链归因为可读结论（含证据 id 与建议） */
+  diagnoseSession: (sessionId: string, limit?: number) =>
+    invoke<import("./types").SessionDiagnosis>("diagnose_session", {
+      sessionId,
+      limit: limit ?? null,
+    }),
   // 协作者与子进程协作
   listCollaborators: (parentSessionId: string) =>
     invoke<Session[]>("list_collaborators", { parentSessionId }),

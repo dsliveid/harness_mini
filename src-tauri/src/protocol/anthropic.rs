@@ -98,8 +98,28 @@ pub async fn chat_stream_full(
     let mut result = LlmResult::default();
     let mut calls: Vec<Option<ToolCallAcc>> = Vec::new();
 
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("流读取失败: {e}"))?;
+    // 超时策略与 OpenAI Chat 协议对齐（唯一来源：protocol::STREAM_*_TIMEOUT_SECS）。
+    // 历史实现是裸 `stream.next().await`，没有任何超时：一旦链路半开（连接在、数据不再来），
+    // 这一步会永久挂住，表现为「界面一直停在思考中、长任务也永不推进」且无任何错误提示。
+    let mut has_received_token = false;
+    loop {
+        let chunk_timeout = if !has_received_token {
+            std::time::Duration::from_secs(super::STREAM_FIRST_CHUNK_TIMEOUT_SECS)
+        } else {
+            std::time::Duration::from_secs(super::STREAM_IDLE_TIMEOUT_SECS)
+        };
+        let chunk = match tokio::time::timeout(chunk_timeout, stream.next()).await {
+            Ok(Some(c)) => c.map_err(|e| format!("流读取失败: {e}"))?,
+            Ok(None) => break,
+            Err(_) => {
+                let reason = if !has_received_token {
+                    format!("首字等待超时 ({}s 无响应)", super::STREAM_FIRST_CHUNK_TIMEOUT_SECS)
+                } else {
+                    format!("数据块传输停滞 ({}s 无新数据)", super::STREAM_IDLE_TIMEOUT_SECS)
+                };
+                return Err(format!("流读取失败: 网络响应超时（{reason}），远程模型服务停止响应"));
+            }
+        };
         buffer.extend_from_slice(&chunk);
 
         while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
@@ -152,6 +172,7 @@ pub async fn chat_stream_full(
                             "text_delta" => {
                                 if let Some(text) = delta.get("text").and_then(|s| s.as_str()) {
                                     if !text.is_empty() {
+                                        has_received_token = true;
                                         result.content.push_str(text);
                                         on_text(text);
                                     }
@@ -160,6 +181,7 @@ pub async fn chat_stream_full(
                             "thinking_delta" => {
                                 if let Some(thinking) = delta.get("thinking").and_then(|s| s.as_str()) {
                                     if !thinking.is_empty() {
+                                        has_received_token = true;
                                         result.reasoning.push_str(thinking);
                                         on_reasoning(thinking);
                                     }
@@ -167,6 +189,7 @@ pub async fn chat_stream_full(
                             }
                             "input_json_delta" => {
                                 if let Some(partial) = delta.get("partial_json").and_then(|s| s.as_str()) {
+                                    has_received_token = true;
                                     if idx < calls.len() {
                                         if let Some(ref mut call) = calls[idx] {
                                             call.args.push_str(partial);

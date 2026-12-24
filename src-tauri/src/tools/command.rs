@@ -94,6 +94,88 @@ pub fn is_process_alive(pid: u32) -> bool {
     }
 }
 
+/// 采样进程累积 CPU 时间（毫秒）。返回 `None` 表示无法采样（进程不存在或权限不足）。
+///
+/// 【为什么需要这个 —— 它是区分「真在计算」与「死等」的唯一直接证据】
+/// 实测案例：`cargo test` 卡住时，cargo 与测试二进制两个进程都**存活**，
+/// 但 CPU 累积值在 10 秒内**增量为 0**。仅凭「PID 存活 + 无输出」无法区分
+/// 「正在做长计算（如链接、跑大测试）」还是「死锁/阻塞在锁或 IO 上」，
+/// 而 CPU 增量能一锤定音：增量 > 0 就是真在干活，恒为 0 就是死等。
+///
+/// 调用方应**间隔采样两次**再比较（如相隔 5s），单次绝对值无意义。
+pub fn sample_process_cpu_ms(pid: u32) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut std::ffi::c_void;
+            fn GetProcessTimes(
+                hProcess: *mut std::ffi::c_void,
+                lpCreationTime: *mut FILETIME,
+                lpExitTime: *mut FILETIME,
+                lpKernelTime: *mut FILETIME,
+                lpUserTime: *mut FILETIME,
+            ) -> i32;
+            fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct FILETIME {
+            dw_low_date_time: u32,
+            dw_high_date_time: u32,
+        }
+        impl FILETIME {
+            fn to_u64(&self) -> u64 {
+                ((self.dw_high_date_time as u64) << 32) | self.dw_low_date_time as u64
+            }
+        }
+        // PROCESS_QUERY_LIMITED_INFORMATION 足以查询 GetProcessTimes
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut created = FILETIME::default();
+            let mut exited = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            let ok = GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user);
+            let _ = CloseHandle(h);
+            if ok == 0 {
+                return None;
+            }
+            // FILETIME 单位是 100ns，换算成毫秒
+            Some((kernel.to_u64() + user.to_u64()) / 10_000)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// 一次性进程诊断快照：供「命令卡死」时输出可复制的证据。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProcSnapshot {
+    pub pid: u32,
+    pub alive: bool,
+    /// 累积 CPU 毫秒（None = 无法采样）
+    pub cpu_ms: Option<u64>,
+}
+
+/// 采样一组 PID 的存活与 CPU 快照。
+pub fn snapshot_processes(pids: &[u32]) -> Vec<ProcSnapshot> {
+    pids.iter()
+        .map(|&pid| ProcSnapshot {
+            pid,
+            alive: is_process_alive(pid),
+            cpu_ms: sample_process_cpu_ms(pid),
+        })
+        .collect()
+}
+
 /// 将子进程挂载到系统级 Job Object，确保主进程意外退出或崩溃时内核级联强杀孤儿进程
 #[cfg(windows)]
 pub fn assign_pid_to_job(pid: u32) {
@@ -315,6 +397,8 @@ pub(crate) async fn run_command(
     // 因此本循环必须显式接住它并 break —— 否则 `job.status()` 仍是 Running，
     // 循环会继续傻等到 deadline，run_command 路径就等于白等一整段预算。
     let mut probe_resolved = false;
+    // 停滞证据：由等待循环带出，最终拼进返回体
+    let mut stall_report: Option<super::command_job::StallReport> = None;
     let final_status: super::command_job::JobStatus = if explicit_background {
         job.status()
     } else {
@@ -339,6 +423,11 @@ pub(crate) async fn run_command(
                     probe_resolved = true;
                     break out.status;
                 }
+                if out.stall.is_some() {
+                    // 停滞：带上证据收敛返回，不傻等满预算
+                    stall_report = out.stall;
+                    break out.status;
+                }
             } else {
                 tokio::select! {
                     // 有新行 → 转发给前端后继续等（不返回）
@@ -353,6 +442,10 @@ pub(crate) async fn run_command(
                     out = job.wait_until_terminal(Duration::from_millis(200)) => {
                         if out.resolved_by_pid_probe {
                             probe_resolved = true;
+                            break out.status;
+                        }
+                        if out.stall.is_some() {
+                            stall_report = out.stall;
                             break out.status;
                         }
                     }
@@ -372,8 +465,39 @@ pub(crate) async fn run_command(
 
     // 关键：此处读取输出发生在「终态之后」（串行不变式保证其完整）
     let output = job.output_snapshot();
+    // 停滞事件落库：让 diagnose_session 能直接看到「哪个命令卡住了、卡在哪个 PID」
+    if let Some(ref s) = stall_report {
+        if let Some(host) = ctx.host.as_ref() {
+            let state = host.app.state::<crate::AppState>();
+            let sid = host.session_id.clone();
+            let job_id = job.id.clone();
+            let cmd = job.command.clone();
+            let _ = state.with_session_db(&sid, |conn| {
+                crate::store::push_diag(
+                    conn,
+                    &sid,
+                    None,
+                    crate::store::diag_kind::COMMAND_STALLED,
+                    crate::store::diag_severity::WARN,
+                    serde_json::json!({
+                        "jobId": job_id,
+                        "command": cmd,
+                        "pid": s.pid,
+                        "silenceMs": s.silence_ms,
+                        "thresholdMs": s.threshold_ms,
+                        "cpuMs": s.cpu_ms,
+                        "outputLen": job.output_len(),
+                        "hint": "命令进程存活但长时间无输出且 CPU 零增长，属死锁/阻塞等待",
+                    }),
+                );
+                Ok::<(), String>(())
+            });
+        }
+    }
     // 诊断尾注：如实告知「输出可能被截断 / 管道滞留」，正常情况为空串
     let diag_note = super::command_job::diagnostic_note(&job, probe_resolved);
+    // 停滞尾注：进程活着但不动了的完整证据（这是排查「命令卡死」的核心信息）
+    let stall_note = super::command_job::stall_note(&stall_report);
     match final_status {
         super::command_job::JobStatus::Exited(_) if probe_resolved => {
             // PID 兜底收敛：进程已确认退出，但退出码未知（管道滞留，见诊断尾注）
@@ -391,15 +515,15 @@ pub(crate) async fn run_command(
         super::command_job::JobStatus::TimedOut => {
             // 等待预算耗尽：作业仍在后台存活（未被杀），如实告知并给出续等指引
             let tail = super::command_job::tail_lines(&output, 40);
-            Ok(format!("{}{diag_note}", super::command_job::background_hint(&job, &tail)))
+            Ok(format!("{}{diag_note}{stall_note}", super::command_job::background_hint(&job, &tail)))
         }
         super::command_job::JobStatus::SpawnFailed => {
             Err(format!("{output}\n[命令启动失败]{diag_note}"))
         }
         super::command_job::JobStatus::Running => {
-            // 池式等待未在预算内结束 / 显式后台：作业存活，返回句柄与续取指引
+            // 池式等待未在预算内结束 / 显式后台 / 停滞提前收敛：作业存活，返回句柄与续取指引
             let tail = super::command_job::tail_lines(&output, 40);
-            Ok(format!("{}{diag_note}", super::command_job::background_hint(&job, &tail)))
+            Ok(format!("{}{diag_note}{stall_note}", super::command_job::background_hint(&job, &tail)))
         }
     }
 }
@@ -479,7 +603,12 @@ pub(crate) async fn wait_command(args: &Value, ctx: &ToolCtx) -> Result<String, 
                 body.push_str("\n[作业已结束（启动失败）]");
             }
             _ => {
-                body.push_str("\n[作业已结束]");
+                if outcome.stall.is_some() {
+                    // 停滞提前收敛：如实说明「不是还在算，而是等不到」
+                    body.push_str("\n[疑似卡死] 进程仍存活但长时间无输出且 CPU 零增长，已提前返回证据以便排查。");
+                } else {
+                    body.push_str("\n[作业尚未结束]");
+                }
             }
         }
     }
@@ -487,6 +616,38 @@ pub(crate) async fn wait_command(args: &Value, ctx: &ToolCtx) -> Result<String, 
         &job,
         outcome.resolved_by_pid_probe,
     ));
+    // 停滞诊断段：把「卡住了」变成「卡在哪、是不是真在算」
+    body.push_str(&super::command_job::stall_note(&outcome.stall));
+    // 停滞事件落库：让 diagnose_session 能直接看到命令卡点
+    if let Some(ref s) = outcome.stall {
+        if let Some(host) = ctx.host.as_ref() {
+            let state = host.app.state::<crate::AppState>();
+            let sid = host.session_id.clone();
+            let job_id = job.id.clone();
+            let cmd = job.command.clone();
+            let _ = state.with_session_db(&sid, |conn| {
+                crate::store::push_diag(
+                    conn,
+                    &sid,
+                    None,
+                    crate::store::diag_kind::COMMAND_STALLED,
+                    crate::store::diag_severity::WARN,
+                    serde_json::json!({
+                        "jobId": job_id,
+                        "command": cmd,
+                        "pid": s.pid,
+                        "silenceMs": s.silence_ms,
+                        "thresholdMs": s.threshold_ms,
+                        "cpuMs": s.cpu_ms,
+                        "outputLen": job.output_len(),
+                        "phase": "wait_command",
+                        "hint": "命令进程存活但长时间无输出且 CPU 零增长，属死锁/阻塞等待",
+                    }),
+                );
+                Ok::<(), String>(())
+            });
+        }
+    }
     Ok(truncate_result(&body))
 }
 

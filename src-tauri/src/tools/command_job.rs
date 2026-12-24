@@ -52,6 +52,39 @@ pub const DRAIN_GRACE_MS: u64 = 2000;
 /// - 走到的都是 drain 被卡住的病态场景，1.5s 的确认延迟可换来「绝不误判提前返回」。
 pub const PID_VANISH_CONFIRM_TICKS: u32 = 3;
 
+/// 「输出停滞」判定阈值（秒）：进程仍存活，但连续这么久没有任何新输出。
+///
+/// 【为什么需要它 —— 命令卡死的第二形态，与 pipe_stalled 完全不同】
+/// `pipe_stalled` 处理的是「进程已死、管道被孙进程占住」；
+/// 但真正让用户崩溃的是另一种：**进程活着、CPU 却几乎不增长、输出也停了**。
+/// 实证案例：`cargo test` 跑一次后永不返回，2 个进程（cargo / 测试二进制）都存活，
+/// CPU 累积值在 10 秒内增量为 0 —— 典型阻塞等待（锁、IO、COM）。
+/// 旧实现只看 PID 是否存活，因此这种情况只能傻等到 deadline，
+/// 返回一句「仍在运行」，对排查毫无帮助。
+///
+/// 取值 120s：编译/测试类命令偶有长间隙（链接、跑大测试），阈值太小会误报；
+/// 120s 无任何一行输出已足够说明「不正常」。
+pub const OUTPUT_STALL_THRESHOLD_SECS: u64 = 120;
+
+/// 判定「CPU 没有实质进展」的使用率上限（百分比）。
+///
+/// 【为什么不能要求 CPU 增量绝对为 0】（实测教训）
+/// 最初用「两次采样 CPU 差值 == 0」判定死等，但实测 `ping -n 60 127.0.0.1`
+/// 在 1.5 秒内仍消耗了 15ms CPU（每秒发包的内核活动）。
+/// 真实卡死场景同理：进程常有心跳、定时器、日志轮转等微小活动，
+/// 绝对零增长几乎不出现，用 `== 0` 会大量漏报。
+///
+/// 因此改用**使用率**：`Δcpu / Δwall < 1%` 即认定「不是在算，而是在等」。
+/// 这个判据对「真在编译/测试」是安全的：那种场景 CPU 使用率通常 > 30%。
+pub const STALL_CPU_USAGE_PERCENT: u64 = 1;
+
+/// CPU 使用率的采样窗口（毫秒）。
+///
+/// 两次采样间隔太短时，`Δcpu/Δwall` 会被取整误差主导（1ms/1ms 算成 100%）。
+/// 取 2s：既能与 500ms 的等待 tick 兼容（4 个 tick 成一次判定），
+/// 也不会让停滞判定拖太久。
+pub const STALL_CPU_SAMPLE_WINDOW_MS: u64 = 2000;
+
 /// 作业诊断标志：供返回体**如实告知**「输出可能不完整」的具体原因。
 #[derive(Default)]
 pub struct JobDiagnostics {
@@ -59,6 +92,8 @@ pub struct JobDiagnostics {
     pub output_truncated: AtomicBool,
     /// 子进程已退出/被终止，但其派生的孙进程仍持有管道写端，EOF 在宽限内未到达
     pub pipe_stalled: AtomicBool,
+    /// 进程仍存活但已长时间无任何新输出（卡死嫌疑），值为「无输出累计毫秒数」
+    pub output_stalled_ms: AtomicU64,
 }
 
 /// 作业状态机（单向推进，终态不再改变）。
@@ -115,8 +150,10 @@ pub struct CommandJob {
     stop: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     /// 终止意图（None = 尚未请求终止）；供监控任务判定终态类别
     stop_kind: Arc<Mutex<Option<StopKind>>>,
-    /// 诊断标志（输出截断 / 管道滞留）
+    /// 诊断标志（输出截断 / 管道滞留 / 输出停滞）
     diag: Arc<JobDiagnostics>,
+    /// 最后一次收到输出的时刻（用于判定「进程活着但不再输出」）
+    last_output_at: Arc<Mutex<Instant>>,
     started_at: Instant,
     created_seq: u64,
 }
@@ -195,6 +232,11 @@ impl CommandJob {
         let mut rx = self.status.clone();
         // PID 消失的连续确认计数（仅在「进程已不可见但无终态」时才累加）
         let mut vanish_ticks: u32 = 0;
+        // 停滞判定的 CPU 基线：(采样的时刻, 累积 CPU 毫秒)
+        let mut stall_cpu_baseline: Option<(Instant, u64)> = None;
+        let mut stall_reported = false;
+        // 最近一次算出的 CPU 使用率（百分比），随停滞报告一起带出
+        let mut last_usage_pct: Option<u64> = None;
         loop {
             let status = *rx.borrow();
             if status.is_terminal() {
@@ -204,6 +246,7 @@ impl CommandJob {
                     waited_ms: started.elapsed().as_millis() as u64,
                     timed_out: false,
                     resolved_by_pid_probe: false,
+                    stall: None,
                 };
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -214,6 +257,8 @@ impl CommandJob {
                     waited_ms: started.elapsed().as_millis() as u64,
                     timed_out: true,
                     resolved_by_pid_probe: false,
+                    // 超时返回时若同时处于停滞，把停滞证据一并带出（这是排查卡死的关键）
+                    stall: self.build_stall_report_with(stall_reported, last_usage_pct),
                 };
             }
             // 500ms 自旋（与 wait_subagents 同频），不作死等，保证能及时感知终态
@@ -232,6 +277,7 @@ impl CommandJob {
                         waited_ms: started.elapsed().as_millis() as u64,
                         timed_out: !st.is_terminal(),
                         resolved_by_pid_probe: false,
+                        stall: None,
                     };
                 }
                 Err(_) => {
@@ -239,6 +285,48 @@ impl CommandJob {
                     if let Some(pid) = self.pid {
                         if super::command::is_process_alive(pid) {
                             vanish_ticks = 0;
+                            // 进程存活但已长时间无输出 → 采集 CPU 使用率作为「真计算 vs 死等」的证据。
+                            if !stall_reported && self.output_stalled() {
+                                self.refresh_stall_diag();
+                                if let Some(cpu) = super::command::sample_process_cpu_ms(pid) {
+                                    let now = Instant::now();
+                                    match stall_cpu_baseline {
+                                        None => {
+                                            // 首 tick 记基线，下一 tick 再算使用率
+                                            stall_cpu_baseline = Some((now, cpu));
+                                        }
+                                        Some((base_at, base_cpu)) => {
+                                            let wall_ms =
+                                                now.duration_since(base_at).as_millis() as u64;
+                                            let delta = cpu.saturating_sub(base_cpu);
+                                            // 采样窗口太短则使用率不可信，先累积
+                                            if wall_ms >= STALL_CPU_SAMPLE_WINDOW_MS {
+                                                let pct = if wall_ms > 0 {
+                                                    (delta * 100 / wall_ms).min(100)
+                                                } else {
+                                                    100
+                                                };
+                                                last_usage_pct = Some(pct);
+                                                if pct < STALL_CPU_USAGE_PERCENT {
+                                                    // CPU 使用率极低 + 无输出 ⇒ 判定死等，立刻收敛返回，
+                                                    // 不再傻等满 deadline（这正是 cargo test 卡死的形态）
+                                                    stall_reported = true;
+                                                    return PollOutcome {
+                                                        status: JobStatus::Running,
+                                                        output_len: self.output_len(),
+                                                        waited_ms: started.elapsed().as_millis() as u64,
+                                                        timed_out: false,
+                                                        resolved_by_pid_probe: false,
+                                                        stall: self.build_stall_report_with(true, Some(pct)),
+                                                    };
+                                                }
+                                                // CPU 有实质使用 ⇒ 确实在干活，刷新基线继续等
+                                                stall_cpu_baseline = Some((now, cpu));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         } else {
                             vanish_ticks += 1;
                             if vanish_ticks >= PID_VANISH_CONFIRM_TICKS {
@@ -250,6 +338,7 @@ impl CommandJob {
                                     waited_ms: started.elapsed().as_millis() as u64,
                                     timed_out: false,
                                     resolved_by_pid_probe: true,
+                                    stall: None,
                                 };
                             }
                         }
@@ -262,6 +351,25 @@ impl CommandJob {
         }
     }
 
+    /// 构造停滞诊断报告（`None` 表示未停滞），可显式传入已算好的 CPU 使用率。
+    ///
+    /// 报告内容是**可直接粘贴进 issue 的证据**：PID、存活状态、CPU 累积与使用率、静默时长，
+    /// 并给出「CPU 使用率极低 ⇒ 死等」的判定依据，而不是让用户面对一句「仍在运行」猜谜。
+    fn build_stall_report_with(&self, forced: bool, usage_pct: Option<u64>) -> Option<StallReport> {
+        if !forced && !self.output_stalled() {
+            return None;
+        }
+        let pid = self.pid?;
+        let cpu_ms = super::command::sample_process_cpu_ms(pid);
+        Some(StallReport {
+            pid,
+            silence_ms: self.silence_ms(),
+            threshold_ms: OUTPUT_STALL_THRESHOLD_SECS * 1000,
+            cpu_ms,
+            cpu_usage_percent: usage_pct,
+        })
+    }
+
     /// 输出是否已因超过上限而被截断（后续输出被读取后丢弃）。
     pub fn output_truncated(&self) -> bool {
         self.diag.output_truncated.load(Ordering::Relaxed)
@@ -272,14 +380,88 @@ impl CommandJob {
         self.diag.pipe_stalled.load(Ordering::Relaxed)
     }
 
+    /// 当前「已有多久没有新输出」（毫秒）。
+    pub fn silence_ms(&self) -> u64 {
+        self.last_output_at.lock().elapsed().as_millis() as u64
+    }
+
+    /// 是否判定为「进程仍存活但长时间无输出」（卡死嫌疑）。
+    ///
+    /// 与 [`Self::pipe_stalled`] 的区别：那个是「进程已死、管道滞留」；
+    /// 这个是「进程活着但没动静」，两者成因与处置完全不同。
+    pub fn output_stalled(&self) -> bool {
+        self.status() == JobStatus::Running
+            && self.silence_ms() >= OUTPUT_STALL_THRESHOLD_SECS * 1000
+    }
+
+    /// 刷新停滞诊断值（在等待循环的每个 tick 调用，保持 `output_stalled_ms` 与真实时间同步）。
+    pub fn refresh_stall_diag(&self) {
+        if self.status() == JobStatus::Running {
+            self.diag
+                .output_stalled_ms
+                .store(self.silence_ms(), Ordering::Relaxed);
+        }
+    }
+
+    /// 停滞诊断值的当前快照（毫秒；0 表示未标记）。
+    pub fn stall_diag_ms(&self) -> u64 {
+        self.diag.output_stalled_ms.load(Ordering::Relaxed)
+    }
+
     /// 当前累积输出的字节长度（用于判断「是否有新内容」）。
     pub fn output_len(&self) -> usize {
         self.output.lock().len()
     }
 }
 
+/// 停滞诊断报告：进程活着但长时间无输出时的可复制证据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StallReport {
+    /// 被观测的进程 PID
+    pub pid: u32,
+    /// 已静默时长（毫秒）
+    pub silence_ms: u64,
+    /// 判定阈值（毫秒），便于读者判断严重程度
+    pub threshold_ms: u64,
+    /// 累积 CPU 时间（毫秒）；`None` 表示无法采样
+    pub cpu_ms: Option<u64>,
+    /// 采样窗口内的 CPU 使用率（百分比，0~100）；`None` 表示无法计算
+    pub cpu_usage_percent: Option<u64>,
+}
+
+impl StallReport {
+    /// 生成面向模型/用户的中文诊断说明。
+    ///
+    /// 这一段存在的唯一目的：**把「卡住了」变成「卡在哪、是不是真在算」**。
+    /// 没有它，调用方只能看到一句「仍在运行」，除了继续空等什么也做不了。
+    pub fn describe(&self) -> String {
+        let cpu = match (self.cpu_ms, self.cpu_usage_percent) {
+            (Some(ms), Some(pct)) => format!(
+                "采样窗口内累积 CPU {ms}ms、使用率 {pct}%（低于 {}% 判为「不是在算」）",
+                STALL_CPU_USAGE_PERCENT
+            ),
+            (Some(ms), None) => format!("累积 CPU {ms}ms（未取得使用率）"),
+            _ => "CPU 时间无法采样（可能权限不足）".to_string(),
+        };
+        format!(
+            "[命令停滞诊断] pid={} 已静默={}ms（阈值 {}ms），{}\n\
+             判定：进程**仍存活**但长时间无任何输出，且 CPU 使用率极低 —— 属于「不是算不动，而是等不到」，\
+             典型成因为死锁、锁竞争（数据库/文件锁）、交互式等待输入或 COM/IO 阻塞。\n\
+             建议：\n\
+             1) 先用 list_command_jobs 确认该作业确实还在；\n\
+             2) 若确认无进展，用 kill_command(job_id) 定向终止（精确 PID，勿按进程名通配）；\n\
+             3) 若是测试类命令卡死，可改用 `-- --test-threads=1` 对比，即可区分「并发竞态」与「单点阻塞」；\n\
+             4) 排查并发资源冲突：同机残留实例常共用同名 SQLite（WAL 模式）或 .instance_lock，会互相锁等待。",
+            self.pid,
+            self.silence_ms,
+            self.threshold_ms,
+            cpu
+        )
+    }
+}
+
 /// 等待结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollOutcome {
     pub status: JobStatus,
     pub output_len: usize,
@@ -289,6 +471,8 @@ pub struct PollOutcome {
     pub timed_out: bool,
     /// 是否由「PID 存活探测兜底」收敛（进程已消失但管道滞留，输出可能不完整）
     pub resolved_by_pid_probe: bool,
+    /// 停滞证据（`Some` 表示「进程活着但不动了」，这是排查卡死的核心信息）
+    pub stall: Option<StallReport>,
 }
 
 /// 作业注册表：随 `AppState` 存活，跨 run 保留（这正是「后台作业」能续取结果的前提）。
@@ -441,6 +625,8 @@ pub async fn spawn_job(
     let diag: Arc<JobDiagnostics> = Arc::new(JobDiagnostics::default());
     let job_id = uuid::Uuid::new_v4().to_string();
     let seq = registry.seq.fetch_add(1, Ordering::Relaxed);
+    // 最后一次输出时刻：初始为「刚启动」，用于判定「进程活着但不再输出」
+    let last_output_at: Arc<Mutex<Instant>> = Arc::new(Mutex::new(Instant::now()));
 
     // 两路输出读取器：**必须立刻 spawn 成独立任务开始运行**。
     //
@@ -455,9 +641,10 @@ pub async fn spawn_job(
         let output = output.clone();
         let cb = on_partial.clone();
         let diag = Arc::clone(&diag);
+        let last_out = Arc::clone(&last_output_at);
         tokio::spawn(async move {
             if let Some(s) = child_stdout {
-                collect_stream(s, output, cb, diag).await;
+                collect_stream(s, output, cb, diag, last_out).await;
             }
         })
     };
@@ -465,9 +652,10 @@ pub async fn spawn_job(
         let output = output.clone();
         let cb = on_partial.clone();
         let diag = Arc::clone(&diag);
+        let last_out = Arc::clone(&last_output_at);
         tokio::spawn(async move {
             if let Some(s) = child_stderr {
-                collect_stream(s, output, cb, diag).await;
+                collect_stream(s, output, cb, diag, last_out).await;
             }
         })
     };
@@ -482,6 +670,7 @@ pub async fn spawn_job(
         stop: Arc::new(Mutex::new(Some(stop_tx))),
         stop_kind: Arc::clone(&stop_kind),
         diag: Arc::clone(&diag),
+        last_output_at: Arc::clone(&last_output_at),
         started_at: Instant::now(),
         created_seq: seq,
     };
@@ -714,6 +903,7 @@ async fn collect_stream<T>(
     output: Arc<Mutex<String>>,
     on_partial: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     diag: Arc<JobDiagnostics>,
+    last_output_at: Arc<Mutex<Instant>>,
 ) where
     T: tokio::io::AsyncRead + Unpin,
 {
@@ -721,6 +911,8 @@ async fn collect_stream<T>(
     let reader = tokio::io::BufReader::new(stream);
     let mut lines = reader.lines();
     while let Ok(Some(line)) = lines.next_line().await {
+        // 记录输出时刻：这是「进程活着但不再输出」判定的唯一依据
+        *last_output_at.lock() = Instant::now();
         let kept = {
             let mut buf = output.lock();
             if buf.len() >= MAX_OUTPUT_BYTES {
@@ -787,6 +979,16 @@ pub fn diagnostic_note(job: &CommandJob, resolved_by_pid_probe: bool) -> String 
         String::new()
     } else {
         format!("\n[输出完整性提示]\n{}", notes.join("\n"))
+    }
+}
+
+/// 生成「停滞诊断」尾注（停滞时为完整证据段，否则空串）。
+///
+/// 与 [`diagnostic_note`] 的分工：那个讲「输出可能不完整」，这个讲「进程为什么不动了」。
+pub fn stall_note(stall: &Option<StallReport>) -> String {
+    match stall {
+        Some(s) => format!("\n\n{}", s.describe()),
+        None => String::new(),
     }
 }
 
@@ -875,6 +1077,7 @@ mod tests {
             stop: Arc::new(Mutex::new(None)),
             stop_kind: Arc::new(Mutex::new(None)),
             diag: Arc::new(JobDiagnostics::default()),
+            last_output_at: Arc::new(Mutex::new(Instant::now())),
             started_at: Instant::now(),
             created_seq: 1,
         }
@@ -902,6 +1105,7 @@ mod tests {
             stop: Arc::new(Mutex::new(None)),
             stop_kind: Arc::new(Mutex::new(None)),
             diag: Arc::new(JobDiagnostics::default()),
+            last_output_at: Arc::new(Mutex::new(Instant::now())),
             started_at: Instant::now(),
             created_seq: 0,
         };
@@ -912,6 +1116,7 @@ mod tests {
         assert_eq!(out.status, JobStatus::Exited(0));
         assert_eq!(out.output_len, 6);
         assert!(!out.resolved_by_pid_probe, "已处于终态的作业不应走 PID 兜底");
+        assert!(out.stall.is_none(), "已结束的作业不应报停滞");
     }
 
     #[test]
@@ -957,6 +1162,7 @@ mod tests {
             stop: Arc::new(Mutex::new(None)),
             stop_kind: Arc::new(Mutex::new(None)),
             diag: Arc::new(JobDiagnostics::default()),
+            last_output_at: Arc::new(Mutex::new(Instant::now())),
             started_at: Instant::now(),
             created_seq: 0,
         };
@@ -974,6 +1180,268 @@ mod tests {
             elapsed < Duration::from_secs(10),
             "必须远早于 30s 预算返回，实际 {elapsed:?}"
         );
+    }
+
+    /// 构造一个「进程活着但已静默很久」的作业（PID 用自身进程，保证 alive=true）。
+    fn fake_stalled_job() -> CommandJob {
+        let (_tx, rx) = watch::channel(JobStatus::Running);
+        let mut job = CommandJob {
+            id: "j-silent".into(),
+            session_id: "s".into(),
+            command: "cargo test".into(),
+            // 用当前进程 PID：必然存活，且 CPU 采样能成功
+            pid: Some(std::process::id()),
+            output: Arc::new(Mutex::new("running...\n".to_string())),
+            status: rx,
+            stop: Arc::new(Mutex::new(None)),
+            stop_kind: Arc::new(Mutex::new(None)),
+            diag: Arc::new(JobDiagnostics::default()),
+            last_output_at: Arc::new(Mutex::new(Instant::now())),
+            started_at: Instant::now(),
+            created_seq: 0,
+        };
+        // 把「最后输出时刻」推回到远超阈值之前，模拟长时间无输出
+        *job.last_output_at.lock() =
+            Instant::now() - Duration::from_secs(OUTPUT_STALL_THRESHOLD_SECS + 10);
+        job
+    }
+
+    #[test]
+    fn output_stall_is_detected_for_alive_process() {
+        // 核心：进程存活 + 长时间无输出 ⇒ 必须判定为停滞
+        let job = fake_stalled_job();
+        assert!(job.output_stalled(), "存活但静默超阈值应判定停滞");
+        assert!(job.silence_ms() >= OUTPUT_STALL_THRESHOLD_SECS * 1000);
+    }
+
+    #[test]
+    fn output_stall_is_not_reported_when_recent_output() {
+        // 刚有输出（静默很短）⇒ 绝不能误报停滞
+        let mut job = fake_stalled_job();
+        *job.last_output_at.lock() = Instant::now();
+        assert!(!job.output_stalled(), "刚有输出不应误报停滞");
+        assert!(job.silence_ms() < 1000);
+    }
+
+    #[test]
+    fn output_stall_is_not_reported_for_terminal_job() {
+        // 已结束的作业即便静默很久也不是「卡死」
+        let (tx, rx) = watch::channel(JobStatus::Exited(0));
+        let job = CommandJob {
+            id: "j-done".into(),
+            session_id: "s".into(),
+            command: "echo".into(),
+            pid: Some(std::process::id()),
+            output: Arc::new(Mutex::new(String::new())),
+            status: rx,
+            stop: Arc::new(Mutex::new(None)),
+            stop_kind: Arc::new(Mutex::new(None)),
+            diag: Arc::new(JobDiagnostics::default()),
+            last_output_at: Arc::new(Mutex::new(
+                Instant::now() - Duration::from_secs(OUTPUT_STALL_THRESHOLD_SECS + 10),
+            )),
+            started_at: Instant::now(),
+            created_seq: 0,
+        };
+        let _ = tx;
+        assert!(!job.output_stalled(), "终态作业不应判定停滞");
+    }
+
+    #[test]
+    fn stall_report_describes_actionable_evidence() {
+        // 报告必须给出「可排查的证据」而非一句「卡住了」：
+        // 含 PID、静默时长、CPU 说明，以及可执行的处置建议
+        let r = StallReport {
+            pid: 1234,
+            silence_ms: 180_000,
+            threshold_ms: OUTPUT_STALL_THRESHOLD_SECS * 1000,
+            cpu_ms: Some(29_843),
+            cpu_usage_percent: Some(0),
+        };
+        let d = r.describe();
+        assert!(d.contains("pid=1234"), "缺 PID");
+        assert!(d.contains("180000"), "缺静默时长");
+        assert!(d.contains("29843"), "缺 CPU 累积值");
+        assert!(d.contains("0%"), "缺 CPU 使用率");
+        assert!(d.contains("kill_command"), "缺可执行处置建议");
+        assert!(d.contains("test-threads=1"), "缺并发卡死的对比手法");
+    }
+
+    #[test]
+    fn stall_note_is_empty_when_no_stall() {
+        // 无停滞时不得污染返回体
+        assert_eq!(stall_note(&None), "");
+        let note = stall_note(&Some(StallReport {
+            pid: 1,
+            silence_ms: 1,
+            threshold_ms: 1,
+            cpu_ms: None,
+            cpu_usage_percent: None,
+        }));
+        assert!(note.contains("命令停滞诊断"));
+    }
+
+    #[test]
+    fn cpu_sampling_works_for_self_process() {
+        // CPU 采样是「真计算 vs 死等」的唯一直接证据，必须对本进程可用
+        let me = std::process::id();
+        assert!(super::super::command::is_process_alive(me));
+        let cpu = super::super::command::sample_process_cpu_ms(me);
+        assert!(cpu.is_some(), "必须能采样到自身 CPU 时间");
+    }
+
+    #[test]
+    fn cpu_sampling_returns_none_for_dead_pid() {
+        // u32::MAX 不可能是存活进程，必须返回 None 而不是 panic 或 0
+        assert!(super::super::command::sample_process_cpu_ms(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn stall_cpu_usage_threshold_is_sane() {
+        // 判据合理性（纯逻辑，不受系统负载影响）：
+        // - 阈值必须是「几乎不干活」的量级，否则真死锁会漏报
+        // - 又不能是 0，否则心跳/定时器类微小活动会让判据永远不成立
+        assert!(
+            STALL_CPU_USAGE_PERCENT >= 1 && STALL_CPU_USAGE_PERCENT <= 5,
+            "使用率阈值应在 1~5% 之间（当前 {}），0 会漏报、过高会误报",
+            STALL_CPU_USAGE_PERCENT
+        );
+        // 采样窗口必须显著大于等待 tick（500ms），否则取整误差主导结果
+        assert!(
+            STALL_CPU_SAMPLE_WINDOW_MS >= 4 * 500,
+            "采样窗口应 >= 4 个等待 tick（当前 {}ms），否则 Δcpu/Δwall 不可信",
+            STALL_CPU_SAMPLE_WINDOW_MS
+        );
+        // 停滞阈值必须远大于采样窗口，否则刚判定完就没意义
+        assert!(OUTPUT_STALL_THRESHOLD_SECS * 1000 > STALL_CPU_SAMPLE_WINDOW_MS * 10);
+    }
+
+    #[test]
+    fn usage_rate_formula_matches_real_meaning() {
+        // 用率换算的可证伪性：满载 ≈ 100%，完全空闲 ≈ 0%
+        let calc = |delta_cpu_ms: u64, wall_ms: u64| -> u64 {
+            if wall_ms == 0 { 100 } else { (delta_cpu_ms * 100 / wall_ms).min(100) }
+        };
+        // 2000ms 内用了 2000ms CPU = 满载（单核）
+        assert_eq!(calc(2000, 2000), 100);
+        // 2000ms 内用了 20ms CPU = 1%（临界）
+        assert_eq!(calc(20, 2000), 1);
+        // 2000ms 内用了 1999ms CPU ≈ 99%
+        assert_eq!(calc(1999, 2000), 99);
+        // 真实死等：2000ms 内只用了 1ms
+        assert!(calc(1, 2000) < STALL_CPU_USAGE_PERCENT);
+    }
+
+    #[test]
+    fn demo_real_stall_report_output() {
+        // 演示：真实进程 + 真实采样，打印出用户下次会遇到的那段诊断文本
+        use std::process::{Command, Stdio};
+        let child = Command::new("cmd")
+            .args(["/c", "ping -n 20 127.0.0.1 >nul"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("启动演示进程");
+        let pid = child.id();
+
+        let (_tx, rx) = watch::channel(JobStatus::Running);
+        let job = CommandJob {
+            id: "job-demo-1234".into(),
+            session_id: "s".into(),
+            command: "cargo test --lib".into(),
+            pid: Some(pid),
+            output: Arc::new(Mutex::new("running 750 tests\n".to_string())),
+            status: rx,
+            stop: Arc::new(Mutex::new(None)),
+            stop_kind: Arc::new(Mutex::new(None)),
+            diag: Arc::new(JobDiagnostics::default()),
+            last_output_at: Arc::new(Mutex::new(
+                Instant::now() - Duration::from_secs(OUTPUT_STALL_THRESHOLD_SECS + 60),
+            )),
+            started_at: Instant::now(),
+            created_seq: 0,
+        };
+
+        // 真实采样 CPU 并算出使用率
+        let c1 = super::super::command::sample_process_cpu_ms(pid).unwrap();
+        std::thread::sleep(Duration::from_millis(STALL_CPU_SAMPLE_WINDOW_MS));
+        let c2 = super::super::command::sample_process_cpu_ms(pid).unwrap();
+        let pct = (c2.saturating_sub(c1) * 100 / STALL_CPU_SAMPLE_WINDOW_MS).min(100);
+
+        let report = job.build_stall_report_with(true, Some(pct)).unwrap();
+        println!("\n===== 下次命令卡死时，用户将看到 =====\n{}\n=====================================\n", report.describe());
+
+        let mut child = child;
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// 端到端实证：真实启动一个「活着但什么都不做」的进程，
+    /// 验证停滞检测能把「进程存活 + 无输出 + CPU 零增长」三者合成一条可用结论。
+    ///
+    /// 这是对 §「命令卡死也要能排查」的直接验收——不是 mock，是真的起进程。
+    #[test]
+    fn e2e_real_silent_process_is_detected_as_stalled() {
+        use std::process::{Command, Stdio};
+
+        // 起一个永不退出、永不输出的进程。
+        // 用 `ping -n 300` 而非 timeout/pause：它有极微小但稳定的内核活动，
+        // 恰好能验证判据不会因「绝对零增长」的苛刻要求而漏报。
+        let child = Command::new("cmd")
+            .args(["/c", "ping -n 300 127.0.0.1 >nul"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("应能启动测试进程");
+        let pid = child.id();
+
+        // 构造作业句柄，把「最后输出时刻」推回到远超阈值之前，模拟长时间无输出
+        let (_tx, rx) = watch::channel(JobStatus::Running);
+        let job = CommandJob {
+            id: "e2e-silent".into(),
+            session_id: "s".into(),
+            command: "ping -n 60 127.0.0.1".into(),
+            pid: Some(pid),
+            output: Arc::new(Mutex::new(String::new())),
+            status: rx,
+            stop: Arc::new(Mutex::new(None)),
+            stop_kind: Arc::new(Mutex::new(None)),
+            diag: Arc::new(JobDiagnostics::default()),
+            last_output_at: Arc::new(Mutex::new(
+                Instant::now() - Duration::from_secs(OUTPUT_STALL_THRESHOLD_SECS + 5),
+            )),
+            started_at: Instant::now(),
+            created_seq: 0,
+        };
+
+        // 1) 进程确实活着
+        assert!(super::super::command::is_process_alive(pid), "测试进程应存活");
+        // 2) 确实判定为停滞
+        assert!(job.output_stalled(), "存活且静默超阈值应判定停滞");
+
+        // 3) CPU 采样必须能真实取得（这是「真计算 vs 死等」判据的数据来源）。
+        //    注意：此处**不断言**具体使用率——并行跑测试时系统负载会让 ping 的
+        //    占用率波动，断言具体百分比会让测试变脆。判据本身的正确性由
+        //    `stall_cpu_usage_threshold_is_sane` 等纯逻辑单测覆盖。
+        let c1 = super::super::command::sample_process_cpu_ms(pid).expect("应能采样 CPU");
+        std::thread::sleep(Duration::from_millis(300));
+        let c2 = super::super::command::sample_process_cpu_ms(pid).expect("应能采样 CPU");
+        assert!(c2 >= c1, "CPU 累积时间必须单调不减");
+
+        // 4) 报告能给出完整可排查证据（使用率用注入值，避免时序波动影响断言）
+        let report = job.build_stall_report_with(true, Some(0)).expect("应产出停滞报告");
+        let desc = report.describe();
+        assert!(desc.contains(&pid.to_string()), "报告须含真实 PID");
+        assert!(desc.contains("命令停滞诊断"));
+        assert!(desc.contains("kill_command"), "须给可执行建议");
+        assert!(desc.contains("0%"), "报告须含 CPU 使用率");
+        assert_eq!(report.pid, pid, "报告 PID 必须是被观测进程");
+        assert!(report.silence_ms >= OUTPUT_STALL_THRESHOLD_SECS * 1000);
+
+        // 清理：精确 PID 终止
+        let mut child = child;
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]
