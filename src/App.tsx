@@ -28,7 +28,6 @@ import { ModelMatrixModal } from "./components/ModelMatrixModal";
 import { ImageLightboxModal } from "./components/ImageLightboxModal";
 import { DiagramLightboxModal } from "./components/DiagramLightboxModal";
 import { BrowserInspectorHost } from "./browser-panel/BrowserInspectorHost";
-import { DesktopInspectorHost } from "./browser-panel/DesktopInspectorHost";
 import { WindowHeader } from "./components/WindowHeader";
 
 import { DRAFT_ID } from "./types";
@@ -155,8 +154,9 @@ export default function App() {
       <ImageLightboxModal />
       <DiagramLightboxModal />
       <BrowserInspectorHost />
-      {/* 虚拟桌面调试面板（与浏览器面板同构的双宿主模型，2026-12-16） */}
-      <DesktopInspectorHost />
+      {/* 虚拟桌面调试面板已于 2026-12-24 改为纯独立窗口（DesktopPanelApp），
+          主窗口不再挂载浮窗宿主 —— 会话事件的唯一消费者是独立窗口自身。 */}
+      {/* 设计器同为纯独立窗口（DesignPanelApp，2026-12-24），主窗口不挂载宿主。 */}
       <PromptHost />
       <Toasts />
       <DataDirGate />

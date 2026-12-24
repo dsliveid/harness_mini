@@ -20,25 +20,7 @@ import { Brain, ChevronRight, Pencil, Copy, Check, Clock, Zap, File, GitBranch, 
 
 import { toAssetUrl, formatFileSize } from "../utils/image";
 
-
-
-function formatDuration(ms?: number | null): string {
-
-  if (ms == null || isNaN(ms)) return "";
-
-  if (ms < 0) ms = 0;
-
-  if (ms < 1000) return `${(ms / 1000).toFixed(1)}s`;
-
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-
-  const mins = Math.floor(ms / 60_000);
-
-  const secs = Math.floor((ms % 60_000) / 1000);
-
-  return `${mins}分${secs}秒`;
-
-}
+import { formatDuration } from "../utils/duration";
 
 
 
@@ -362,56 +344,6 @@ export function MessageItem({
   const [showUserForkMenu, setShowUserForkMenu] = useState(false);
 
   const [revertingToHere, setRevertingToHere] = useState(false);
-
-  const [streamDuration, setStreamDuration] = useState<number>(0);
-
-  const [liveTurnDuration, setLiveTurnDuration] = useState<number>(0);
-
-
-
-  useEffect(() => {
-
-    if (!streaming) return;
-
-    const start = Date.now();
-
-    const timer = setInterval(() => {
-
-      setStreamDuration(Date.now() - start);
-
-    }, 100);
-
-    return () => clearInterval(timer);
-
-  }, [streaming]);
-
-
-
-  // 整轮执行耗时实时计时（从用户发消息起持续计时，包含工具执行、测试命令与多步骤直至结束）
-
-  useEffect(() => {
-
-    if (!turnMetrics?.isCurrentRunningTurn || !turnMetrics.turnStartTime) {
-
-      setLiveTurnDuration(0);
-
-      return;
-
-    }
-
-    const update = () => {
-
-      setLiveTurnDuration(Math.max(0, Date.now() - turnMetrics.turnStartTime));
-
-    };
-
-    update();
-
-    const timer = setInterval(update, 100);
-
-    return () => clearInterval(timer);
-
-  }, [turnMetrics?.isCurrentRunningTurn, turnMetrics?.turnStartTime]);
 
 
 
@@ -1078,35 +1010,11 @@ export function MessageItem({
 
 
 
-            {/* 耗时显示：区分整轮执行总耗时与单步耗时，正在执行中持续跳动 */}
-
-            {isRunningTurn ? (
-
-              <span
-
-                className="inline-flex items-center gap-1 text-accent font-mono cursor-default select-none animate-pulse shrink-0"
-
-                title="整轮执行持续耗时：从发送消息起，持续跨越所有工具执行与计划步骤"
-
-              >
-
-                <Clock size={12} className="animate-spin text-accent" />
-
-                <span>正在执行... {formatDuration(liveTurnDuration) || "0.1s"}</span>
-
-              </span>
-
-            ) : streaming ? (
-
-              <span className="inline-flex items-center gap-1 text-accent font-mono shrink-0">
-
-                <Clock size={12} className="animate-spin" />
-
-                <span>{formatDuration(streamDuration) || "0.1s"}</span>
-
-              </span>
-
-            ) : isTurnEnd && hasTurnDuration ? (
+            {/* 耗时显示：运行中的实时计时**唯一**由对话末尾的常驻计时行承担，
+                此处绝不再渲染任何实时计时（历史问题：streaming 分支会在对话最开始
+                额外冒出一个 `⟳ 0.7s`，与底部常驻行形成「两个计时器」）。
+                这里只负责轮次终止后的终态耗时与中间步骤耗时。 */}
+            {isTurnEnd && hasTurnDuration ? (
 
               <span
 

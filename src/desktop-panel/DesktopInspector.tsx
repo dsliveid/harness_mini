@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Monitor, X, RefreshCw, AlertTriangle, Info, Send, Image as ImageIcon } from "../components/Icons";
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Monitor, RefreshCw, AlertTriangle, Info, Send, Image as ImageIcon } from "../components/Icons";
 // Keyboard 尚未收纳进 src/components/Icons.tsx 的统一出口，
 // 直接取自 lucide-react（与 StepApprovalCard 的做法一致），避免为一个图标改动公共图标库。
 import { Keyboard } from "lucide-react";
@@ -121,8 +121,16 @@ export function DesktopInspector({ api }: { api: DesktopPanelApi }) {
    * 这是最大一笔 token 节省）。面板作为开发者工具，默认也只取结构不取像素 ——
    * 抓图是整链路里最贵的一步（PrintWindow 单帧数百 ms + 数 MB base64）。
    * 用户要看画面时点「加载画面」显式置 true，之后刷新会持续带图，直到点「关闭画面」。
+   *
+   * 【2026-12-24 多 Tab 改造】改为**由宿主控制的全局偏好**（`api.imageEnabled`）：
+   * 本组件实例在切 tab 时会被整个卸载，若状态留在组件内，切一次 tab 就回到默认态，
+   * 用户会看到「刚开的画面又自己关了」。故上提到 store（`setImageEnabled`），
+   * 语义明确为「用户想不想看像素」，一次开启所有 tab 生效。
+   * 未注入时（如测试）退回内部 state，保证组件仍可独立使用。
    */
-  const [imageEnabled, setImageEnabled] = useState(false);
+  const [localImageEnabled, setLocalImageEnabled] = useState(false);
+  const imageEnabled = api.imageEnabled ?? localImageEnabled;
+  const setImageEnabled = api.setImageEnabled ?? setLocalImageEnabled;
   /** 元素快照单独的 loading（与画面 loading 区分：拉结构很快，不该把画面区刷成加载态） */
   const [snapshotLoading, setSnapshotLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -286,6 +294,70 @@ export function DesktopInspector({ api }: { api: DesktopPanelApi }) {
     const timer = window.setInterval(() => void pollOnce(sessionKey, true), POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [sessionKey, pollOnce]);
+
+  /**
+   * 会话切换清理（2026-12-24 多 Tab 改造新增）—— 修复两个此前不会暴露的缺陷。
+   *
+   * ## 缺陷 A（安全级）：输入框草稿跨会话残留
+   * `typeInput` 被 `handleSendText` 用于向**后端会话**发送文本。若不清理，
+   * 用户在 A 程序的输入框里打了字、还没发送就切到 B tab，草稿仍在，
+   * 一键发送就把 A 的文本打进了 B 进程 —— 这是真实的误操作风险，
+   * 不是单纯的「体验瑕疵」。
+   *
+   * ## 缺陷 B（体验级）：inFlightRef 未按会话隔离 → 快速切 tab 丢首帧
+   * 切 tab 瞬间若旧会话的请求仍在飞，`inFlightRef.current === true`，
+   * 新会话 `bootstrapSession` 的首帧请求会被去重逻辑直接 return，
+   * 用户要干等一整轮 2.5s 轮询才看到画面。
+   * 浮窗单会话时代 sessionKey 几乎不变，所以这个 bug 一直没被触发；
+   * 多 tab 高频切换会让它变成可感知的卡顿。
+   *
+   * ## 为什么要「冻结/恢复」而不是直接从零开始
+   * 切回来时若画面全空，用户要重新等一轮轮询。故：
+   *   · 切走前把当前帧 + 元素树存进宿主缓存（`cacheFrozenFrame`）；
+   *   · 切回时先渲染缓存帧（`capturedAt` 保持原值，`ageText` 会诚实显示「已定格 N 秒」），
+   *     首轮轮询返回后自然覆盖。
+   *
+   * ## 刻意**不**恢复的内容
+   * 输入框草稿、折叠态、元素搜索词等「操作进行中」的状态跨会话恢复是有害的
+   * （正是缺陷 A 的成因），故一律清空。
+   */
+  const prevSessionRef = useRef<string | null>(sessionKey);
+  useEffect(() => {
+    const prev = prevSessionRef.current;
+
+    if (prev && prev !== sessionKey) {
+      // ① 冻结被切走的会话（仅当宿主提供了缓存口）
+      api.cacheFrozenFrame?.(prev, {
+        frame,
+        snapshot,
+        capturedAt: frame?.capturedAt ?? null,
+      });
+    }
+
+    // ② 去重标记必须按会话重置，否则新会话首帧被旧会话的在飞请求挡住（缺陷 B）
+    inFlightRef.current = false;
+    snapshotInFlightRef.current = false;
+
+    // ③ 清空会话私有的瞬时态（缺陷 A：防把 A 的文本发进 B 的进程）
+    setTypeInput("");
+    setInteracting(false);
+    setError(null);
+
+    // ④ 恢复目标会话的冻结帧（无缓存则清空，由 bootstrapSession 重新填充）
+    if (sessionKey && prev !== sessionKey) {
+      const frozen = api.getFrozenFrame?.(sessionKey);
+      setFrame(frozen?.frame ?? null);
+      setSnapshot(frozen?.snapshot ?? null);
+    } else if (!sessionKey) {
+      setFrame(null);
+      setSnapshot(null);
+    }
+
+    prevSessionRef.current = sessionKey;
+    // 依赖仅 sessionKey：frame/snapshot 走闭包快照即可，
+    // 若把它们放进依赖会导致「每帧采集都触发冻结写回」，形成自循环。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionKey]);
 
   const manualRefresh = async () => {
     if (!sessionKey) return;
@@ -475,14 +547,46 @@ export function DesktopInspector({ api }: { api: DesktopPanelApi }) {
 
   /* ------------------------------- 渲染 ------------------------------- */
 
+  /**
+   * 是否占满窗口形态（2026-12-24 布局改造）。
+   *
+   * 这个布尔驱动**三处**布局差异，别只改一处：
+   *   ① 根容器：flex-1 占满 vs fixed 固定宽度
+   *   ② 主体：左右分栏（截图 | 元素列表）vs 竖向堆叠
+   *   ③ 元素列表：独立右栏可滚动 vs 底部固定 max-h
+   * 原因：浮窗模式宽度只有 560px，左右分栏会把截图挤到不可用；
+   * 而独立窗口 1280px 下竖向堆叠又让截图只占一小条、下方留白。
+   */
+  const embedded = api.embedded === true;
+
   return (
-    <div className="fixed right-4 top-16 z-40 w-[560px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-6rem)] flex flex-col rounded-xl border border-edge bg-panel shadow-2xl overflow-hidden">
-      {/* 头部：标题 + 会话键 + 关闭 */}
-      <div className="flex items-center gap-2 h-9 px-2.5 shrink-0 border-b border-edge bg-panel3/60">
+    <div
+      className={
+        embedded
+          ? // 占满窗口：不画边框/圆角/阴影（OS 窗口已有），min-h-0 是内部滚动区生效的前提
+            "flex-1 min-h-0 bg-panel flex flex-col overflow-hidden text-ink relative"
+          : "fixed right-4 top-16 z-40 w-[560px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-6rem)] flex flex-col rounded-xl border border-edge bg-panel shadow-2xl overflow-hidden"
+      }
+    >
+      {/* 头部：标题 + 会话键 + 操作按钮 */}
+      <div
+        className={`flex items-center gap-2 shrink-0 border-b border-edge bg-panel3/60 ${
+          embedded ? "h-10 px-3" : "h-9 px-2.5"
+        }`}
+      >
         <Monitor size={13} className="text-accent shrink-0" />
-        <span className="text-[12px] font-medium text-ink shrink-0">虚拟桌面</span>
+        {/* 占满模式下 WindowHeader 已写「虚拟桌面工作台」，这里不再重复品牌文案，
+            只保留一个短的区段标识；浮窗模式仍需要它说明自己是什么。 */}
+        <span className="text-[12px] font-medium text-ink shrink-0">
+          {embedded ? "当前会话" : "虚拟桌面"}
+        </span>
         {sessionKey ? (
-          <span className="text-[10.5px] font-mono text-inkdim truncate min-w-0">{sessionKey}</span>
+          <span
+            className="text-[10.5px] font-mono text-inkdim truncate min-w-0 max-w-[280px]"
+            title={sessionKey}
+          >
+            {sessionKey}
+          </span>
         ) : (
           <span className="text-[10.5px] text-inkdim/70">未选择会话</span>
         )}
@@ -532,15 +636,8 @@ export function DesktopInspector({ api }: { api: DesktopPanelApi }) {
         >
           <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
         </button>
-        {api.embedded ? null : (
-          <button
-            onClick={() => api.onClose?.()}
-            className="p-1 rounded text-inkdim hover:text-ink hover:bg-panel transition-colors cursor-pointer"
-            title="关闭面板（不会关闭虚拟桌面与进程）"
-          >
-            <X size={12} />
-          </button>
-        )}
+        {/* 【2026-12-24】面板内关闭按钮已移除：浮窗宿主已删除，
+            关闭窗口统一走 WindowHeader（操作系统窗口职责），组件不再感知窗口形态。 */}
       </div>
 
       {/* 后端未就绪横幅：骨架阶段的显式说明，避免用户误判为 bug */}
@@ -619,8 +716,19 @@ export function DesktopInspector({ api }: { api: DesktopPanelApi }) {
         </div>
       )}
 
+      {/* ────────────── 主体 ──────────────
+       * 占满模式：左右分栏（左=截图主角，右=UIA 元素列表独立可滚动）
+       * 浮窗模式：竖向堆叠（560px 太窄，分栏会把截图挤死）
+       * min-h-0 必须给到 flex 容器与子项，否则内部 overflow-auto 不生效。 */}
+      <div className={embedded ? "flex-1 min-h-0 flex" : "flex-1 min-h-0 flex flex-col"}>
       {/* 画面区：空态 / 加载态 / 错误态 / 正常 四态齐全，绝不白屏 */}
-      <div className="relative flex-1 min-h-[180px] bg-black/40 flex items-center justify-center overflow-auto">
+      <div
+        className={
+          embedded
+            ? "relative flex-1 min-w-0 min-h-0 bg-black/40 flex items-center justify-center overflow-auto"
+            : "relative flex-1 min-h-[180px] bg-black/40 flex items-center justify-center overflow-auto"
+        }
+      >
         {!sessionKey ? (
           <div className="flex flex-col items-center gap-1.5 text-inkdim/70 px-6 py-10 text-center">
             <Monitor size={26} className="opacity-40" />
@@ -664,7 +772,9 @@ export function DesktopInspector({ api }: { api: DesktopPanelApi }) {
           <img
             src={frame.dataUrl}
             alt="虚拟桌面截图"
-            className={`max-w-full select-none ${interacting ? "cursor-progress" : "cursor-crosshair"}`}
+            className={`select-none max-h-full max-w-full object-contain ${
+              interacting ? "cursor-progress" : "cursor-crosshair"
+            }`}
             onClick={(e) => void handleViewportClick(e)}
             draggable={false}
           />
@@ -691,8 +801,17 @@ export function DesktopInspector({ api }: { api: DesktopPanelApi }) {
 
       {/* ───────────────────────── 元素树区（元素锚点） ─────────────────────────
        * 这是二期改造的核心可见收益：模型能点什么，用户在这里就能看到并手动验证。
-       * 信息密度取舍：每行一条，单行不换行溢出省略；label 用等宽字体便于引用。 */}
-      <div className="shrink-0 border-t border-edge bg-panel/80 flex flex-col max-h-[190px]">
+       * 信息密度取舍：每行一条，单行不换行溢出省略；label 用等宽字体便于引用。
+       *
+       * 占满模式：独立右栏（320px，边框在左侧），高度随窗口撑满、内部滚动；
+       * 浮窗模式：底部横向区块，max-h 限高。 */}
+      <div
+        className={
+          embedded
+            ? "w-[320px] shrink-0 min-h-0 border-l border-edge bg-panel/80 flex flex-col"
+            : "shrink-0 border-t border-edge bg-panel/80 flex flex-col max-h-[190px]"
+        }
+      >
         <div className="flex items-center gap-1.5 px-2.5 h-7 shrink-0 border-b border-edge/60">
           <span className="text-[11px] text-inkdim">UIA 元素</span>
           {snapshot ? (
@@ -808,8 +927,10 @@ class ${el.className || "-"}${el.offscreen ? "\n⚠️ offscreen：坐标不可�
           )}
         </div>
       </div>
+      </div>
+      {/* ── 主体分栏结束（上面的空行注释见「主体」处） ── */}
 
-      {/* 键盘分级区 */}
+      {/* 键盘分级区（固定在窗口底部，不参与上面左右分栏） */}
       <div className="shrink-0 border-t border-edge bg-panel3/40 px-2.5 py-2 flex flex-col gap-1.5">
         <div className="flex items-center gap-1.5 text-[10.5px]">
           <Keyboard size={12} className={keyboardAvailable ? "text-accent" : "text-inkdim/60"} />

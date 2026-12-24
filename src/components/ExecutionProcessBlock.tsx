@@ -24,6 +24,8 @@ import {
 
 } from "./Icons";
 
+import { formatClock, formatDuration, useElapsedMs } from "../utils/duration";
+
 export type GroupedTimelineItem =
 
   | { type: "compaction"; compaction: SessionCompaction }
@@ -964,7 +966,25 @@ export function ExecutionProcessBlock({
 
   const durationStr =
 
-    durationMs != null ? `${(durationMs / 1000).toFixed(1)}s` : null;
+    durationMs != null ? formatDuration(durationMs) : null;
+
+  /* 运行中：折叠头部也展示实时跳动的累计耗时。
+     基准优先取轮次起点 turnStartTime；若该指标尚未计算（首步创建前），
+     回退到本轮第一条步骤消息的落库时间，避免计时区在运行中空转不显示。 */
+  const runningAnchor = useMemo(() => {
+    if (turnMetrics?.turnStartTime) return turnMetrics.turnStartTime;
+    const first = steps[0]?.createdAt;
+    if (!first) return null;
+    const t = new Date(first).getTime();
+    return isNaN(t) ? null : t;
+  }, [turnMetrics?.turnStartTime, steps]);
+
+  const runningElapsedMs = useElapsedMs(runningAnchor, Boolean(isRunning));
+
+  /** 头部右侧耗时：运行中一律显示实时时钟（含已完成步骤的那部分时间），结束后才定格为终态耗时 */
+  const headDurationText = isRunning
+    ? (runningElapsedMs > 0 ? formatClock(runningElapsedMs) : null)
+    : durationStr;
 
   const tokensStr = tokens > 0 ? `${tokens.toLocaleString()} tokens` : null;
 
@@ -1118,13 +1138,13 @@ export function ExecutionProcessBlock({
 
         <div className="flex items-center gap-2 text-[11.5px] text-inkdim shrink-0">
 
-          {durationStr && (
+          {(isRunning ? headDurationText : durationStr) && (
 
-            <span className="hidden sm:inline-flex items-center gap-1 font-mono">
+            <span className={`hidden sm:inline-flex items-center gap-1 font-mono${isRunning ? " text-accent tabular-nums" : ""}`}>
 
-              <Clock size={11} className="text-inkdim/60" />
+              <Clock size={11} className={isRunning ? "animate-spin" : "text-inkdim/60"} />
 
-              {durationStr}
+              {isRunning ? headDurationText : durationStr}
 
             </span>
 

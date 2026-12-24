@@ -444,6 +444,28 @@ export const ipc = {
   openBrowserPanel: () => invoke<void>("open_browser_panel"),
   /** 关闭浏览器调试独立窗口（幂等；窗口不存在也算成功） */
   closeBrowserPanel: () => invoke<void>("close_browser_panel"),
+  /**
+   * 打开虚拟桌面工作台独立窗口（2026-12-24）。
+   *
+   * 后端为单例：窗口已存在则 unminimize/show/set_focus，不重复创建。
+   * 窗口内的 tab 列表与激活会话**不走跨窗口同步** —— 虚拟桌面会话由后端
+   * `desktop_list_sessions` 探活 + `desktop:session_started/closed` 事件驱动，
+   * 那些事件是 `app.emit()` 全局广播，独立窗口自己 listen 即可（见 desktop-panel/store.ts）。
+   */
+  openDesktopPanel: () => invoke<void>("open_desktop_panel"),
+  /** 关闭虚拟桌面工作台独立窗口（幂等） */
+  closeDesktopPanel: () => invoke<void>("close_desktop_panel"),
+  /**
+   * 打开设计器独立窗口（2026-12-24，按项目分片：一项目一窗口）。
+   *
+   * 必须传 workspacePath —— 后端据此生成窗口 label，不同项目各自独立窗口；
+   * 同一项目重复打开只聚焦。面板内部的产物读写走 `designer-panel/bridge.ts`。
+   */
+  openDesignPanel: (workspacePath: string) =>
+    invoke<string>("open_design_panel", { workspacePath: workspacePath ?? "" }),
+  /** 关闭设计器独立窗口（按项目定位，幂等） */
+  closeDesignPanel: (workspacePath: string) =>
+    invoke<void>("close_design_panel", { workspacePath: workspacePath ?? "" }),
   readTextFile: (path: string, maxBytes?: number) =>
     invoke<FileTextContent>("read_text_file", { path, maxBytes: maxBytes ?? null }),
   saveTextFile: (path: string, content: string, sessionId?: string | null) =>

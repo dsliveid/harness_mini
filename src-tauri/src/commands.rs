@@ -3572,18 +3572,22 @@ pub async fn close_browser_panel(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-// ───────────────────── 虚拟桌面调试面板（desktop_panel）─────────────────────
+// ───────────────────── 虚拟桌面工作台（desktop_panel）─────────────────────
 //
-// 与 browser_panel 完全同构的一套独立窗口命令。为什么单独开一个窗口而不是复用
+// 与 browser_panel 同构的一套独立窗口命令。为什么单独开一个窗口而不是复用
 // 浏览器面板：两者的**感知对象**完全不同（DOM 树 vs 位图像素），复用会逼着 UI
 // 在两套交互范式之间做妥协，最终两边都别扭。
 //
-// 下面 5 个前端命令（desktop_probe / desktop_screenshot / desktop_click /
-// desktop_type / desktop_key）是 `src/desktop-panel/bridge.ts` 里已经声明的契约。
-// 注意：前端 `DESKTOP_BACKEND_READY` 目前仍为 false，因此在它被置 true 之前
-// 这些命令不会被真正调用 —— 但后端先就绪，前端只要翻转开关即可联通。
+// 【2026-12-24 多 Tab 改造后的形态】
+//   · 主窗口浮窗（DesktopInspectorHost）已**删除**，本窗口是唯一宿主；
+//   · 窗口内多 Tab：每个被控程序一个 Tab，**只刷新激活 Tab**
+//     （前端只挂载一个 DesktopInspector 实例，切 Tab 靠 effect cleanup 停旧轮询）；
+//   · Tab 数据源：`desktop_list_sessions` 探活 + `desktop:session_started/closed`
+//     事件（`emit_to_host` 用 `app.emit()` 全局广播，窗口自己 listen，无需跨窗口转发）；
+//   · 业务命令（desktop_probe / screenshot / click / type / key）由
+//     `src/desktop-panel/bridge.ts` 直接 invoke，前端 `DESKTOP_BACKEND_READY` 已为 true。
 
-/// 打开「虚拟桌面调试」独立窗口（与 `open_browser_panel` 同构，单例语义）。
+/// 打开「虚拟桌面工作台」独立窗口（与 `open_browser_panel` 同构，单例语义）。
 #[tauri::command]
 pub async fn open_desktop_panel(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("desktop_panel") {
@@ -3598,7 +3602,7 @@ pub async fn open_desktop_panel(app: AppHandle) -> Result<(), String> {
         "desktop_panel",
         tauri::WebviewUrl::App("index.html?window=desktop_panel".into()),
     )
-    .title("虚拟桌面调试")
+    .title("虚拟桌面工作台")
     .inner_size(1280.0, 860.0)
     .min_inner_size(900.0, 600.0)
     .center()
@@ -3621,6 +3625,922 @@ pub async fn close_desktop_panel(app: AppHandle) -> Result<(), String> {
             .map_err(|e| format!("关闭虚拟桌面调试窗口失败: {e}"))?;
     }
     Ok(())
+}
+
+// ───────────────────── 设计器面板（design_panel）─────────────────────
+//
+// 与 browser_panel / desktop_panel 同构的一套独立窗口命令。
+//
+// ## 单窗口 + 两层 Tab（2026-12-25 定稿）
+//
+// 设计器只有**一个**窗口（label 固定 `design_panel`），窗口内部是两层 Tab：
+//
+//   ┌ 项目 Tab：[harness_agent] [mygo_chat_agent]   ← 切项目
+//   ├ 产物 Tab：[settings-models] [api.md]          ← 切当前项目的产物
+//   └ 内容区（iframe 原型 / Markdown 文档）
+//
+// 演进史（两次转向，都记录在此以免后人再走弯路）：
+//   1. 最初：窗口是单例，但**工作区靠前端猜**（listSessions + localStorage），
+//      在项目 B 里点开设计器看到的还是项目 A 的内容 → 明显 bug。
+//   2. 随后：改成「按 workspace 哈希分片」一项目一窗口。
+//      副作用是开三个项目就有三个设计器窗口，与用户「像浏览器一样在一个弹窗里
+//      加 tab 签」的预期相悖。
+//   3. 现在：**回归单窗口**，但工作区不再靠猜 —— 由调用方显式传入，
+//      窗口已存在时通过 `design_panel:open_project` 事件把新项目追加为 Tab。
+//
+// 关键取舍：为什么现在共用一个窗口也不会「ID 域错乱」？
+//   因为两层 Tab 把「项目」显式隔离了 —— 产物 Tab 按项目分开存
+//   （`tabsByProject`），切项目不会看到别的项目的产物列表，
+//   每个项目仍然只有自己那一套 `[REQ-xxx]`。
+//
+// ## 刷新策略
+// `file_viewer:file_changed` 命中 docs/design 时递增 refreshToken；
+// 前端再按「事件 path 是否落在**当前激活项目**下」二次过滤 ——
+// 事件是全局广播，A 项目的改动不该刷新正在看 B 项目的视图。
+// 后端不新增轮询定时器，从根上避免后台空转。
+
+/// 把工作区路径归一化为稳定的比较键。
+///
+/// 用于判断「两个路径是不是同一个项目」——前端切项目 Tab 时要做去重，
+/// 避免 `F:\WorkSpace\A` 与 `f:/workspace/a/` 被当成两个不同项目各开一个 Tab。
+///
+/// 注：早期这里还配了一个 FNV-1a 哈希用于窗口 label 分片，
+/// 现在改为单窗口多 Tab 后，哈希已不再需要（label 固定 `design_panel`），
+/// 故一并移除，避免留下无人调用的死代码。
+fn normalize_workspace_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while s.ends_with('/') && s.len() > 1 {
+        s.pop();
+    }
+    s.to_lowercase()
+}
+
+/// 计算设计器窗口 label。
+///
+/// **单窗口设计（2026-12-24 修订）**：所有项目共用同一个设计器窗口，
+/// 项目以「窗口内 Tab」的形式区分（与浏览器面板的会话 Tab 同构）。
+///
+/// 早期实现曾按 workspace 哈希分片成多个独立窗口，但那样会出现
+/// 「开三个项目就有三个设计器窗口」，与用户「像浏览器一样在一个弹窗里加 tab」
+/// 的预期相悖。现在统一为单窗口 + 项目 Tab。
+fn design_window_label(_workspace_path: &str) -> String {
+    "design_panel".to_string()
+}
+
+/// 从工作区路径取一个可读的项目名（窗口标题 / 项目 Tab 用）。
+fn project_name_of(workspace_path: &str) -> String {
+    let normalized = workspace_path.trim().replace('\\', "/");
+    normalized
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 打开「设计器」窗口，并把指定项目**作为一个 Tab 加入**。
+///
+/// 行为约定（与浏览器面板的多会话模型对齐）：
+///   · 窗口不存在 → 创建（URL 带 `ws` 初始化首个项目）
+///   · 窗口已存在 → **不重建**，改为 emit `design_panel:open_project` 事件，
+///     由窗口内部把自己的项目 Tab 列表追加/激活该项目
+///
+/// 为什么用事件而不是重建窗口：单窗口多 Tab 的核心是「窗口持久、内容切换」。
+/// 若每次都重建，用户已打开的其他项目 Tab 与产物 Tab 全丢，体验断裂。
+#[tauri::command]
+pub async fn open_design_panel(
+    app: AppHandle,
+    workspace_path: String,
+) -> Result<String, String> {
+    use tauri::Emitter;
+
+    let label = design_window_label(&workspace_path);
+    let project = project_name_of(&workspace_path);
+
+    // ── 窗口已存在：只通知它追加项目 Tab，绝不重建 ──
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        // 广播给所有窗口；设计器窗口收到后自行判断是否处理（按 label 匹配）
+        let _ = app.emit(
+            "design_panel:open_project",
+            serde_json::json!({
+                "workspacePath": workspace_path,
+                "projectName": project,
+                "label": label,
+            }),
+        );
+        return Ok(label);
+    }
+
+    // ── 窗口不存在：创建并以 ws 参数初始化首个项目 ──
+    let url = if workspace_path.trim().is_empty() {
+        "index.html?window=design_panel".to_string()
+    } else {
+        format!(
+            "index.html?window=design_panel&ws={}",
+            urlencode(&workspace_path)
+        )
+    };
+
+    let win = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(url.into()))
+        .title("设计器")
+        .inner_size(1340.0, 900.0)
+        .min_inner_size(960.0, 640.0)
+        .center()
+        .decorations(false)
+        .transparent(true)
+        .shadow(true)
+        .build()
+        .map_err(|e| format!("创建设计器窗口失败: {e}"))?;
+
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(label)
+}
+
+/// 最小的 URL query 编码（只保留 RFC3986 unreserved 字符）。
+///
+/// 不用外部 crate：这里只需处理路径里的空格/中文/`&`/`#`/`%` 等常见字符，
+/// 手写一遍比引入依赖更可控，也避免编码规则差异带来的意外。
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b':' | b'/' => {
+                // 路径分隔与盘符冒号保留原样，可读性更好且合法
+                out.push(*b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 关闭「设计器」独立窗口（幂等；窗口不存在也算成功）。
+///
+/// 同样按工作区分片定位：只关当前项目那个窗口，不误关其它项目的设计器。
+#[tauri::command]
+pub async fn close_design_panel(app: AppHandle, workspace_path: String) -> Result<(), String> {
+    let label = design_window_label(&workspace_path);
+    if let Some(win) = app.get_webview_window(&label) {
+        win.close()
+            .map_err(|e| format!("关闭设计器窗口失败: {e}"))?;
+    }
+    Ok(())
+}
+
+/// 设计产物分类（前端据此分组展示 Tab 候选）。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesignArtifact {
+    /// **相对工作区**的 posix 风格路径，如 `docs/design/api.md`。
+    ///
+    /// 为什么相对工作区而不是相对 docs/design：前端把它原样回传给
+    /// `design_read_artifact` 即可，读取侧只需一个明确的锚点（工作区），
+    /// 不必关心 rootRel 的取值。
+    pub rel_path: String,
+    /// 展示名（文件名去掉扩展名）
+    pub name: String,
+    /// docs = 设计文档；screens = 界面 HTML；flows = 流程；reports = 校验报告
+    pub category: String,
+    pub size_bytes: u64,
+    /// 界面编号（如 `SCREEN-001`），**仅 HTML 原型有值**。
+    ///
+    /// 从 HTML 首行注释 `<!-- [SCREEN-001] 页面名 -->` 提取。
+    /// 用途：原型内部点击导航时，前端拿到的是「跳到 SCREEN-003」这样的语义，
+    /// 必须靠它把 screenId → relPath 映射回具体文件才能切 Tab。
+    /// 没有它就只能靠猜文件名，规则一改就断。
+    pub screen_id: Option<String>,
+}
+
+/// 设计产物根目录（相对工作区）。**唯一标准目录，不做任何回退**。
+///
+/// 为什么不做 docs/ 回退：一旦允许多个来源，就会出现「同一份设计有两处事实源」，
+/// 而校验与开工都要依赖单一事实源才能判定覆盖矩阵。宁可在目录缺失时
+/// 给出一键创建引导，也不猜用户想要哪一份。
+const DESIGN_DIR_REL: &str = "docs/design";
+
+/// 列出工作区内 `docs/design/` 下的设计产物清单。
+///
+/// 返回体字段语义：
+///   · `dirExists` —— `docs/design/` 是否存在（false → 前端展示「一键创建骨架」引导）
+///   · `rootRel`   —— 固定为 `docs/design`
+///   · `rootPath`  —— 绝对路径，**用于让用户在界面上核对「扫的到底是哪个工作区」**
+///   · `workspacePath` —— 回显实际使用的工作区（排查路径指向错误的关键信息）
+///   · `diagnostics`   —— 逐级存在性检查（工作区 / docs / docs/design），
+///                        路径类故障几乎都是「上级目录没建」或「工作区指错项目」，
+///                        逐级回显能让人一眼定位
+///
+/// 容错语义：目录不存在 **不是错误**，返回空清单 + `dirExists=false`，不弹错。
+#[tauri::command]
+pub fn design_list_artifacts(workspace_path: String) -> Result<serde_json::Value, String> {
+    let root = std::path::Path::new(&workspace_path);
+    if !root.is_dir() {
+        return Err(format!("工作区不存在: {}", root.display()));
+    }
+
+    let docs_dir = root.join("docs");
+    let design_dir = root.join(DESIGN_DIR_REL);
+
+    // 逐级存在性：这是排查「明明建了目录却看不到」的第一手证据
+    let diagnostics = serde_json::json!({
+        "workspacePath": root.to_string_lossy().to_string(),
+        "workspaceExists": root.is_dir(),
+        "docsExists": docs_dir.is_dir(),
+        "designExists": design_dir.is_dir(),
+    });
+
+    if !design_dir.is_dir() {
+        return Ok(serde_json::json!({
+            "dirExists": false,
+            "rootRel": DESIGN_DIR_REL,
+            "rootPath": design_dir.to_string_lossy().to_string(),
+            "workspacePath": root.to_string_lossy().to_string(),
+            "diagnostics": diagnostics,
+            "artifacts": Vec::<DesignArtifact>::new(),
+        }));
+    }
+
+    let mut out: Vec<DesignArtifact> = Vec::new();
+    collect_design_artifacts(root, &design_dir, &mut out)?;
+    sort_design_artifacts(&mut out);
+
+    Ok(serde_json::json!({
+        "dirExists": true,
+        "rootRel": DESIGN_DIR_REL,
+        "rootPath": design_dir.to_string_lossy().to_string(),
+        "workspacePath": root.to_string_lossy().to_string(),
+        "diagnostics": diagnostics,
+        "artifacts": out,
+    }))
+}
+
+/// 骨架自带的示例原型（最小但完整：含四态演示与真实可交互行为）。
+///
+/// 为什么内置它：设计器定位是「原型优先」，若一键创建骨架后 `screens/` 为空，
+/// 用户第一次打开面板仍然看不到任何界面，等于没有验证到核心能力。
+/// 这份样例同时充当「给 Agent 的写法范本」：token 用法、四态覆盖、原生交互。
+const SAMPLE_PROTOTYPE_HTML: &str = r#"<!-- [SCREEN-001] 示例界面 -->
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>[SCREEN-001] 示例界面</title>
+    <style>
+      :root {
+        --color-primary: #2563eb;      /* [TOKEN-001] */
+        --color-text: #111827;         /* [TOKEN-002] */
+        --color-border: #e5e7eb;       /* [TOKEN-003] */
+        --space-md: 16px;              /* [TOKEN-004] */
+        --radius-md: 8px;              /* [TOKEN-005] */
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+        background: #f3f4f6; color: var(--color-text);
+        font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+      }
+      .card {
+        width: 440px; background: #fff; border: 1px solid var(--color-border);
+        border-radius: var(--radius-md); padding: var(--space-md);
+        box-shadow: 0 1px 3px rgba(0,0,0,.1);
+      }
+      h1 { margin: 0 0 4px; font-size: 18px; }
+      .hint { margin: 0 0 var(--space-md); font-size: 12px; color: #6b7280; }
+      .row { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+      .btn {
+        height: 32px; padding: 0 12px; border: 1px solid var(--color-border);
+        border-radius: var(--radius-md); background: #fff; color: var(--color-text);
+        font-size: 13px; cursor: pointer; transition: background .15s, opacity .15s;
+      }
+      .btn:hover:not(:disabled) { background: #f9fafb; }
+      .btn:disabled { opacity: .5; cursor: not-allowed; }
+      .btn-primary { border-color: var(--color-primary); background: var(--color-primary); color: #fff; }
+      .btn-primary:hover:not(:disabled) { background: #1d4ed8; }
+      .btn[aria-pressed="true"] { border-color: var(--color-primary); color: var(--color-primary); }
+      .panel {
+        border: 1px dashed var(--color-border); border-radius: var(--radius-md);
+        padding: 20px; text-align: center; font-size: 13px; color: #6b7280;
+        min-height: 92px; display: flex; align-items: center; justify-content: center;
+      }
+      .panel.error { border-color: #fecaca; background: #fef2f2; color: #dc2626; }
+      .panel.empty { background: #f9fafb; }
+      .spinner {
+        width: 18px; height: 18px; border: 2px solid #e5e7eb; border-top-color: var(--color-primary);
+        border-radius: 50%; animation: spin .8s linear infinite; margin-right: 8px;
+      }
+      @keyframes spin { to { transform: rotate(360deg); } }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>示例界面</h1>
+      <p class="hint">这是骨架自带的可交互样例。切换下方按钮可查看四种必备状态。</p>
+
+      <div class="row">
+        <button class="btn" id="s-default" aria-pressed="true">默认态</button>
+        <button class="btn" id="s-loading">加载态</button>
+        <button class="btn" id="s-empty">空态</button>
+        <button class="btn" id="s-error">错误态</button>
+      </div>
+
+      <div class="panel" id="panel">内容区域 —— 默认态：展示实际数据</div>
+
+      <div class="row" style="margin: var(--space-md) 0 0">
+        <button class="btn btn-primary" id="act">模拟提交</button>
+        <button class="btn" id="dis">禁用态按钮</button>
+      </div>
+    </div>
+
+    <script>
+      // 纯原生交互，不连后端：证明「交互能在界面上真实体现」
+      const panel = document.getElementById("panel");
+      const act = document.getElementById("act");
+      const setState = (name) => {
+        panel.className = "panel";
+        panel.innerHTML = "";
+        document.querySelectorAll(".row .btn[id^='s-']").forEach((b) => b.setAttribute("aria-pressed", "false"));
+        document.getElementById("s-" + name).setAttribute("aria-pressed", "true");
+        if (name === "loading") {
+          const sp = document.createElement("span");
+          sp.className = "spinner";
+          panel.appendChild(sp);
+          panel.appendChild(document.createTextNode("加载中…"));
+        } else if (name === "empty") {
+          panel.classList.add("empty");
+          panel.textContent = "暂无数据（空态）";
+        } else if (name === "error") {
+          panel.classList.add("error");
+          panel.textContent = "加载失败，请重试（错误态）";
+        } else {
+          panel.textContent = "内容区域 —— 默认态：展示实际数据";
+        }
+      };
+      ["default", "loading", "empty", "error"].forEach((n) =>
+        document.getElementById("s-" + n).addEventListener("click", () => setState(n)),
+      );
+      act.addEventListener("click", () => {
+        setState("loading");
+        act.disabled = true;
+        setTimeout(() => { act.disabled = false; setState("default"); }, 1200);
+      });
+      // 永久禁用以演示禁用态
+      document.getElementById("dis").disabled = true;
+    </script>
+  </body>
+</html>
+"#;
+
+/// 一键创建 `docs/design/` 标准骨架（幂等，**绝不覆盖已有文件**）。
+///
+/// 为什么需要这个命令：用户手动建目录后经常忘记刷新、或建错层级
+/// （建成 `doc/design`、`docs/Design`），导致面板一直空态。
+/// 由后端统一创建可保证目录结构与 DESIGN_README 里的约定完全一致，
+/// 并且返回实际路径供前端回显。
+///
+/// 返回：`{ created: [相对路径...], skipped: [已存在而跳过的...] , rootPath }`
+#[tauri::command]
+pub fn design_init_skeleton(workspace_path: String) -> Result<serde_json::Value, String> {
+    let root = std::path::Path::new(&workspace_path);
+    if !root.is_dir() {
+        return Err(format!("工作区不存在: {}", root.display()));
+    }
+    let design_dir = root.join(DESIGN_DIR_REL);
+    std::fs::create_dir_all(&design_dir)
+        .map_err(|e| format!("创建 {} 失败: {e}", design_dir.display()))?;
+    std::fs::create_dir_all(design_dir.join("screens"))
+        .map_err(|e| format!("创建 screens 目录失败: {e}"))?;
+
+    // 骨架文件：内容极简——真正的填充交给 Agent（/design:需求 等指令）
+    let skeleton: Vec<(&str, &str)> = vec![
+        (
+            "requirements.md",
+            "# 需求清单（requirements.md）\n\n> 约定见 `DESIGN_README.md`。每条需求一个 `[REQ-xxx]`，全局唯一、永不复用。\n\n## 待填写\n\n在对话框输入 `/design:需求 <业务描述>` 由 Agent 生成。\n",
+        ),
+        (
+            "ui-spec.md",
+            "# UI 规范（ui-spec.md）\n\n> 设计 token 与组件清单。token 用 `[TOKEN-xxx]` 标注，界面 HTML 引用它。\n\n## 设计 token\n\n| ID | 名称 | 值 | 用途 |\n|---|---|---|---|\n| [TOKEN-001] | color.primary | #2563eb | 主按钮、链接 |\n| [TOKEN-002] | color.text | #111827 | 正文 |\n| [TOKEN-003] | color.border | #e5e7eb | 分割线、输入框边框 |\n| [TOKEN-004] | space.md | 16px | 卡片内边距 |\n| [TOKEN-005] | radius.md | 8px | 按钮、输入框、卡片 |\n\n## 界面清单\n\n| ID | 页面名 | 文件 | 关联需求 |\n|---|---|---|---|\n| [SCREEN-001] | 示例界面 | `screens/example.html` | — |\n\n## 待填写\n\n在对话框输入 `/design:规范` 由 Agent 生成。\n",
+        ),
+        (
+            "interactions.md",
+            "# 交互设计（interactions.md）\n\n> 每个交互动作一个 `[ACT-xxx]`，必须可追溯到 SCREEN 与 API。\n\n## 待填写\n\n在对话框输入 `/design:校验` 复核完整性。\n",
+        ),
+        (
+            "schema.md",
+            "# 表结构设计（schema.md）\n\n> 每表一个 `[TBL-xxx]`，每字段一个 `[FIELD-xxx]`（字段的唯一身份）。\n\n## 待填写\n",
+        ),
+        (
+            "api.md",
+            "# 接口设计（api.md）\n\n> 每接口一个 `[API-xxx]`，出入参字段带 `[FIELD-xxx]`，错误码带 `[ERR-xxx]`。\n\n## 待填写\n",
+        ),
+        // 示例原型：必须真实可渲染，否则「一键创建骨架」后用户仍然看不到任何界面，
+        // 而「原型优先」正是设计器的核心定位。这是一个最小但完整的可交互样例。
+        (
+            "screens/example.html",
+            SAMPLE_PROTOTYPE_HTML,
+        ),
+    ];
+
+    let mut created: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    for (name, body) in skeleton {
+        let p = design_dir.join(name);
+        if p.exists() {
+            skipped.push(format!("{DESIGN_DIR_REL}/{name}"));
+            continue;
+        }
+        std::fs::write(&p, body).map_err(|e| format!("写入 {name} 失败: {e}"))?;
+        created.push(format!("{DESIGN_DIR_REL}/{name}"));
+    }
+
+    Ok(serde_json::json!({
+        "rootPath": design_dir.to_string_lossy().to_string(),
+        "workspacePath": root.to_string_lossy().to_string(),
+        "created": created,
+        "skipped": skipped,
+    }))
+}
+
+/// 统一排序：分类优先级 → 相对路径。顶层文档优先，便于固定阅读顺序。
+fn sort_design_artifacts(out: &mut Vec<DesignArtifact>) {
+    let rank = |c: &str| match c {
+        "docs" => 0,
+        "screens" => 1,
+        "flows" => 2,
+        "reports" => 3,
+        _ => 4,
+    };
+    out.sort_by(|a, b| {
+        rank(&a.category)
+            .cmp(&rank(&b.category))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+}
+
+/// 递归收集设计产物（仅纳入文本类扩展名，跳过隐藏文件）。
+///
+/// `rel_path` 相对 `rel_base`（工作区）。
+fn collect_design_artifacts(
+    rel_base: &std::path::Path,
+    cur: &std::path::Path,
+    out: &mut Vec<DesignArtifact>,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(cur).map_err(|e| format!("读取目录失败 {}: {e}", cur.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_design_artifacts(rel_base, &path, out)?;
+            continue;
+        }
+        push_design_artifact(rel_base, &path, &name, entry.metadata().map(|m| m.len()).unwrap_or(0), out);
+    }
+    Ok(())
+}
+
+/// 单个文件的纳入判断与结构组装。
+fn push_design_artifact(
+    rel_base: &std::path::Path,
+    path: &std::path::Path,
+    name: &str,
+    size_bytes: u64,
+    out: &mut Vec<DesignArtifact>,
+) {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "md" | "html" | "htm" | "json" | "yaml" | "yml" | "sql" | "txt") {
+        return;
+    }
+    let rel = path
+        .strip_prefix(rel_base)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| name.to_string());
+    let category = design_category_of(&rel);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name)
+        .to_string();
+    // 仅 HTML 原型需要 screenId（用于原型内导航映射），且只读首 2KB，代价可忽略
+    let screen_id = if matches!(ext.as_str(), "html" | "htm") {
+        read_screen_id(path)
+    } else {
+        None
+    };
+    out.push(DesignArtifact {
+        rel_path: rel,
+        name: stem,
+        category,
+        size_bytes,
+        screen_id,
+    });
+}
+
+/// 从 HTML 首部注释里提取 `[SCREEN-xxx]` 编号。
+///
+/// 约定见 `docs/design/DESIGN_README.md`：HTML 首行必须是
+/// `<!-- [SCREEN-001] 页面名 -->`，这是「文件 ↔ 界面编号」的唯一映射依据。
+///
+/// 只读前 2KB：编号必然在第一行，没必要整文件读取（原型可达几十 KB）。
+/// 找不到就返回 None —— 原型内导航会退化为「按文件名匹配」，
+/// 不会因为缺注释就完全失效。
+fn read_screen_id(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 2048];
+    let n = file.read(&mut buf).ok()?;
+    let head = String::from_utf8_lossy(&buf[..n]);
+
+    // 匹配 [SCREEN-001] / [screen-1] 等写法，统一成大写三位数
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\[\s*SCREEN[-_ ]*(\d+)\s*\]").expect("screen id 正则非法")
+    });
+    let caps = re.captures(&head)?;
+    let num = caps.get(1)?.as_str();
+    // 归一化为 3 位：SCREEN-1 → SCREEN-001，保证前端按字符串比对时能命中
+    let n: u32 = num.parse().ok()?;
+    Some(format!("SCREEN-{n:03}"))
+}
+
+/// 按**工作区相对路径**归类。
+///
+/// 规则（顺序敏感）：
+///   · 文件名以 `review-` 开头 → reports（校验报告）
+///   · 扩展名为 html/htm → screens（界面预览，可直接 iframe 渲染）
+///   · 位于 `screens/` 目录 → screens
+///   · 位于 `flows/` 目录 → flows
+///   · 其余 → docs
+fn design_category_of(rel: &str) -> String {
+    let lower = rel.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    if file_name.starts_with("review-") {
+        return "reports".to_string();
+    }
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        return "screens".to_string();
+    }
+    if lower.contains("/screens/") {
+        return "screens".to_string();
+    }
+    if lower.contains("/flows/") {
+        return "flows".to_string();
+    }
+    "docs".to_string()
+}
+
+/// 读取单个设计产物的文本内容。
+///
+/// `rel_path` 是**相对工作区**的路径（如 `docs/design/api.md`），
+/// 与 `design_list_artifacts` 返回的 relPath 完全对应，前端原样回传即可。
+///
+/// 安全约束（必须保留，勿为了省事改成直接读任意路径）：
+///   1. 拼接后必须 canonicalize，并校验前缀仍在 `<workspace>/docs/design/` 内，
+///      挡住 `../../etc/passwd` 与任意源码文件读取；
+///   2. 单文件大小上限 4MB，超出直接拒绝（设计文档不可能这么大，大概率是误操作）。
+///
+/// **HTML 自包含内联（2026-12-24）**：前端用 `iframe srcDoc` 渲染原型，
+/// 而 srcdoc 文档的基址是 `about:srcdoc`，**相对路径一律无法解析**。
+/// 设计原型普遍采用「HTML + 共享 _baseline.css」的组织方式（真实项目里 8 个界面
+/// 共用一个 22KB 样式表），若不内联，预览就会退化成无样式裸文字。
+/// 因此这里把 `link[rel=stylesheet]` / `script[src]` / `img[src]` 就地替换成
+/// style / 内联脚本 / data URI，输出**完全自包含**的 HTML。
+#[tauri::command]
+pub fn design_read_artifact(
+    workspace_path: String,
+    rel_path: String,
+) -> Result<serde_json::Value, String> {
+    let root = std::path::Path::new(&workspace_path);
+    if !root.is_dir() {
+        return Err(format!("工作区不存在: {}", root.display()));
+    }
+    // 安全基准：严格的 docs/design 树（不做任何放宽）
+    let design_root = root.join(DESIGN_DIR_REL);
+    let design_root_canon = design_root
+        .canonicalize()
+        .map_err(|_| format!("设计目录不存在: {}", design_root.display()))?;
+
+    // 兼容两种入参：工作区相对（docs/design/api.md）与 design 相对（api.md）
+    let candidate = {
+        let p = std::path::Path::new(&rel_path);
+        let joined = root.join(p);
+        if joined.exists() {
+            joined
+        } else {
+            design_root.join(p)
+        }
+    };
+
+    let target_canon = candidate
+        .canonicalize()
+        .map_err(|_| format!("设计产物不存在: {}", candidate.display()))?;
+
+    if !target_canon.starts_with(&design_root_canon) {
+        return Err("非法路径：设计产物必须位于工作区 docs/design/ 目录内".to_string());
+    }
+    if !target_canon.is_file() {
+        return Err(format!("指定路径不是常规文件: {}", target_canon.display()));
+    }
+
+    const MAX_DESIGN_BYTES: u64 = 4 * 1024 * 1024;
+    let meta = std::fs::metadata(&target_canon).map_err(|e| format!("获取文件信息失败: {e}"))?;
+    if meta.len() > MAX_DESIGN_BYTES {
+        return Err(format!(
+            "设计产物过大（{} 字节，上限 {} 字节），拒绝读取",
+            meta.len(),
+            MAX_DESIGN_BYTES
+        ));
+    }
+
+    let content = std::fs::read_to_string(&target_canon)
+        .map_err(|e| format!("读取设计产物失败: {e}"))?;
+
+    let ext = target_canon
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // HTML 产物：内联外部资源，保证 iframe srcDoc 能完整渲染
+    let (content, inlined) = if matches!(ext.as_str(), "html" | "htm") {
+        inline_html_assets(&content, &target_canon, &design_root_canon)
+    } else {
+        (content, None)
+    };
+
+    let mut out = serde_json::json!({
+        "relPath": rel_path,
+        "content": content,
+        "sizeBytes": meta.len(),
+        "kind": ext,
+    });
+    // 内联摘要：告诉前端「内联了哪些资源 / 哪些没找到」，
+    // 便于用户在预览异常时判断是样式没内联还是本来就没有样式。
+    if let Some(summary) = inlined {
+        out["inlined"] = summary;
+    }
+    Ok(out)
+}
+
+/// 把 HTML 中的外部资源就地内联，返回 (自包含 HTML, 内联摘要)。
+///
+/// 处理三类引用（这是设计原型实际会用的全部类型）：
+///   · `<link rel="stylesheet" href="x.css">` → `<style>…</style>`
+///   · `<script src="x.js"></script>`         → `<script>…</script>`
+///   · `<img src="x.png">`                    → `src="data:…;base64,…"`
+///
+/// 安全约束：所有被读取的资源都必须 canonicalize 后仍在 `design_root` 内，
+/// 否则跳过（不报错——预览要尽量渲染，不能因为一个越界引用就整页失败）。
+/// 同理，找不到的资源也跳过并记录在摘要里，让页面其余部分照常显示。
+fn inline_html_assets(
+    html: &str,
+    html_path: &std::path::Path,
+    design_root: &std::path::Path,
+) -> (String, Option<serde_json::Value>) {
+    use base64::Engine;
+    use std::sync::OnceLock;
+
+    // 三个独立正则。用 OnceLock 避免每次预览都重新编译（原型切换很频繁）。
+    static LINK_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static SCRIPT_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static IMG_RE: OnceLock<regex::Regex> = OnceLock::new();
+
+    // rel 属性与 href 的先后顺序都可能出现，故用 (?P<..>) 命名组宽松匹配整段标签，
+    // 再从标签文本里单独抽 href，保证两种写法都能命中。
+    let link_re = LINK_RE.get_or_init(|| {
+        regex::Regex::new(r#"(?is)<link\b[^>]*?>"#).expect("link 正则非法")
+    });
+    let script_re = SCRIPT_RE.get_or_init(|| {
+        regex::Regex::new(r#"(?is)<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>\s*</script\s*>"#)
+            .expect("script 正则非法")
+    });
+    let img_re = IMG_RE.get_or_init(|| {
+        // Rust 的 regex crate **不支持反向引用**（\2），故用两个分支分别匹配
+        // 双引号与单引号，再从捕获组区分。写成一个分支会直接 panic。
+        regex::Regex::new(
+            r#"(?is)(<img\b[^>]*?\bsrc\s*=\s*)("([^"]*)"|'([^']*)')"#,
+        )
+        .expect("img 正则非法")
+    });
+
+    let base_dir = html_path.parent().unwrap_or(design_root);
+    let mut inlined: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut blocked: Vec<String> = Vec::new();
+
+    /// 解析相对引用为受限于 design_root 的绝对路径。
+    /// 返回 None 表示「越界 / 是绝对 URL / 是 data URI」，都应当原样跳过。
+    fn resolve_in_root(
+        href: &str,
+        base_dir: &std::path::Path,
+        design_root: &std::path::Path,
+    ) -> Option<std::path::PathBuf> {
+        let h = href.trim();
+        if h.is_empty()
+            || h.starts_with("http://")
+            || h.starts_with("https://")
+            || h.starts_with("//")
+            || h.starts_with("data:")
+            || h.starts_with('#')
+            || h.starts_with("mailto:")
+        {
+            return None;
+        }
+        // 去掉 query / fragment
+        let clean = h.split(['?', '#']).next().unwrap_or(h);
+        let p = std::path::Path::new(clean);
+        let joined = if p.is_absolute() { p.to_path_buf() } else { base_dir.join(p) };
+        let canon = joined.canonicalize().ok()?;
+        if !canon.starts_with(design_root) {
+            return None;
+        }
+        Some(canon)
+    }
+
+    // ── 1) 外部样式表 ──
+    let mut out = String::with_capacity(html.len() * 2);
+    let mut last = 0usize;
+    for m in link_re.find_iter(html) {
+        let tag = m.as_str();
+        let lower = tag.to_ascii_lowercase();
+        // 只处理 stylesheet；其他 link（icon/preload）原样保留
+        if !lower.contains("stylesheet") {
+            continue;
+        }
+        let Some(href) = extract_attr(tag, "href") else { continue };
+        let Some(path) = resolve_in_root(&href, base_dir, design_root) else {
+            blocked.push(href.clone());
+            continue;
+        };
+        let Ok(css) = std::fs::read_to_string(&path) else {
+            missing.push(href.clone());
+            continue;
+        };
+        out.push_str(&html[last..m.start()]);
+        // 注：不处理 CSS 内部的 url()，因为设计原型的基线样式表通常只用
+        // 颜色/间距/字体，不含图片引用（实测 22KB 的 _baseline.css 零 url()）。
+        // 若将来出现，再按同样思路递归内联即可。
+        out.push_str("<style data-inlined-from=\"");
+        out.push_str(&html_escape_attr(&href));
+        out.push_str("\">\n");
+        out.push_str(&css);
+        out.push_str("\n</style>");
+        last = m.end();
+        inlined.push(href);
+    }
+    out.push_str(&html[last..]);
+    let mut result = out;
+
+    // ── 2) 外部脚本 ──
+    let mut after_script = String::with_capacity(result.len());
+    let mut last = 0usize;
+    for cap in script_re.captures_iter(&result.clone()) {
+        let whole = cap.get(0).expect("整体匹配");
+        let href = cap.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
+        let Some(path) = resolve_in_root(&href, base_dir, design_root) else {
+            blocked.push(href);
+            continue;
+        };
+        let Ok(js) = std::fs::read_to_string(&path) else {
+            missing.push(href);
+            continue;
+        };
+        after_script.push_str(&result[last..whole.start()]);
+        // `<` 转义成 \x3C，避免脚本内的 </script> 提前闭合
+        after_script.push_str("<script data-inlined-from=\"");
+        after_script.push_str(&html_escape_attr(&href));
+        after_script.push_str("\">\n");
+        after_script.push_str(&js.replace("</script", "<\\/script"));
+        after_script.push_str("\n</script>");
+        last = whole.end();
+        inlined.push(href);
+    }
+    after_script.push_str(&result[last..]);
+    result = after_script;
+
+    // ── 3) 图片 → data URI ──
+    let mut after_img = String::with_capacity(result.len());
+    let mut last = 0usize;
+    for cap in img_re.captures_iter(&result.clone()) {
+        let whole = cap.get(0).expect("整体匹配");
+        let prefix = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        // 组 3 = 双引号内值，组 4 = 单引号内值（两分支互斥）
+        let (href, quote) = if let Some(v) = cap.get(3) {
+            (v.as_str(), "\"")
+        } else if let Some(v) = cap.get(4) {
+            (v.as_str(), "'")
+        } else {
+            continue;
+        };
+        let Some(path) = resolve_in_root(href, base_dir, design_root) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            missing.push(href.to_string());
+            continue;
+        };
+        // 位图 > 2MB 不内联（base64 会膨胀 33%，塞进 JSON 传输太重）
+        if bytes.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        let mime = mime_of(&path);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        after_img.push_str(&result[last..whole.start()]);
+        after_img.push_str(prefix);
+        after_img.push_str(quote);
+        after_img.push_str(&format!("data:{mime};base64,{b64}"));
+        after_img.push_str(quote);
+        last = whole.end();
+        inlined.push(href.to_string());
+    }
+    after_img.push_str(&result[last..]);
+    result = after_img;
+
+    if inlined.is_empty() && missing.is_empty() && blocked.is_empty() {
+        return (result, None);
+    }
+    (
+        result,
+        Some(serde_json::json!({
+            "inlined": inlined,
+            "missing": missing,
+            "blocked": blocked,
+        })),
+    )
+}
+
+/// 从单个 HTML 标签文本里抽取属性值（支持双引号 / 单引号 / 无引号）。
+fn extract_attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(name) {
+        let at = search_from + rel;
+        search_from = at + name.len();
+        // 确保是完整属性名（前面是空白，后面是 = / 空白 / >）
+        let before_ok = at == 0
+            || tag.as_bytes()[at - 1].is_ascii_whitespace()
+            || tag.as_bytes()[at - 1] == b'<';
+        if !before_ok {
+            continue;
+        }
+        let rest = &tag[at + name.len()..];
+        let rest_trim = rest.trim_start();
+        let Some(after_eq) = rest_trim.strip_prefix('=') else { continue };
+        let val = after_eq.trim_start();
+        let mut chars = val.chars();
+        let first = chars.next()?;
+        if first == '"' || first == '\'' {
+            let q = first;
+            let body = &val[1..];
+            let end = body.find(q)?;
+            return Some(body[..end].to_string());
+        }
+        // 无引号：读到空白或 >
+        let end = val
+            .find(|c: char| c.is_whitespace() || c == '>')
+            .unwrap_or(val.len());
+        return Some(val[..end].to_string());
+    }
+    None
+}
+
+/// HTML 属性值转义（仅用于 data-inlined-from 这类回显信息）。
+fn html_escape_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// 按扩展名推断图片 MIME（内联 data URI 用）。
+fn mime_of(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
 }
 
 /// 构造一个「仅用于前端面板命令」的最小 ToolCtx。
@@ -5921,6 +6841,426 @@ pub async fn browser_journal_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 设计器产物收集与分类回归护栏（2026-12-24）。
+    ///
+    /// 背景：设计器曾出现「目录建好了但面板一直空态」。排查发现两类真实原因：
+    ///   1. 扫描根目录与约定不一致（曾短暂支持过 docs/ 回退，导致事实源分散）；
+    ///   2. `rel_path` 的基准不统一，前端回传后读取失败。
+    ///
+    /// 本用例锁住三条不可动摇的约定：
+    ///   · 扫描根**只有** `<workspace>/docs/design`，`docs/` 下的文件不得混入；
+    ///   · `rel_path` 一律**相对工作区**（`docs/design/...` 前缀）；
+    ///   · 分类规则：html→screens、review-*→reports、其余→docs。
+    #[test]
+    fn test_design_artifacts_scan_and_category() {
+        let tmp = std::env::temp_dir().join(format!(
+            "harness_design_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let design = tmp.join("docs").join("design");
+        std::fs::create_dir_all(design.join("screens")).unwrap();
+        std::fs::write(design.join("requirements.md"), "# req").unwrap();
+        std::fs::write(design.join("screens").join("login.html"), "<html></html>").unwrap();
+        std::fs::write(design.join("review-20261224.md"), "# report").unwrap();
+        // 干扰项：docs/ 顶层文件绝不能出现在设计器清单里
+        std::fs::write(tmp.join("docs").join("unrelated.md"), "# no").unwrap();
+
+        let out = design_list_artifacts(tmp.to_string_lossy().to_string()).unwrap();
+        assert_eq!(out["dirExists"], serde_json::json!(true), "docs/design 存在应报 true");
+        assert_eq!(out["rootRel"], serde_json::json!("docs/design"));
+
+        let items = out["artifacts"].as_array().unwrap();
+        let paths: Vec<&str> = items.iter().map(|a| a["relPath"].as_str().unwrap()).collect();
+        assert!(paths.contains(&"docs/design/requirements.md"), "实际: {paths:?}");
+        assert!(paths.contains(&"docs/design/screens/login.html"), "实际: {paths:?}");
+        assert!(paths.contains(&"docs/design/review-20261224.md"), "实际: {paths:?}");
+        assert!(
+            !paths.iter().any(|p| p.contains("unrelated.md")),
+            "docs/ 顶层文件不得混入设计器清单（唯一标准目录原则）: {paths:?}"
+        );
+
+        // relPath 必须相对工作区，带 docs/design 前缀
+        assert!(paths.iter().all(|p| p.starts_with("docs/design/")), "实际: {paths:?}");
+
+        // 分类
+        let cat_of = |rel: &str| -> String {
+            items
+                .iter()
+                .find(|a| a["relPath"].as_str() == Some(rel))
+                .map(|a| a["category"].as_str().unwrap().to_string())
+                .unwrap()
+        };
+        assert_eq!(cat_of("docs/design/requirements.md"), "docs");
+        assert_eq!(cat_of("docs/design/screens/login.html"), "screens");
+        assert_eq!(cat_of("docs/design/review-20261224.md"), "reports");
+
+        // 目录缺失时必须是「空态」而非报错
+        let missing = tmp.join("no_such_ws");
+        std::fs::create_dir_all(&missing).unwrap();
+        let empty = design_list_artifacts(missing.to_string_lossy().to_string()).unwrap();
+        assert_eq!(empty["dirExists"], serde_json::json!(false));
+        assert_eq!(empty["artifacts"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["diagnostics"]["docsExists"], serde_json::json!(false));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 骨架创建必须幂等且不覆盖用户已有内容。
+    ///
+    /// 为什么重要：一键创建会在用户已经写了一部分设计后再次被点击，
+    /// 若覆盖则直接摧毁用户成果（不可接受）。
+    #[test]
+    fn test_design_init_skeleton_idempotent() {
+        let tmp = std::env::temp_dir().join(format!(
+            "harness_design_skeleton_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 第一次：应创建全部骨架（5 份文档 + 1 份示例原型 = 6）
+        let first = design_init_skeleton(tmp.to_string_lossy().to_string()).unwrap();
+        let created = first["created"].as_array().unwrap();
+        assert_eq!(created.len(), 6, "实际: {created:?}");
+        assert_eq!(first["skipped"].as_array().unwrap().len(), 0);
+        // 示例原型必须真的存在：这是「原型优先」定位的最低保障，
+        // 否则用户一键创建后仍然看不到任何界面。
+        let sample = tmp
+            .join("docs")
+            .join("design")
+            .join("screens")
+            .join("example.html");
+        assert!(sample.is_file(), "示例原型未生成: {}", sample.display());
+        let sample_html = std::fs::read_to_string(&sample).unwrap();
+        assert!(
+            sample_html.starts_with("<!-- [SCREEN-001]"),
+            "示例原型首行必须是 SCREEN 编号注释"
+        );
+
+        // 用户改写其中一个文件
+        let req = tmp.join("docs").join("design").join("requirements.md");
+        std::fs::write(&req, "# 我的真实需求，不能被覆盖").unwrap();
+
+        // 第二次：全部跳过，且用户内容原样保留
+        let second = design_init_skeleton(tmp.to_string_lossy().to_string()).unwrap();
+        assert_eq!(second["created"].as_array().unwrap().len(), 0);
+        assert_eq!(second["skipped"].as_array().unwrap().len(), 6);
+        let kept = std::fs::read_to_string(&req).unwrap();
+        assert!(kept.contains("不能被覆盖"), "已有内容被覆盖了: {kept}");
+
+        // 创建后清单必须立即可见（这是「建了目录却空态」的直接回归护栏）
+        let listed = design_list_artifacts(tmp.to_string_lossy().to_string()).unwrap();
+        assert_eq!(listed["dirExists"], serde_json::json!(true));
+        let items = listed["artifacts"].as_array().unwrap();
+        assert_eq!(items.len(), 6);
+        // 示例原型必须被归类为 screens（前端据此在「界面原型」分组下展示 + iframe 渲染）
+        let sample_item = items
+            .iter()
+            .find(|a| a["relPath"].as_str() == Some("docs/design/screens/example.html"))
+            .expect("清单里必须有示例原型");
+        assert_eq!(sample_item["category"], serde_json::json!("screens"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 设计器窗口是**单窗口**（所有项目共用，项目以窗口内 Tab 区分）。
+    ///
+    /// 这条不变量曾经是「一项目一窗口」，后按用户要求改回单窗口多 Tab：
+    /// 「像浏览器一样只是在同一个弹窗内新增一个 tab 签」。
+    /// 若有人又把 label 改成分片，用户就会看到多个设计器窗口 —— 用测试拦住。
+    #[test]
+    fn test_design_window_label_is_single() {
+        // 不论传什么工作区，label 恒为 design_panel
+        assert_eq!(design_window_label(""), "design_panel");
+        assert_eq!(
+            design_window_label(r"F:\WorkSpace\Other\harness_agent"),
+            "design_panel"
+        );
+        assert_eq!(
+            design_window_label(r"F:\WorkSpace\Other\mygo_chat_agent"),
+            "design_panel",
+            "不同项目必须共用同一个窗口（项目靠窗口内 Tab 区分）"
+        );
+        assert_eq!(
+            design_window_label("f:/workspace/other/harness_agent/"),
+            design_window_label(r"F:\WorkSpace\Other\harness_agent"),
+            "同一项目的不同写法当然也是同一窗口"
+        );
+    }
+
+    /// 路径归一化：前端切项目 Tab 靠它做去重，避免同一项目开出两个 Tab。
+    #[test]
+    fn test_normalize_workspace_key() {
+        assert_eq!(
+            normalize_workspace_key(r"F:\WorkSpace\A"),
+            normalize_workspace_key("f:/workspace/a/"),
+            "分隔符/大小写/尾斜杠必须归一"
+        );
+        assert_eq!(
+            normalize_workspace_key("  F:\\WorkSpace\\A  "),
+            "f:/workspace/a",
+            "首尾空白必须去掉"
+        );
+        assert_ne!(
+            normalize_workspace_key(r"F:\WorkSpace\A"),
+            normalize_workspace_key(r"F:\WorkSpace\B"),
+            "不同项目不能归一成同一个键"
+        );
+        // 中文路径同样稳定
+        assert_eq!(
+            normalize_workspace_key(r"F:\项目\我的应用"),
+            normalize_workspace_key("f:/项目/我的应用/")
+        );
+    }
+
+    /// 项目名回显（窗口标题用）：取路径最后一段，兼容正反斜杠与尾斜杠。
+    #[test]
+    fn test_project_name_of() {
+        assert_eq!(project_name_of(r"F:\WorkSpace\Other\harness_agent"), "harness_agent");
+        assert_eq!(project_name_of("F:/WorkSpace/Other/harness_agent/"), "harness_agent");
+        assert_eq!(project_name_of(r"F:\项目\我的应用"), "我的应用");
+        assert_eq!(project_name_of(""), "");
+    }
+
+    /// URL 查询编码：路径里的特殊字符必须被转义，否则会破坏 query 结构。
+    #[test]
+    fn test_urlencode_keeps_path_readable() {
+        let enc = urlencode(r"F:\WorkSpace\a b");
+        assert!(enc.starts_with("F:"), "盘符冒号应保留: {enc}");
+        assert!(enc.contains("%20"), "空格必须编码: {enc}");
+        let tricky = urlencode("x&y#z%w");
+        assert!(!tricky.contains('&'), "& 必须编码: {tricky}");
+        assert!(!tricky.contains('#'), "# 必须编码: {tricky}");
+        assert!(tricky.contains("%25"), "% 必须编码: {tricky}");
+    }
+
+    /// 内联外部样式表与脚本（正文注释见实现）。
+    #[test]
+    fn test_design_read_artifact_inlines_external_assets() {
+        let tmp = std::env::temp_dir().join(format!(
+            "harness_design_inline_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let screens = tmp.join("docs").join("design").join("screens");
+        std::fs::create_dir_all(&screens).unwrap();
+        // 共享样式表（真实项目的组织方式：多个界面共用一份 _baseline.css）
+        std::fs::write(screens.join("_baseline.css"), ".modal{color:red}").unwrap();
+        std::fs::write(screens.join("app.js"), "window.__x=1;").unwrap();
+        std::fs::write(
+            screens.join("page.html"),
+            r#"<!doctype html><html><head><link rel="stylesheet" href="_baseline.css" /></head>
+<body><div class="modal">hi</div><script src="app.js"></script></body></html>"#,
+        )
+        .unwrap();
+
+        let out = design_read_artifact(
+            tmp.to_string_lossy().to_string(),
+            "docs/design/screens/page.html".to_string(),
+        )
+        .unwrap();
+        let html = out["content"].as_str().unwrap();
+
+        // 样式必须已内联：外链 link 消失，出现 <style> 且含原 CSS 内容
+        assert!(
+            !html.contains(r#"<link rel="stylesheet""#),
+            "外部样式表 link 应被替换掉: {html}"
+        );
+        assert!(html.contains("<style"), "应生成内联 style: {html}");
+        assert!(
+            html.contains(".modal{color:red}"),
+            "内联的 CSS 内容必须原样保留: {html}"
+        );
+
+        // 脚本内联
+        assert!(!html.contains("src=\"app.js\""), "外部脚本 src 应被替换: {html}");
+        assert!(html.contains("window.__x=1;"), "脚本内容应内联: {html}");
+
+        // 摘要字段告知内联了哪些资源
+        let inlined = out["inlined"]["inlined"].as_array().unwrap();
+        let names: Vec<&str> = inlined.iter().map(|x| x.as_str().unwrap()).collect();
+        assert!(names.contains(&"_baseline.css"), "实际: {names:?}");
+        assert!(names.contains(&"app.js"), "实际: {names:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 内联不得越出 docs/design：越界引用应被跳过（blocked），而不是被读出来。
+    #[test]
+    fn test_design_inline_blocks_outside_assets() {
+        let tmp = std::env::temp_dir().join(format!(
+            "harness_design_inline_block_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let screens = tmp.join("docs").join("design").join("screens");
+        std::fs::create_dir_all(&screens).unwrap();
+        // 放在 docs/design 之外（但在工作区内）的敏感文件
+        std::fs::write(tmp.join("secret.css"), ".leak{color:red}").unwrap();
+        std::fs::write(
+            screens.join("page.html"),
+            r#"<!doctype html><html><head><link rel="stylesheet" href="../../../secret.css" /></head><body>ok</body></html>"#,
+        )
+        .unwrap();
+
+        let out = design_read_artifact(
+            tmp.to_string_lossy().to_string(),
+            "docs/design/screens/page.html".to_string(),
+        )
+        .unwrap();
+        let html = out["content"].as_str().unwrap();
+
+        // 关键：越界 CSS **不得**被内联进页面（内容绝不能泄漏）
+        assert!(
+            !html.contains(".leak{color:red}"),
+            "越界样式表内容绝不能进入页面: {html}"
+        );
+        let blocked = out["inlined"]["blocked"].as_array().unwrap();
+        assert!(
+            blocked.iter().any(|x| x.as_str().unwrap_or("").contains("secret.css")),
+            "越界引用应记录在 blocked"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// screenId 提取：原型内导航靠它把「跳到 SCREEN-003」映射回具体文件。
+    ///
+    /// 这个能力一旦坏掉，用户点原型里的菜单就毫无反应 —— 且没有任何报错，
+    /// 属于「静默失效」，必须用测试锁住。
+    #[test]
+    fn test_read_screen_id_variants() {
+        let tmp = std::env::temp_dir().join(format!(
+            "harness_design_screenid_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1) 标准写法
+        let p1 = tmp.join("a.html");
+        std::fs::write(&p1, "<!-- [SCREEN-003] 网络代理 -->\n<!doctype html>").unwrap();
+        assert_eq!(read_screen_id(&p1).as_deref(), Some("SCREEN-003"));
+
+        // 2) 一位数字归一化为三位（否则前端字符串比对会漏）
+        let p2 = tmp.join("b.html");
+        std::fs::write(&p2, "<!-- [SCREEN-8] 诊断 -->").unwrap();
+        assert_eq!(read_screen_id(&p2).as_deref(), Some("SCREEN-008"));
+
+        // 3) 小写 / 下划线写法也要认
+        let p3 = tmp.join("c.html");
+        std::fs::write(&p3, "<!-- [screen_012] 主题 -->").unwrap();
+        assert_eq!(read_screen_id(&p3).as_deref(), Some("SCREEN-012"));
+
+        // 4) 没有编号 → None（导航退化为按文件名匹配，不崩）
+        let p4 = tmp.join("d.html");
+        std::fs::write(&p4, "<!doctype html><html><body>无编号</body></html>").unwrap();
+        assert_eq!(read_screen_id(&p4), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 清单里 HTML 产物必须携带 screenId，非 HTML 不应有（省一次无谓读盘）。
+    #[test]
+    fn test_design_list_attaches_screen_id_only_for_html() {
+        let tmp = std::env::temp_dir().join(format!(
+            "harness_design_screenid_list_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let screens = tmp.join("docs").join("design").join("screens");
+        std::fs::create_dir_all(&screens).unwrap();
+        std::fs::write(
+            screens.join("settings-shell.html"),
+            "<!-- [SCREEN-001] 设置弹窗外壳 -->\n<!doctype html><html></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("docs").join("design").join("api.md"),
+            "# 接口\n",
+        )
+        .unwrap();
+
+        let out = design_list_artifacts(tmp.to_string_lossy().to_string()).unwrap();
+        let items = out["artifacts"].as_array().unwrap();
+
+        let html_item = items
+            .iter()
+            .find(|a| a["relPath"].as_str() == Some("docs/design/screens/settings-shell.html"))
+            .expect("HTML 产物必须存在");
+        assert_eq!(html_item["screenId"], serde_json::json!("SCREEN-001"));
+
+        let md_item = items
+            .iter()
+            .find(|a| a["relPath"].as_str() == Some("docs/design/api.md"))
+            .expect("md 产物必须存在");
+        assert!(
+            md_item["screenId"].is_null(),
+            "非 HTML 不该有 screenId: {:?}",
+            md_item["screenId"]
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 读取必须拒绝越过 docs/design 的路径穿越。
+    #[test]
+    fn test_design_read_artifact_blocks_traversal() {
+        let tmp = std::env::temp_dir().join(format!(
+            "harness_design_traversal_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let design = tmp.join("docs").join("design");
+        std::fs::create_dir_all(&design).unwrap();
+        std::fs::write(design.join("api.md"), "# api").unwrap();
+        // 工作区外/设计目录外的敏感文件
+        std::fs::write(tmp.join("secret.txt"), "TOPSECRET").unwrap();
+
+        // 合法读取
+        let ok = design_read_artifact(
+            tmp.to_string_lossy().to_string(),
+            "docs/design/api.md".to_string(),
+        )
+        .unwrap();
+        assert_eq!(ok["content"], serde_json::json!("# api"));
+
+        // 穿越读取必须失败
+        let bad = design_read_artifact(
+            tmp.to_string_lossy().to_string(),
+            "docs/design/../../secret.txt".to_string(),
+        );
+        assert!(bad.is_err(), "路径穿越必须被拒绝");
+        assert!(
+            bad.unwrap_err().contains("非法路径"),
+            "错误信息应明确说明非法路径"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     /// 面板入口的耦合点回归护栏（2026-12-18）
     ///

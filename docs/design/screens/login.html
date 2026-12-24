@@ -1,0 +1,155 @@
+<!-- [SCREEN-001] 登录页（示例骨架，供 Agent 参照风格；实际项目请按需求重写） -->
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>[SCREEN-001] 登录页</title>
+    <style>
+      /* 设计 token 直接取自 ui-spec.md（[TOKEN-001] ~ [TOKEN-013]） */
+      :root {
+        --color-primary: #2563eb;      /* [TOKEN-001] */
+        --color-danger: #dc2626;       /* [TOKEN-002] */
+        --color-text: #111827;         /* [TOKEN-003] */
+        --color-text-muted: #6b7280;   /* [TOKEN-004] */
+        --color-bg: #ffffff;           /* [TOKEN-005] */
+        --color-border: #e5e7eb;       /* [TOKEN-006] */
+        --space-sm: 8px;               /* [TOKEN-007] */
+        --space-md: 16px;              /* [TOKEN-008] */
+        --space-lg: 24px;              /* [TOKEN-009] */
+        --font-body: 14px;             /* [TOKEN-010] */
+        --font-title: 20px;            /* [TOKEN-011] */
+        --radius-md: 8px;              /* [TOKEN-012] */
+        --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.1); /* [TOKEN-013] */
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #f3f4f6;
+        color: var(--color-text);
+        font: var(--font-body) / 1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+      }
+      .card {
+        width: 360px;
+        background: var(--color-bg);
+        border: 1px solid var(--color-border);
+        border-radius: var(--radius-md);
+        box-shadow: var(--shadow-card);
+        padding: var(--space-lg);
+      }
+      h1 { margin: 0 0 var(--space-lg); font-size: var(--font-title); font-weight: 600; }
+      label { display: block; margin-bottom: var(--space-sm); font-size: 12px; color: var(--color-text-muted); }
+      input {
+        width: 100%;
+        height: 36px;
+        padding: 0 10px;
+        margin-bottom: var(--space-md);
+        border: 1px solid var(--color-border);
+        border-radius: var(--radius-md);
+        font-size: var(--font-body);
+        outline: none;
+        transition: border-color 0.15s;
+      }
+      input:focus { border-color: var(--color-primary); }
+      input[aria-invalid="true"] { border-color: var(--color-danger); }
+      .row { display: flex; gap: var(--space-sm); }
+      .row input { flex: 1; }
+      .btn {
+        height: 36px;
+        padding: 0 14px;
+        border: 1px solid var(--color-border);
+        border-radius: var(--radius-md);
+        background: var(--color-bg);
+        color: var(--color-text);
+        font-size: var(--font-body);
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background 0.15s, opacity 0.15s;
+      }
+      .btn:hover:not(:disabled) { background: #f9fafb; }
+      .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+      .btn-primary {
+        width: 100%;
+        height: 40px;
+        border-color: var(--color-primary);
+        background: var(--color-primary);
+        color: #fff;
+        font-weight: 500;
+      }
+      .btn-primary:hover:not(:disabled) { background: #1d4ed8; }
+      .err { color: var(--color-danger); font-size: 12px; margin: -8px 0 var(--space-md); }
+      .state {
+        margin-top: var(--space-md);
+        padding: var(--space-sm) 10px;
+        border-radius: var(--radius-md);
+        font-size: 12px;
+        background: #f9fafb;
+        border: 1px dashed var(--color-border);
+        color: var(--color-text-muted);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>登录</h1>
+
+      <label for="phone">手机号</label>
+      <input id="phone" type="tel" placeholder="请输入 11 位手机号" autocomplete="tel" />
+
+      <label for="code">验证码</label>
+      <div class="row">
+        <input id="code" type="text" placeholder="6 位数字" autocomplete="one-time-code" />
+        <!-- [ACT-001] 获取验证码：点击后进入 60s 倒计时禁用态 -->
+        <button class="btn" id="sendCode" type="button">获取验证码</button>
+      </div>
+      <div class="err" id="codeErr" hidden>验证码错误或已过期 [ERR-001]</div>
+
+      <!-- [ACT-002] 提交登录：loading 态锁住按钮防重复提交 -->
+      <button class="btn-primary" id="submit" type="button">登录</button>
+
+      <!-- 状态覆盖声明（校验维度 3 会检查这三态是否存在） -->
+      <div class="state">
+        状态覆盖：加载态 = 按钮 loading + 禁用；错误态 = 输入框标红 + 文案；空态 = 表单初始态
+      </div>
+    </div>
+
+    <script>
+      // 纯演示交互，不连后端；仅用于验证「交互在界面上体现」这一要求
+      const sendBtn = document.getElementById("sendCode");
+      const submitBtn = document.getElementById("submit");
+      let left = 0;
+      let timer = null;
+
+      sendBtn.addEventListener("click", () => {
+        if (left > 0) return;
+        left = 60;
+        sendBtn.disabled = true;
+        sendBtn.textContent = left + "s 后重发";
+        timer = setInterval(() => {
+          left -= 1;
+          if (left <= 0) {
+            clearInterval(timer);
+            sendBtn.disabled = false;
+            sendBtn.textContent = "获取验证码";
+            return;
+          }
+          sendBtn.textContent = left + "s 后重发";
+        }, 1000);
+      });
+
+      submitBtn.addEventListener("click", () => {
+        submitBtn.disabled = true;
+        const original = submitBtn.textContent;
+        submitBtn.textContent = "登录中…";
+        setTimeout(() => {
+          submitBtn.disabled = false;
+          submitBtn.textContent = original;
+        }, 1200);
+      });
+    </script>
+  </body>
+</html>

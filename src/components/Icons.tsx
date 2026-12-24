@@ -131,4 +131,12 @@ export {
   Monitor,
   MousePointer,
   Camera,
+  /**
+   * 侧栏收起/展开（设计器面板用）。
+   * 2026-12-24：这两个图标此前未纳入统一出口，为设计器「原型铺满」功能新增。
+   * 与已有 ChevronLeft/ChevronRight 语义不同：那对是「折叠方向」，
+   * 这对是「整块侧栏的显隐」，混用会让用户误以为是同一操作。
+   */
+  PanelLeft,
+  PanelLeftClose,
 } from "lucide-react";

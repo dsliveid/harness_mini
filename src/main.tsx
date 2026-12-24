@@ -3,6 +3,8 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import { FileViewerApp } from "./file-viewer/FileViewerApp";
 import { BrowserPanelApp } from "./browser-panel/BrowserPanelApp";
+import { DesignPanelApp } from "./designer-panel/DesignPanelApp";
+import { DesktopPanelApp } from "./desktop-panel/DesktopPanelApp";
 import { AlertTriangle } from "./components/Icons";
 import "highlight.js/styles/github-dark.css";
 import "./index.css";
@@ -76,6 +78,22 @@ const isBrowserPanel =
   typeof window !== "undefined" &&
   new URLSearchParams(window.location.search).get("window") === "browser_panel";
 
+const isDesignPanel =
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("window") === "design_panel";
+
+/**
+ * 虚拟桌面工作台（2026-12-24）。
+ *
+ * ⚠️ 这个分支此前**缺失**：后端 `open_desktop_panel` 命令的窗口 URL 早已是
+ * `index.html?window=desktop_panel`，但这里没有对应判定，
+ * 导致该窗口会落到 `<App />` —— 弹出的是「第二个主界面」而不是虚拟桌面面板。
+ * 本次改造补齐。
+ */
+const isDesktopPanel =
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("window") === "desktop_panel";
+
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <ErrorBoundary>
@@ -83,6 +101,10 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
         <FileViewerApp />
       ) : isBrowserPanel ? (
         <BrowserPanelApp />
+      ) : isDesignPanel ? (
+        <DesignPanelApp />
+      ) : isDesktopPanel ? (
+        <DesktopPanelApp />
       ) : (
         <App />
       )}

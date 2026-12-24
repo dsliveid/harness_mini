@@ -1,7 +1,7 @@
-import { Check, ChevronDown, Globe, Monitor } from "./Icons";
+import { Check, ChevronDown, Globe, Monitor, Palette } from "./Icons";
 
 /**
- * 调试入口下拉（2026-12-16 新增「虚拟桌面」选项）。
+ * 调试入口下拉（2026-12-16 新增「虚拟桌面」；2026-12-24 新增「设计器」）。
  *
  * 为什么抽成独立组件而不是塞进 TopBar 内联：
  * TopBar 已达 690 行且内部已有 3 个内联下拉（ws / mode / model），
@@ -28,10 +28,14 @@ export interface DesktopDropdownProps {
    * false = Ctrl/Meta+点击（主窗口内浮窗）—— 语义与改造前完全一致。
    */
   onOpenBrowser: (detached: boolean) => void;
-  /** 打开虚拟桌面调试面板 */
+  /** 打开虚拟桌面工作台（纯独立窗口，无浮窗形态） */
   onOpenDesktop: () => void;
-  /** 虚拟桌面面板当前是否已打开（用于勾选标记） */
-  desktopOpen: boolean;
+  /**
+   * 打开设计器（纯独立窗口，与虚拟桌面统一：不再有 Ctrl 浮窗分支）。
+   */
+  onOpenDesigner: () => void;
+  /** 设计器浮窗当前是否已打开（仅浮窗形态下有意义） */
+  designerOpen: boolean;
 }
 
 export function DesktopDropdown({
@@ -42,7 +46,8 @@ export function DesktopDropdown({
   activityCount,
   onOpenBrowser,
   onOpenDesktop,
-  desktopOpen,
+  onOpenDesigner,
+  designerOpen,
 }: DesktopDropdownProps) {
   return (
     <div className="relative shrink-0">
@@ -96,19 +101,36 @@ export function DesktopDropdown({
                 onClose();
                 onOpenDesktop();
               }}
-              className={`w-full text-left px-2 py-1.5 rounded-md text-[11.5px] transition-colors flex items-center gap-2 cursor-pointer ${
-                desktopOpen ? "bg-accent/15 text-accent" : "text-ink/90 hover:bg-panel3 hover:text-ink"
-              }`}
-              title="打开虚拟桌面调试面板（隐藏桌面隔离 + 截图 + 注入）"
+              className="w-full text-left px-2 py-1.5 rounded-md text-[11.5px] transition-colors flex items-center gap-2 cursor-pointer text-ink/90 hover:bg-panel3 hover:text-ink"
+              title="打开虚拟桌面工作台（独立窗口，多标签：每个被控程序一个 Tab）&#10;窗口已打开时再次点击会唤起并聚焦"
             >
-              <Monitor size={12} className={desktopOpen ? "text-accent shrink-0" : "text-emerald-400 shrink-0"} />
+              <Monitor size={12} className="text-emerald-400 shrink-0" />
               <div className="flex-1 min-w-0">
                 <div className="truncate">虚拟桌面</div>
                 <div className="text-[9.5px] text-inkdim/80 truncate">
-                  任意 Windows 程序：PrintWindow 截图 / 坐标注入
+                  隐藏桌面隔离：PrintWindow 截图 / 坐标注入
                 </div>
               </div>
-              {desktopOpen && <Check size={12} className="text-accent shrink-0" />}
+            </button>
+
+            <button
+              onClick={() => {
+                onClose();
+                onOpenDesigner();
+              }}
+              className={`w-full text-left px-2 py-1.5 rounded-md text-[11.5px] transition-colors flex items-center gap-2 cursor-pointer ${
+                designerOpen ? "bg-accent/15 text-accent" : "text-ink/90 hover:bg-panel3 hover:text-ink"
+              }`}
+              title="打开设计器（独立窗口，多标签：界面预览 / UI 规范 / 交互 / 表结构 / 接口）"
+            >
+              <Palette size={12} className={designerOpen ? "text-accent shrink-0" : "text-fuchsia-400 shrink-0"} />
+              <div className="flex-1 min-w-0">
+                <div className="truncate">设计器</div>
+                <div className="text-[9.5px] text-inkdim/80 truncate">
+                  docs/design：界面预览 / 交互 / 表结构 / 接口
+                </div>
+              </div>
+              {designerOpen && <Check size={12} className="text-accent shrink-0" />}
             </button>
           </div>
         </>

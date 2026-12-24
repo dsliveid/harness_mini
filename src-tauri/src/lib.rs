@@ -1190,6 +1190,12 @@ pub fn run() {
             // ── 虚拟桌面调试面板（8 个工具 + 5 个前端命令 + 开关窗口）──
             commands::open_desktop_panel,
             commands::close_desktop_panel,
+            // ── 设计器面板（独立弹窗 + 多 Tab + 只刷新激活 Tab）──
+            commands::open_design_panel,
+            commands::close_design_panel,
+            commands::design_list_artifacts,
+            commands::design_read_artifact,
+            commands::design_init_skeleton,
             commands::desktop_probe,
             commands::desktop_list_sessions,
             // 元素快照：与 screenshot 是两条独立链路（关掉画面也要能看元素树）

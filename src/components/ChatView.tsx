@@ -11,7 +11,8 @@ import { CompactedHistoryCard } from "./CompactionBanner";
 import { TruncationNoticeList } from "./TruncationNoticeCard";
 import { StepApprovalCard } from "./StepApprovalCard";
 import { ApprovalDock } from "./ApprovalDock";
-import { Bot, Plus, Sprout, ShieldCheck, AlertTriangle, Loader2, Play, RotateCcw, Zap, ChevronDown } from "./Icons";
+import { Bot, Plus, Sprout, ShieldCheck, AlertTriangle, Loader2, Play, RotateCcw, Zap, ChevronDown, Clock } from "./Icons";
+import { formatDuration, useElapsedMs } from "../utils/duration";
 
 const EMPTY_PROPOSALS: any[] = [];
 const EMPTY_COMPACTIONS: any[] = [];
@@ -64,6 +65,50 @@ export function ChatView() {
 
   // ⚠️ 所有 hooks 必须在任何条件 return 之前调用
   const turnMetricsMap = useMemo(() => computeTurnMetrics(msgs, running), [msgs, running]);
+
+  /* ==========================================================================
+   * 对话区常驻运行计时器（2026-12-25 二次修正）
+   *
+   * 用户诉求：计时器要「常驻在对话过程中」，而不是挂在输入框底栏。
+   * 因此这里挂在 ChatView 的相对定位容器上，用 absolute 悬停 —— 滚动消息列表时
+   * 它不随之滚出视口，也不随执行过程卡片折叠而消失。
+   *
+   * 位置：顶部居中，避开左侧审批坞（left-0）与右侧任务看板（right-0）的既有占位。
+   * 计时基准与输入框同一口径：
+   *   anchor = max(最后一条 user 消息时间, 前端观测到的 running 起点)
+   * 只有在「同一会话内 静止→运行」跃迁时才写本地时钟，避免切会话/重载把时长重置归零。
+   * ======================================================================== */
+  const runPrevRef = useRef<{ id: string | null; running: boolean } | null>(null);
+  const [runStartAt, setRunStartAt] = useState<number | null>(null);
+  useEffect(() => {
+    const prev = runPrevRef.current;
+    runPrevRef.current = { id: currentId, running };
+    if (!running) {
+      setRunStartAt(null);
+      return;
+    }
+    if (prev && prev.id === currentId && !prev.running) {
+      setRunStartAt(Date.now());
+    } else {
+      setRunStartAt(null);
+    }
+  }, [running, currentId]);
+
+  const lastUserTsForTimer = useMemo(() => {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === "user") {
+        const t = new Date(msgs[i].createdAt).getTime();
+        return isNaN(t) ? null : t;
+      }
+    }
+    return null;
+  }, [msgs]);
+
+  const runElapsedAnchor =
+    lastUserTsForTimer != null && runStartAt != null
+      ? Math.max(lastUserTsForTimer, runStartAt)
+      : lastUserTsForTimer ?? runStartAt;
+  const runElapsedMs = useElapsedMs(runElapsedAnchor, running);
 
   const lastMsg = msgs[msgs.length - 1];
   const isInterruptedOrFailed = useMemo(() => {
@@ -408,6 +453,15 @@ export function ChatView() {
               {stepApprovalReqs.map((req) => (
                 <StepApprovalCard key={req.eventId} request={req} />
               ))}
+            </div>
+          )}
+          {/* 常驻运行计时器：钉在对话末尾，形成「消息流下方一直有计时」的观感。
+              这是运行中实时计时的**唯一**出口（消息页脚已不再渲染任何实时计时）。
+              样式对齐消息页脚计时：Clock size=12 animate-spin + text-accent font-mono。 */}
+          {running && (
+            <div className="inline-flex items-center gap-1 text-[11px] text-accent font-mono select-none px-0.5 mt-0.5 animate-in fade-in duration-150">
+              <Clock size={12} className="animate-spin shrink-0" />
+              <span className="tabular-nums">正在执行... {formatDuration(runElapsedMs)}</span>
             </div>
           )}
           {/* 中断或异常失败时的恢复操作栏 */}

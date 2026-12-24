@@ -58,9 +58,11 @@ export function TopBar() {
   const openBrowserDetachedFor = useStore((s) => s.openBrowserDetachedFor);
   const browserActivityHint = useStore((s) => s.browserActivityHint);
   const hasBrowserActivityHint = Object.keys(browserActivityHint).length > 0;
-  // 【2026-12-16】虚拟桌面调试面板：显隐与当前观察会话（由 Agent 侧 desktop_launch 写入）
-  const showDesktopInspector = useStore((s) => s.showDesktopInspector);
-  const setShowDesktopInspector = useStore((s) => s.setShowDesktopInspector);
+  // 【2026-12-24】虚拟桌面工作台已改为**纯独立窗口**，主窗口不再持有显隐状态：
+  // 点击入口直接 invoke `open_desktop_panel`（后端单例：已存在则唤起聚焦）。
+  // 原 showDesktopInspector / setShowDesktopInspector 已随浮窗宿主删除。
+  // 【2026-12-24】设计器同样采用**纯独立窗口**（用户明确要求「参照浏览器、独立弹窗」），
+  // 主窗口不持有任何面板状态：Tab/内容全部在独立窗口的 useDesignerController 里。
 
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [openSessionContextModal, setOpenSessionContextModal] = useState(false);
@@ -635,7 +637,6 @@ export function TopBar() {
           onClose={() => setOpenMenu(null)}
           hasBrowserActivityHint={hasBrowserActivityHint}
           activityCount={Object.keys(browserActivityHint).length}
-          desktopOpen={showDesktopInspector}
           onOpenBrowser={(detached) => {
             if (currentId && currentId !== DRAFT_ID) {
               if (detached) {
@@ -652,7 +653,26 @@ export function TopBar() {
               setShowBrowserInspector(true);
             }
           }}
-          onOpenDesktop={() => setShowDesktopInspector(true)}
+          onOpenDesktop={() =>
+            void ipc.openDesktopPanel().catch((err: any) =>
+              pushToast(`打开虚拟桌面工作台失败：${String(err?.message ?? err)}`, "error"),
+            )
+          }
+          designerOpen={false}
+          onOpenDesigner={() => {
+            // 设计器「一项目一窗口」：必须显式传当前项目工作区，
+            // 否则后端无法分片，会退回单例窗口而看到别的项目的设计产物。
+            if (!workspacePath) {
+              pushToast(
+                "当前对话未绑定工作区，无法打开设计器（请先选择或创建项目）",
+                "error",
+              );
+              return;
+            }
+            void ipc.openDesignPanel(workspacePath).catch((err: any) =>
+              pushToast(`打开设计器窗口失败：${String(err?.message ?? err)}`, "error"),
+            );
+          }}
         />
 
         {/* 状态指示（统一 h-8 规格） */}

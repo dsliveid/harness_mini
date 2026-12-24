@@ -237,28 +237,82 @@ export interface DesktopSessionClosedPayload {
 /**
  * DesktopInspector 的宿主注入契约（与 `BrowserPanelApi` 同构）。
  *
- * 为什么需要它：面板可能在**主窗口浮窗**或**独立窗口**两种宿主下运行，
+ * 为什么需要它：面板可能在**独立窗口**或**主窗口浮窗**两种宿主下运行，
  * 后者是另一个 JS 上下文、独立 zustand 实例，若组件直接 `useStore(...)`
  * 会取到空值。故把所有「宿主相关」的状态与动作抽象到本接口。
  *
+ * 2026-12-24 多 Tab 改造：主窗口浮窗已**移除**，本应用只剩独立窗口一个宿主。
+ * 但接口形态保持不变 —— 组件继续「状态由外注入」，
+ * 既不感知 zustand 实例，也不感知窗口形态，因此不需要 `embedded` 分支。
+ *
  * 注意：业务 IPC（desktop_probe / desktop_screenshot / desktop_click）
- * 不在此接口内 —— 它们自带 sessionKey 参数，两种宿主直接调用即可。
+ * 不在此接口内 —— 它们自带 sessionKey 参数，直接调用即可。
  */
 export interface DesktopPanelApi {
-  /** 当前要观察的会话键；null = 尚未选择会话（面板显示空态） */
-  sessionKey: string | null;
-  /** 轻量提示：浮窗转接主 store 的 pushToast，独立窗口用本地 toast */
-  notify: (text: string, type?: "success" | "error" | "info" | "warning") => void;
-  /** true = 嵌入独立窗口，浮窗专属控件（关闭按钮等）由操作系统窗口承担 */
-  embedded?: boolean;
-  /** 关闭面板。浮窗置 showDesktopInspector=false；独立窗口可为空实现 */
-  onClose?: () => void;
   /**
-   * 用户在面板内主动切换要观察的会话（置 pinned=true，之后新事件不再覆盖）。
+   * 当前要观察的会话键（= store 的 `activeSessionKey`）；
+   * null = 尚未选择会话/无活跃会话（面板显示空态）。
+   */
+  sessionKey: string | null;
+
+  /** 轻量提示：独立窗口自渲染 toast 容器 */
+  notify: (text: string, type?: "success" | "error" | "info" | "warning") => void;
+
+  /**
+   * 是否以「占满窗口」形态渲染（2026-12-24 布局改造新增）。
    *
-   * 当前 DesktopInspector 只有单一会话、没有切换控件，故组件层尚未使用；
-   * 一旦接入多会话下拉（依赖后端 desktop_list_sessions 落地），
-   * 走这个口即可天然获得「不强制覆盖」语义，无需再碰 store。
+   * true = 独立窗口（当前唯一产品形态）：根容器 `flex-1 min-h-0` 占满父容器，
+   *        不画 `fixed` / 固定宽度 / 圆角 / 边框 / 阴影 —— 窗口边界由 OS 承担，
+   *        再画一圈就是「框中框」，且固定宽度会导致内容挤在右上角、左侧大片空白。
+   * 缺省 / false = 浮窗形态：保留 `fixed` + 固定宽度 + 圆角阴影。
+   *
+   * 为什么保留浮窗分支：产品里只用 `true`，但组件保持「两种形态都能用」
+   * 可以让验证脚本在无宿主时仍可独立挂载，也为将来若恢复浮窗留好退路。
+   * 与 `BrowserInspector` 的 `api.embedded` 语义完全一致。
+   */
+  embedded?: boolean;
+
+  /**
+   * 用户在面板内主动切换会话（置 pinned=true，之后新事件不再覆盖）。
+   *
+   * 语义即「不强制覆盖」开关：一旦用户手选过 tab，
+   * Agent 再启动新程序时新会话只进 tab 列表、不抢画面。
    */
   onSelectSession?: (sessionKey: string | null) => void;
+
+  /** 把当前会话移出工作台（= 关闭 tab，**不**关闭后端进程） */
+  onCloseSession?: (sessionKey: string) => void;
+
+  /**
+   * 「想不想看像素」的全局偏好（**非会话级**）。
+   *
+   * 默认 false：后端 `include_image` 默认 false 时只返回文本元素树，
+   * 这是最大一笔 token 与 CPU 节省（PrintWindow 单帧数百 ms + 数 MB base64）。
+   * 由宿主统一持有，保证切 tab 后开关状态不跳变。
+   */
+  imageEnabled?: boolean;
+  setImageEnabled?: (on: boolean) => void;
+
+  /**
+   * 切会话时的冻结帧缓存（键 = sessionKey）。
+   *
+   * 用途：切走时保存最后一帧、切回时立即渲染，避免用户面对空白干等一轮 2.5s 轮询。
+   * 宿主提供（store 持有），因为组件实例在切 tab 时会被整个卸载、内部 state 随之销毁。
+   */
+  getFrozenFrame?: (sessionKey: string) => DesktopFrozenFrame | undefined;
+  cacheFrozenFrame?: (sessionKey: string, frozen: DesktopFrozenFrame | null) => void;
+}
+
+/**
+ * 单会话冻结快照：切走时缓存、切回时先渲染的「最后一帧」。
+ *
+ * 刻意**不含**输入框草稿、折叠态、元素搜索词等组件内部态 ——
+ * 那些语义是「当前正在进行的操作」，跨会话恢复会造成
+ * 「在 A 程序打的字被发到 B 进程」这类危险后果。
+ */
+export interface DesktopFrozenFrame {
+  frame: DesktopFrame | null;
+  snapshot: DesktopSnapshot | null;
+  /** 该帧最后一次成功采集的时刻（ms），驱动「已定格 N 秒前」提示 */
+  capturedAt: number | null;
 }

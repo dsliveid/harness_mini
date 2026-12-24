@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 import { ipc } from "../ipc";
 import { useStore } from "../store";
 import type { ToolEvent, Settings, Session } from "../types";
@@ -35,9 +35,11 @@ import {
   Lightbulb,
   Server,
   Eye,
+  Clock,
 } from "./Icons";
+import { formatClock, formatDuration, useElapsedMs } from "../utils/duration";
 
-function statusBadge(status: string, revertedAt?: string | null) {
+function statusBadge(status: string, revertedAt?: string | null, elapsedMs?: number | null) {
   if (revertedAt) {
     return <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30 font-medium">已撤回</span>;
   }
@@ -45,9 +47,21 @@ function statusBadge(status: string, revertedAt?: string | null) {
     case "pending_approval":
       return <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30 font-medium">待审批</span>;
     case "running":
-      return <span className="text-[11px] px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-400 border border-blue-500/30 animate-pulse font-medium">执行中</span>;
+      // 实时耗时直接内联到状态徽标里：即便卡片收起，也能看到命令已跑了多久
+      return (
+        <span className="text-[11px] px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-400 border border-blue-500/30 animate-pulse font-medium inline-flex items-center gap-1">
+          <span>执行中</span>
+          {elapsedMs != null && elapsedMs > 0 && (
+            <span className="font-mono tabular-nums">{formatClock(elapsedMs)}</span>
+          )}
+        </span>
+      );
     case "success":
-      return <span className="text-[11px] px-2 py-0.5 rounded-full bg-green-500/15 text-green-400 border border-green-500/30">完成</span>;
+      return (
+        <span className="text-[11px] px-2 py-0.5 rounded-full bg-green-500/15 text-green-400 border border-green-500/30">
+          {elapsedMs != null && elapsedMs > 0 ? `完成 · ${formatDuration(elapsedMs)}` : "完成"}
+        </span>
+      );
     case "failed":
       return <span className="text-[11px] px-2 py-0.5 rounded-full bg-red-500/15 text-red-400 border border-red-500/30">失败</span>;
     case "denied":
@@ -1703,6 +1717,41 @@ export function ToolCard({
     }
   }, [isImageTool, isVisionTool, isPlanTool, isDecisionTool, isCollabTool, ev.status]);
 
+  /* ==========================================================================
+   * 工具实时耗时（2026-12-25）
+   *
+   * 计时基准取工具事件自身 createdAt（后端落库时间戳，非前端渲染时刻），因此：
+   * - 切换会话 / 关闭浮窗再打开，计时不会归零；
+   * - 卡片收起时徽标里的时间照常跳动，无需展开也能看到命令跑了多久。
+   *
+   * 结束态耗时只记录「本会话内亲眼观测到的 运行→结束 跃迁」（observedMs）。
+   * 绝不拿历史消息的 createdAt 与当前时间相减 —— 那会把三天前的旧命令算成「跑了三天」。
+   * ======================================================================== */
+  const toolStartTs = useMemo(() => {
+    const t = new Date(ev.createdAt).getTime();
+    return isNaN(t) ? null : t;
+  }, [ev.createdAt]);
+
+  const isToolLive = ev.status === "running" || ev.status === "pending_approval";
+  const liveToolMs = useElapsedMs(toolStartTs, isToolLive);
+
+  const [observedToolMs, setObservedToolMs] = useState<number | null>(null);
+  const prevToolStatusRef = useRef(ev.status);
+  useEffect(() => {
+    const prev = prevToolStatusRef.current;
+    prevToolStatusRef.current = ev.status;
+    const prevLive = prev === "running" || prev === "pending_approval";
+    if (isToolLive) {
+      setObservedToolMs(null);
+      return;
+    }
+    if (prevLive && toolStartTs != null) {
+      setObservedToolMs(Math.max(0, Date.now() - toolStartTs));
+    }
+  }, [ev.status, isToolLive, toolStartTs]);
+
+  const toolElapsedMs = isToolLive ? liveToolMs : observedToolMs;
+
   const generatedImagePath = useMemo(() => {
     if (effective.name !== "generate_image" || !ev.resultText) return null;
     const match = ev.resultText.match(/!\[.*?\]\((.*?)\)/);
@@ -2258,7 +2307,7 @@ export function ToolCard({
               <span>{ev.status === "running" ? "保存中..." : "查看记忆"}</span>
             </button>
           )}
-          {statusBadge(ev.status, ev.revertedAt)}
+          {statusBadge(ev.status, ev.revertedAt, toolElapsedMs)}
           {ev.approvalScope && ev.approvalScope !== "none" && ev.status !== "pending_approval" && (
             <span className="text-[10px] text-inkdim shrink-0">
               ({ev.approvalScope === "mode" ? "完全访问" : ev.approvalScope === "once" ? "一次放行" : ev.approvalScope === "harness_whitelist" ? "系统白名单" : "会话规则"})
@@ -2338,9 +2387,29 @@ export function ToolCard({
       )}
 
       {expanded && showOutput && (
-        <pre className="mt-2 text-[12px] font-mono whitespace-pre-wrap bg-[#111114] rounded-md p-2 max-h-40 overflow-y-auto text-inkdim">
-          {output.split("\n").slice(-200).join("\n")}
-        </pre>
+        <div className="mt-2">
+          {/* 实时输出头部：命令执行中时给出「已运行 mm:ss」，滚动查看流式输出时不丢时间感知 */}
+          <div className="flex items-center justify-between px-2 py-1 rounded-t-md bg-[#111114] border border-b-0 border-edge/60 text-[11px] select-none">
+            <span className="flex items-center gap-1.5 text-inkdim">
+              <Terminal size={11} className="text-emerald-400/80" />
+              <span>实时输出</span>
+            </span>
+            {isToolLive ? (
+              <span className="inline-flex items-center gap-1 text-blue-400 font-mono tabular-nums">
+                <Clock size={10} className="animate-spin" />
+                <span>{formatClock(liveToolMs)}</span>
+              </span>
+            ) : toolElapsedMs != null && toolElapsedMs > 0 ? (
+              <span className="inline-flex items-center gap-1 text-inkdim/70 font-mono tabular-nums">
+                <Clock size={10} />
+                <span>{formatDuration(toolElapsedMs)}</span>
+              </span>
+            ) : null}
+          </div>
+          <pre className="text-[12px] font-mono whitespace-pre-wrap bg-[#111114] rounded-b-md p-2 max-h-40 overflow-y-auto text-inkdim border border-edge/60">
+            {output.split("\n").slice(-200).join("\n")}
+          </pre>
+        </div>
       )}
 
       {/* 展开时：若是决策工具，展示专用决策卡片 */}
